@@ -21,6 +21,6 @@ permissions:
 
 jobs:
   cla:
-    uses: The-40-Thieves/.github/.github/workflows/cla.yml@df22ffc47f01bab49a3be8ab70e25379fdcc6d9b # cla-org-wide
+    uses: The-40-Thieves/.github/.github/workflows/cla.yml@472c8148ccaddf13c4b28138108e78c0c213c542 # cla-v1
     secrets:
       CLA_SIGNATURES_TOKEN: ${{ secrets.CLA_SIGNATURES_TOKEN }}
