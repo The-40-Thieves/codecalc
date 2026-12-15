@@ -20,6 +20,8 @@ git rebase --signoff main
 
 Apache-2.0. Contributions are accepted under the same terms. The repository was relicensed from AGPL-3.0-only before it had outside contributors; inbound patches now carry sign-off so that history stays clean.
 
+**Contributor License Agreement.** Before your first pull request can merge, sign [The 40 Thieves Contributor License Agreement](https://github.com/The-40-Thieves/.github/blob/main/CLA.md). It gives the maintainer a permanent copyright and patent license to your contribution, including the right to license it under other terms in the future. You keep the copyright. CLA Assistant comments on your first pull request with a link to sign it with your GitHub account; one signature covers every repository in The 40 Thieves. If you contribute as part of your job, your employer also signs the [Corporate CLA](https://github.com/The-40-Thieves/.github/blob/main/CLA-CORPORATE.md).
+
 ## The rule that matters most
 
 **A gate is not trusted until it has been watched failing.**
