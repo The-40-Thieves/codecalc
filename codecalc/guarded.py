@@ -123,7 +123,7 @@ def _child(write_fd: int, fn, args: tuple, kwargs: dict,
         # with a constant — see _OOM_PAYLOAD, which is built at import time
         # precisely so that nothing is constructed here.
         payload = _OOM_PAYLOAD
-    except BaseException as exc:  # containment is the job — every failure, known or not
+    except (Exception, SystemExit, KeyboardInterrupt) as exc:  # containment is the job — every failure, known or not
         try:
             payload = json.dumps(errors.error_result(
                 errors.classify(exc), f"{type(exc).__name__}: {exc}"[:2000]))
@@ -134,6 +134,7 @@ def _child(write_fd: int, fn, args: tuple, kwargs: dict,
     try:
         os.write(write_fd, data)
     except OSError:
+        # Parent may have timed out and closed read_fd; child exits immediately below.
         pass
     # _exit, not sys.exit: no atexit handlers, no buffered flushes, nothing
     # inherited from the parent that could run twice.
@@ -156,7 +157,7 @@ def run_guarded(fn, *args, cpu_seconds: int = DEFAULT_CPU_SECONDS,
         try:
             return {"ok": True, "value": fn(*args, **kwargs),
                     "unenforced": [UNENFORCED_NO_FORK]}
-        except BaseException as exc:  # containment is the job
+        except (Exception, SystemExit, KeyboardInterrupt) as exc:  # containment is the job
             return errors.error_result(
                 errors.classify(exc), f"{type(exc).__name__}: {exc}"[:2000],
                 unenforced=[UNENFORCED_NO_FORK])
@@ -201,6 +202,7 @@ def run_guarded(fn, *args, cpu_seconds: int = DEFAULT_CPU_SECONDS,
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
+                # Child may have already terminated before SIGKILL arrived.
                 pass
         _reap(pid)
 
@@ -248,6 +250,7 @@ def _reap(pid: int) -> None:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, os.WNOHANG)
     except OSError:
+        # Child already exited or was reaped concurrently.
         pass
 
 

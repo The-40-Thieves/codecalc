@@ -347,15 +347,16 @@ finally:
 # set by every earlier test importing the real module), so patching only
 # sys.modules is not enough to make the swap take effect.
 # attribute swap described above
+import importlib  # local import: the package object itself, for the
 import types  # local import: only this section needs it
 
-import codecalc  # local import: the package object itself, for the
+_codecalc_pkg = importlib.import_module("codecalc")
 
 _fake_server = types.ModuleType("codecalc.server")  # no TOOL_GROUPS/PRESETS
 _saved_server_module = sys.modules["codecalc.server"]
-_saved_server_attr = codecalc.server
+_saved_server_attr = _codecalc_pkg.server
 sys.modules["codecalc.server"] = _fake_server
-codecalc.server = _fake_server
+_codecalc_pkg.server = _fake_server
 try:
     with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
         home = pathlib.Path(d) / "home"
@@ -376,7 +377,7 @@ try:
               "verdict:" in out, f"-> {out}")
 finally:
     sys.modules["codecalc.server"] = _saved_server_module
-    codecalc.server = _saved_server_attr
+    _codecalc_pkg.server = _saved_server_attr
 
 
 # ── 5. client auto-detect + explicit --client ───────────────────────────────
@@ -640,7 +641,7 @@ with tempfile.TemporaryDirectory(prefix="codecalc-prefetch-test-") as _pd:
         _returned = None
         try:
             _returned = prefetch.main([])
-        except BaseException as exc:  # proving NO exception escapes, of any kind
+        except (Exception, SystemExit, KeyboardInterrupt) as exc:  # proving NO exception escapes, of any kind
             _raised = exc
         check("prefetch.main([]) ignores setup's sys.argv "
               "(['setup', '--write']) and does not raise",

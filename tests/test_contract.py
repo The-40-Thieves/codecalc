@@ -251,7 +251,6 @@ _EOL_BYTES = 2 if sys.platform.startswith("win") else 1
 _EXPECTED_BYTES = 200000 + _EOL_BYTES
 
 _saved4 = executor._rust
-_byte_cases = []
 _rust_trunc = executor.execute("python3", _BIG, max_output_kb=1)
 executor._rust = None
 try:

@@ -257,7 +257,7 @@ def compare_execution(snippets: dict[str, str], stdin: str = "", timeout: int = 
 _CLASSES: dict[str, object] = {
     "O(1)": lambda n: 1.0,
     "O(log n)": lambda n: math.log(max(n, 2.0)),
-    "O(sqrt n)": lambda n: math.sqrt(n),
+    "O(sqrt n)": math.sqrt,
     "O(n)": lambda n: n,
     "O(n log n)": lambda n: n * math.log(max(n, 2.0)),
     "O(n^2)": lambda n: n ** 2,
@@ -398,7 +398,7 @@ def _fit_class(sizes: list[int], times_ms: list[float]) -> dict:
             f = [fn(float(n)) for n, _ in pts]
         except Exception:
             continue
-        if any(v != v or math.isinf(v) for v in f):  # NaN/inf candidate values
+        if any(math.isnan(v) or math.isinf(v) for v in f):  # NaN/inf candidate values
             continue
         mean_f = sum(f) / n_pts
         var_f = sum((fv - mean_f) ** 2 for fv in f)

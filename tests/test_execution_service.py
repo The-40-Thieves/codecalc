@@ -834,7 +834,7 @@ def _run_stream_with_watchdog(coro, timeout: float) -> tuple[dict | None, bool]:
     def runner() -> None:
         try:
             box["result"] = asyncio.run(coro)
-        except BaseException as exc:  # re-raised by the caller, not swallowed
+        except (Exception, SystemExit, KeyboardInterrupt) as exc:  # re-raised by the caller, not swallowed
             box["error"] = exc
 
     thread = threading.Thread(target=runner, daemon=True)

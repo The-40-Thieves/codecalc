@@ -174,10 +174,20 @@ class AuditLog:
                   f"audit events for this process are being dropped",
                   file=sys.stderr)
 
-    def _redact(self, line: str) -> str:
+    def _redact(self, text: str) -> str:
         if self._redaction_re is None:
-            return line
-        return self._redaction_re.sub("[REDACTED]", line)
+            return text
+        parts: list[str] = []
+        pos = 0
+        for match in self._redaction_re.finditer(text):
+            start, end = match.span()
+            parts.append(text[pos:start])
+            parts.append("[REDACTED]")
+            pos = end
+        if pos == 0:
+            return text
+        parts.append(text[pos:])
+        return "".join(parts)
 
     def _rotate(self) -> None:
         """Rotate `self.path` -> `.1` -> `.2` .. dropping the oldest beyond

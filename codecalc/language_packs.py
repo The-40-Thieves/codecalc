@@ -48,15 +48,20 @@ class LanguagePack(Protocol):
 
     manifest: extensions.ExtensionManifest
 
-    def languages(self) -> list[LanguageEntry]: ...
+    def languages(self) -> list[LanguageEntry]:
+        pass
 
-    def run_plan(self, language: str) -> list[str]: ...
+    def run_plan(self, language: str) -> list[str]:
+        pass
 
-    def compile_plan(self, language: str) -> list[str] | None: ...
+    def compile_plan(self, language: str) -> list[str] | None:
+        pass
 
-    def normalize_diagnostics(self, language: str, stderr: str) -> dict: ...
+    def normalize_diagnostics(self, language: str, stderr: str) -> dict:
+        pass
 
-    def health(self) -> dict: ...
+    def health(self) -> dict:
+        pass
 
 
 class LanguagePackRegistry(extensions.ExtensionRegistry[LanguagePack]):

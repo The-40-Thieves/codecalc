@@ -891,7 +891,6 @@ def _growth_nn(exponent_scale: float):
     return growth
 
 
-_growth_nn_tight = _growth_nn(1.0)
 _growth_nn_loose = _growth_nn(2.0)
 
 
@@ -6817,15 +6816,6 @@ _NONDETERMINISTIC_COST_NAMES = frozenset({
 #: `_GROWTH_BOUNDS` members at all, so `_table_function_growth_
 #: violation`'s own gate already excludes them before this even matters.
 _POLE_SENSITIVE_GROWTH_TOP_LEVEL_NAMES = frozenset({"gamma", "loggamma", "digamma", "zeta"})
-
-#: log10(cap) for the "value"-kind arg-cap entries these nine names
-#: already carry via `_FUNCTION_ARG_CAPS`/`_HEAVY_FUNCTIONS` (all
-#: `MAX_HEAVY_ARG`) — reused so `_pole_sensitive_magnitude`'s own
-#: growing branches (zeta's Bernoulli envelope, exp's `e**x`) stay
-#: capped consistently with the ordinary per-position check that ALSO
-#: still runs for these names' position 0, rather than a second,
-#: independently-drifting threshold.
-_POLE_SENSITIVE_GROWTH_CAP_LOG10 = math.log10(MAX_HEAVY_ARG)
 
 
 def _exact_rational_too_big(value) -> bool:

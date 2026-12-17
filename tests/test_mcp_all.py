@@ -21,6 +21,7 @@ is not a defect — and one that pins nothing is what this file used to be.
 
 import ast
 import asyncio
+import math
 import sys
 from pathlib import Path
 
@@ -342,7 +343,7 @@ async def main():
         # >0 pinned a timing value, which this file's own header says not to do.
         check("benchmark ratios are finite and non-negative",
               ratios and all(isinstance(x, (int, float)) and x >= 0
-                             and x == x and x != float("inf") for x in ratios),
+                             and math.isfinite(x) for x in ratios),
               f"-> {ratios}")
 
         # ── compare_execution — TIMING, so structure only ─────────────────

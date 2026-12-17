@@ -1126,7 +1126,6 @@ check("cached is derived from a grammar COUNT, not directory existence",
 # An empty-but-present cache directory must read as COLD.
 _empty = pathlib.Path(_d) / "empty-grammar-cache"
 _empty.mkdir(exist_ok=True)
-_saved_have = doctor.optional.have
 try:
     import tree_sitter_language_pack as _tslp
     _saved_cd = _tslp.cache_dir

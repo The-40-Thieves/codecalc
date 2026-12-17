@@ -42,6 +42,7 @@ TWO MORE THINGS `classify_unsafe` DOES NOT COVER, both matched to
 
 from __future__ import annotations
 
+import functools
 import math
 
 from . import errors
@@ -245,9 +246,7 @@ def _matrix(rows, op: str) -> dict:
 #: fail to render.
 _RESOURCE_ERRORS = (ValueError, RecursionError, OverflowError, MemoryError)
 
-_WARMED = False
-
-
+@functools.cache
 def _warm() -> None:
     """Warm the parent for the sympy Matrix paths this module takes, once.
 
@@ -256,16 +255,13 @@ def _warm() -> None:
     copy-on-write and pays for none of the import; run cold, it re-imports the
     matrix submodules on every call and dies with the child.
     """
-    global _WARMED
-    if _WARMED:
-        return
-    _WARMED = True
     try:
         _matrix([[1, 2], [3, 4]], "det")
         _matrix([[1, 2], [3, 4]], "inverse")
         _matrix([[2, 0], [0, 2]], "eigenvalues")
         _matrix([["x+1", "2"], ["3", "4"]], "det")  # warms the parse_expr path too
     except Exception:
+        # Warming is an optimization; matrix() still executes on cold import if warming fails.
         pass
 
 

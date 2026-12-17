@@ -727,10 +727,12 @@ def _mentions_tainted(expr, ctx: _Ctx) -> bool:
             if node.num_args() == 0 and node.decl().name() in ctx.tainted_names:
                 return True
         except Exception:
+            # Z3 AST node does not expose decl/num_args cleanly; continue walking children.
             pass
         try:
             stack.extend(node.children())
         except Exception:
+            # Non-compound or opaque Z3 node without traversable children.
             pass
     return False
 

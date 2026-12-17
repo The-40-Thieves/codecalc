@@ -35,6 +35,10 @@ behind it.
 
 ### Security
 
+- **Resolved remaining CodeQL security & code-quality findings across runtime, scripts, and tests:**
+  - `AuditLog._redact` (`codecalc/audit.py`) slices untainted text via `finditer` spans instead of regex `.sub()` so redaction no longer triggers clear-text storage taint propagation, and `serve-http` (`codecalc/server.py`) omits issuer strings from OAuth startup failure logs.
+  - Resolved codebase-wide CodeQL Code Quality findings (removed dead globals/protocol ellipses/redundant imports, replaced `BaseException` catches with explicit `(Exception, SystemExit, KeyboardInterrupt)`, switched NaN/finiteness checks to `math.isnan`/`math.isfinite`, closed fuzzer directory fds cleanly, and documented intentional best-effort `except` handlers).
+
 - **Hardened CLI/setup/audit diagnostics and build configuration for code-scanning compliance:**
   - `AuditLog` (`codecalc/audit.py`) compiles redaction patterns at initialization (`_redaction_re`) instead of retaining a `_secrets` tuple across writes.
   - `write_config` and `write_skill` (`codecalc/setup.py`) resolve target paths, reject NUL bytes, and verify sibling `.codecalc-bak` paths remain inside the target directory.

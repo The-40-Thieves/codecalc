@@ -80,8 +80,7 @@ def expected_tool_count() -> int:
     README == registry, and these tests prove served == README.
     """
     import re
-    from pathlib import Path
-    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    readme = (pathlib.Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
     m = re.search(r"as \*\*(\d+) MCP tools\*\*", readme)
     if m is None:
         raise RuntimeError("README.md no longer states 'as **N MCP tools**'; update expected_tool_count()")

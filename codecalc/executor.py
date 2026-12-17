@@ -302,6 +302,7 @@ def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0):
             resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         except (ValueError, OSError):
+            # Best-effort sandbox hardening; platform/parent rlimits may disallow setting caps.
             pass
 
     return _apply
@@ -335,6 +336,7 @@ def session_worker_limits():
             resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         except (ValueError, OSError):
+            # Best-effort session worker hardening; outer sandbox limits still apply.
             pass
 
     return _apply
@@ -376,6 +378,7 @@ def _kill_group(proc: subprocess.Popen) -> None:
             except subprocess.TimeoutExpired:
                 pass
         except (ProcessLookupError, PermissionError, OSError):
+            # Group may already have exited; fall through to unconditional SIGKILL below.
             pass
     if IS_WINDOWS:
         # /T kills the tree, /F forces it. Spawned with CREATE_NEW_PROCESS_GROUP
@@ -384,10 +387,12 @@ def _kill_group(proc: subprocess.Popen) -> None:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
+            # Fall back to direct proc.kill() below if taskkill fails or times out.
             pass
         try:
             proc.kill()
         except Exception:
+            # Process already terminated.
             pass
         return
     try:
@@ -396,6 +401,7 @@ def _kill_group(proc: subprocess.Popen) -> None:
         try:
             proc.kill()
         except Exception:
+            # Process already terminated.
             pass
 
 
@@ -434,11 +440,13 @@ def _reap_group(proc: subprocess.Popen) -> None:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
+            # Tree reap after exit is best-effort; child already terminated.
             pass
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
+        # Empty process group raises ProcessLookupError once already reaped.
         pass
 
 
@@ -561,11 +569,13 @@ def _feed_stdin(proc: subprocess.Popen, data: bytes) -> None:
         if data:
             proc.stdin.write(data)
     except (BrokenPipeError, OSError, ValueError):
+        # Child exited or closed stdin early; close write end in finally.
         pass
     finally:
         try:
             proc.stdin.close()
         except (OSError, ValueError):
+            # Stream already closed on early exit.
             pass
 
 
@@ -1652,6 +1662,7 @@ def _probe_no_net_kernel_enforcement(*, timeout: float = 15,
         try:
             proc.communicate(timeout=drain_timeout)
         except subprocess.TimeoutExpired:
+            # Grandchild may hold pipe fd open; treat probe as unsuccessful.
             pass
         return False
     if proc.returncode != 0:
@@ -2149,6 +2160,7 @@ def probe() -> dict:
             if isinstance(data, dict):
                 return data
         except Exception:
+            # Native probe failed or unavailable; fall through to Python runtime probe.
             pass
     # Python fallback: check the primary command of each language
     out = {}
