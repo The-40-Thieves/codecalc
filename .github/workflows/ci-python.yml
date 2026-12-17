@@ -40,7 +40,7 @@ jobs:
       # The ruleset and every exception live in pyproject.toml with a written reason each. The
       # residual on codecalc/ and tests/ is a genuine 0, so this GATES: any new finding is red.
       - name: ruff check
-        run: uvx --from 'ruff==0.16.1' ruff check codecalc/ tests/ scripts/
+        run: uvx --no-build --from 'ruff==0.16.1' ruff check codecalc/ tests/ scripts/
       # A `ruff check` over a path that matches nothing exits 0, which is indistinguishable from a
       # clean tree — the same shape as every other source-scan gate in this repo. Assert the file
       # count so a package rename fails the job rather than silently disabling it.
@@ -59,6 +59,8 @@ jobs:
     # `import resource` and that module does not exist on Windows.
     name: tests (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONPATH: ${{ github.workspace }}
     strategy:
       fail-fast: false
       matrix:
@@ -108,7 +110,7 @@ jobs:
       # tested separately below with `uv pip install .`, which resolves from pyproject rather than
       # the lock — that step is what proves the extras are actually optional.
       - name: install (locked, with extras)
-        run: uv sync --locked --all-extras
+        run: uv sync --locked --no-build --no-install-project --all-extras
       # ── tree-sitter grammars are DOWNLOADED, not bundled ──────────────────────────────
       #
       # `tree-sitter-language-pack` ships a ~4.7 MB native extension and fetches each grammar on
@@ -135,7 +137,7 @@ jobs:
         # The pack decides this per-OS (platformdirs), so it is ASKED rather than assumed — a
         # hardcoded ~/.cache path would silently cache nothing on macOS and Windows, which is the
         # failure mode where the cache step looks green and does not work.
-        run: echo "dir=$(uv run --no-sync python scripts/prefetch_grammars.py --print-cache-dir)" >> "$GITHUB_OUTPUT"
+        run: echo "dir=$(uv run --no-sync --no-build python scripts/prefetch_grammars.py --print-cache-dir)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ steps.grammar-cache.outputs.dir }}
@@ -145,7 +147,7 @@ jobs:
         # Retries live inside the script (3 attempts, backoff) because a single attempt measures
         # the network rather than the grammar. A failure here names the grammar AND the exception,
         # which `_grammar_available` used to swallow entirely.
-        run: uv run --no-sync python scripts/prefetch_grammars.py
+        run: uv run --no-sync --no-build python scripts/prefetch_grammars.py
       # Pure-python parity suite: 19 ported calc features against known-good values. No sandbox, no
       # runtimes, no network — it should pass identically everywhere, which is exactly why it is the
       # cheapest signal that the arithmetic core did not regress.
@@ -153,7 +155,7 @@ jobs:
         shell: bash
         # The cheapest possible Windows regression test. Before the platform
         # split this raised ModuleNotFoundError: no module named 'resource'.
-        run: uv run --no-sync python -c "import codecalc, codecalc.executor, codecalc.sessions, codecalc.server; print('import ok on', __import__('sys').platform)"
+        run: uv run --no-sync --no-build python -c "import codecalc, codecalc.executor, codecalc.sessions, codecalc.server; print('import ok on', __import__('sys').platform)"
       # doctor is the documented install-verification step, so it has to
       # work on every OS a user installs on — and its exit code is load-bearing
       # (0 = can execute, 1 = cannot), which means a Dockerfile or provisioning
@@ -165,11 +167,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv run --no-sync python -m codecalc doctor
+          uv run --no-sync --no-build python -m codecalc doctor
           # --json must emit JSON and nothing else; a diagnostic whose
           # machine-readable mode also prints a banner cannot be piped.
-          uv run --no-sync python -m codecalc doctor --json > doctor.json
-          uv run --no-sync python -c "
+          uv run --no-sync --no-build python -m codecalc doctor --json > doctor.json
+          uv run --no-sync --no-build python -c "
           import json, sys
           d = json.load(open('doctor.json'))
           print('backend:', d['backend']['kind'], '| basis:', d['status_basis'],
@@ -185,8 +187,8 @@ jobs:
       - name: strict provider and gVisor launch contract
         shell: bash
         run: |
-          uv run --no-sync python tests/test_strict_providers.py
-          uv run --no-sync python tests/test_gvisor_runtime.py
+          uv run --no-sync --no-build python tests/test_strict_providers.py
+          uv run --no-sync --no-build python tests/test_gvisor_runtime.py
       # the SERVER half of the strict protocol — the authenticated `/v1`
       # service RemoteStrictExecutionProvider talks to. The protocol and auth
       # planes drive the REAL client against an in-process http.server over a
@@ -196,7 +198,7 @@ jobs:
       # GitHub) and RUNS on Cave, the same posture as the conformance suite below.
       - name: strict execution service (protocol + auth; real runsc skips)
         shell: bash
-        run: uv run --no-sync python tests/test_strict_service.py
+        run: uv run --no-sync --no-build python tests/test_strict_service.py
       # Image residual: the published-image digest lock resolves to the
       # digest publish-executor-image.yml pins, and the digest-required EXECUTION
       # path fails closed when nothing is published yet — never falling back to
@@ -205,7 +207,7 @@ jobs:
       # contract above.
       - name: strict published-image digest lock (fail-closed execution path)
         shell: bash
-        run: uv run --no-sync python tests/test_strict_image_lock.py
+        run: uv run --no-sync --no-build python tests/test_strict_image_lock.py
       # The REAL hostile-workload conformance. It launches the executor
       # image under `--runtime=runsc` and drives fork/memory bombs, descendant
       # escape, egress and filesystem escape through real containers. GitHub
@@ -217,7 +219,7 @@ jobs:
       # skip) fails the build even where the boundary cannot be exercised.
       - name: gVisor hostile-workload conformance (skips without runsc)
         shell: bash
-        run: uv run --no-sync python tests/test_gvisor_conformance.py
+        run: uv run --no-sync --no-build python tests/test_gvisor_conformance.py
       # The provider boundary and the execution service. Neither ran in CI at
       # all before this — seven suites do not, and these two are where the
       # ComputationSpec identity and the execution receipt
@@ -236,31 +238,31 @@ jobs:
       - name: extension SDK (framework + language packs, renderers, verifiers)
         shell: bash
         run: |
-          uv run --no-sync python tests/test_extensions.py
-          uv run --no-sync python tests/test_language_packs.py
-          uv run --no-sync python tests/test_renderers.py
-          uv run --no-sync python tests/test_verifiers.py
-          uv run --no-sync python tests/test_extension_compat_ranges.py
-          uv run --no-sync python tests/test_compare_execution_retry.py
+          uv run --no-sync --no-build python tests/test_extensions.py
+          uv run --no-sync --no-build python tests/test_language_packs.py
+          uv run --no-sync --no-build python tests/test_renderers.py
+          uv run --no-sync --no-build python tests/test_verifiers.py
+          uv run --no-sync --no-build python tests/test_extension_compat_ranges.py
+          uv run --no-sync --no-build python tests/test_compare_execution_retry.py
       - name: provider boundary and execution service (spec identity + receipt)
         shell: bash
         run: |
-          uv run --no-sync python tests/test_providers.py
-          uv run --no-sync python tests/test_execution_service.py
+          uv run --no-sync --no-build python tests/test_providers.py
+          uv run --no-sync --no-build python tests/test_execution_service.py
       # Native streaming runs in the caller's workdir (per-run dependencies, issue #352).
       - name: streaming workdir (supplied vs owned directory, fallback, native dependency import)
         shell: bash
         run: uv run --no-sync --no-build python tests/test_stream_workdir.py
       - name: calc parity
         shell: bash
-        run: uv run --no-sync python tests/test_calc_port.py
+        run: uv run --no-sync --no-build python tests/test_calc_port.py
       # The translate/optimize correctness gate. Also pure: classify_case and aggregate take
       # executor result dicts, so the decision logic runs here without a sandbox or two runtimes.
       # That split is why this suite exists at all — the old logic could only be reached by actually
       # running two programs, so the trust boundary of translate_code was never tested anywhere.
       - name: translation verification gate
         shell: bash
-        run: uv run --no-sync python tests/test_translation_verify.py
+        run: uv run --no-sync --no-build python tests/test_translation_verify.py
       # the grade vocabulary (cross_checked / solver_proven / ungraded,
       # plus the reserved executed) derived from evidence verify_translation,
       # verify_optimization and z3_check already emit. Mostly pure — fixtures are
@@ -270,7 +272,7 @@ jobs:
       # extras this job's `--all-extras` install already provides.
       - name: grade vocabulary derivation rules
         shell: bash
-        run: uv run --no-sync python tests/test_grades.py
+        run: uv run --no-sync --no-build python tests/test_grades.py
       # The Mann-Whitney U primitive verify_optimization's significance test is
       # built on (codecalc/stats.py). Pure stdlib math — no sandbox, no z3 — so it
       # runs everywhere: exact-enumeration counts cross-checked against a
@@ -279,7 +281,7 @@ jobs:
       # fallback, and the effect-size sign convention.
       - name: Mann-Whitney U statistic (verify_optimization's significance test)
         shell: bash
-        run: uv run --no-sync python tests/test_stats.py
+        run: uv run --no-sync --no-build python tests/test_stats.py
       # Session workspace confinement. Also sandbox-free: _jail() is path logic over a tempdir, so
       # the boundary can be checked on any runner rather than only where a session can be started.
       # The protocol gate. Asserts the NEGOTIATED version from a real connection,
@@ -288,7 +290,7 @@ jobs:
       # it would be a version string mistaken for a running protocol.
       - name: MCP protocol conformance (2026-07-28)
         shell: bash
-        run: uv run --no-sync python tests/test_mcp_protocol.py
+        run: uv run --no-sync --no-build python tests/test_mcp_protocol.py
       # The result contract, validated rather than described. scripts/check_contract.py (in
       # ci-security) proves the published schema matches the module that generates it; this proves
       # the schema is a loadable JSON Schema 2020-12 document and that real results — every verdict,
@@ -298,7 +300,7 @@ jobs:
       # claim is that the two backends agree, and the fallback is what Windows and unbuilt hosts get.
       - name: result contract (schema validity + product conformance)
         shell: bash
-        run: uv run --no-sync python tests/test_contract.py
+        run: uv run --no-sync --no-build python tests/test_contract.py
       # the stable error-code taxonomy. Pure logic over
       # classify()/ensure_code() plus a handful of symbolic calls (sympy, from
       # --all-extras) — no sandbox, no runtimes — so it runs on the full matrix.
@@ -309,7 +311,7 @@ jobs:
       # 3.14 — a version-dependent code that only the 3.14 leg here can catch.
       - name: error-code taxonomy (result contract codes)
         shell: bash
-        run: uv run --no-sync python tests/test_error_codes.py
+        run: uv run --no-sync --no-build python tests/test_error_codes.py
       # the offline skill-miss detector (a side-car module under scripts/,
       # imported here the same way the fuzzer is by its own smoke test):
       # finds a conversation turn whose text implies a SKILL.md-mandated
@@ -321,7 +323,7 @@ jobs:
       # "CI-invoked scripts" count.
       - name: skill-miss detector (offline SKILL.md-trigger measurement)
         shell: bash
-        run: uv run --no-sync python tests/test_skill_detect.py
+        run: uv run --no-sync --no-build python tests/test_skill_detect.py
       # behavioral floor: every public sympy-backed tool must reject an
       # oversized expression VIA THE LENGTH CAP (before sp.sympify), not via the
       # "stack overflow" message backstop. Pure logic over the tool surface (no
@@ -332,12 +334,12 @@ jobs:
       # let through.
       - name: expression length cap (every sympy entry point, before parse)
         shell: bash
-        run: uv run --no-sync python tests/test_expr_length_cap.py
+        run: uv run --no-sync --no-build python tests/test_expr_length_cap.py
       # Boundary and exact-value checks for the five top mutation-survivor
       # guards in safe_expr.py: thresholds inclusive, magnitudes exact, reasons pinned.
       - name: magnitude boundaries (safe_expr guards, at and past each threshold)
         shell: bash
-        run: uv run --no-sync python tests/test_magnitude_boundaries.py
+        run: uv run --no-sync --no-build python tests/test_magnitude_boundaries.py
       # convert_units on same-scale temperature pairs (issue #350): every alias
       # pair within one scale is an identity; cross-scale anchors still hold.
       - name: temperature identity conversions (same-scale pairs, anchors, mixing)
@@ -349,7 +351,7 @@ jobs:
       # alongside the other protocol-neutral suites rather than in `sandbox`.
       - name: run supervisor lifecycle
         shell: bash
-        run: uv run --no-sync python tests/test_run_supervisor.py
+        run: uv run --no-sync --no-build python tests/test_run_supervisor.py
       # sixth criterion: output backpressure cannot deadlock the payload
       # or supervisor. Unlike the lifecycle suite above (fake providers, no real
       # output), this drives the REAL path — RunSupervisor's thread pool ->
@@ -360,40 +362,40 @@ jobs:
       # backend here and the pure-Python fallback the matrix leg uses.
       - name: run supervisor output backpressure (no deadlock)
         shell: bash
-        run: uv run --no-sync python tests/test_run_supervisor_backpressure.py
+        run: uv run --no-sync --no-build python tests/test_run_supervisor_backpressure.py
       # doctor in the environments it exists to diagnose: no native executor, no
       # runtimes, a resolved-but-unrunnable command, an unwritable workspace. A
       # diagnostic is only worth having if it is right about a BROKEN host, and a
       # green runner exercises none of those.
       - name: doctor diagnostics (degraded environments)
         shell: bash
-        run: uv run --no-sync python tests/test_doctor.py
+        run: uv run --no-sync --no-build python tests/test_doctor.py
       # `tier` (resolution vs reliability) on list_languages/runtimes_status,
       # plus the fail-first proof that scripts/check_runtime_tiers.py actually goes
       # red on a seeded wrong tier — run here, not just as its own CI job, so the
       # gate's own correctness is asserted rather than merely invoked.
       - name: runtime reliability tiers (resolution vs CI-verified reliability)
         shell: bash
-        run: uv run --no-sync python tests/test_runtime_tiers.py
+        run: uv run --no-sync --no-build python tests/test_runtime_tiers.py
       # tree-sitter vs the regex heuristic it replaced. Pure: parsing only, no
       # sandbox, so it runs on all three OSes — which also proves the
       # pre-compiled grammar wheels resolve on each of them.
       - name: tree-sitter analyser (differential vs regex)
         shell: bash
-        run: uv run --no-sync python tests/test_parsing_vs_regex.py
+        run: uv run --no-sync --no-build python tests/test_parsing_vs_regex.py
       # install_package must not write outside the workspace. Static assertions on
       # the installer table: a test that actually installed something would need
       # the network and would, on regression, do the damage it checks for.
       - name: package install isolation
         shell: bash
-        run: uv run --no-sync python tests/test_package_isolation.py
+        run: uv run --no-sync --no-build python tests/test_package_isolation.py
       # CODECALC_PACKAGE_ALLOWLIST is unset by default (no behaviour
       # change) but deny-by-default once configured, with subprocess.run
       # stubbed so a denial is asserted PRE-side-effect rather than trusted
       # from the return value alone.
       - name: package install allowlist (deny-by-default)
         shell: bash
-        run: uv run --no-sync python tests/test_package_allowlist.py
+        run: uv run --no-sync --no-build python tests/test_package_allowlist.py
       # the capability broker (approved never exceeds requested),
       # deny-by-default network as a policy option, and the append-only audit
       # stream. All three run against synthetic providers / injected clocks —
@@ -405,22 +407,22 @@ jobs:
       - name: capability broker, network policy, and audit stream
         shell: bash
         run: |
-          uv run --no-sync python tests/test_capability_broker.py
-          uv run --no-sync python tests/test_network_policy.py
-          uv run --no-sync python tests/test_audit_log.py
+          uv run --no-sync --no-build python tests/test_capability_broker.py
+          uv run --no-sync --no-build python tests/test_network_policy.py
+          uv run --no-sync --no-build python tests/test_audit_log.py
       # CODECALC_TOOLS group filtering. Protocol-neutral (spawns
       # `python -c` importing codecalc.server under a controlled environment,
       # no sandbox or native executor needed), so it belongs beside the suite
       # above rather than the sandbox-only jobs.
       - name: tool-surface groups (CODECALC_TOOLS)
         shell: bash
-        run: uv run --no-sync python tests/test_tool_groups.py
+        run: uv run --no-sync --no-build python tests/test_tool_groups.py
       # Regressions from the 2026-08-08 bug sweep: lost exactness, wrong widths,
       # crashes on ordinary inputs, a dead ns path, and documented constant
       # names that resolved to nothing.
       - name: bug-sweep regressions
         shell: bash
-        run: uv run --no-sync python tests/test_bug_sweep.py
+        run: uv run --no-sync --no-build python tests/test_bug_sweep.py
       # THE-1095 round 14 (coordinator review of 7630e87): this file had
       # no step at all, so CI never ran it — the branch-vs-main
       # differential corpus (Codex's own request, verify-1095-r13.log)
@@ -428,7 +430,7 @@ jobs:
       # next to bug-sweep above.
       - name: branch-vs-main differential corpus
         shell: bash
-        run: uv run --no-sync python tests/test_differential_corpus.py
+        run: uv run --no-sync --no-build python tests/test_differential_corpus.py
       # THE-1095 round 14 item 1 (round 15, grok issue 3: made portable
       # across this job's own OS matrix, and switched from a random
       # sample of 30 to a deterministic SHARD so all six (os, python)
@@ -441,13 +443,13 @@ jobs:
       # with no step never runs in CI at all.
       - name: measured-safe-callables allowlist sample
         shell: bash
-        run: uv run --no-sync python tests/test_measured_safe_callables.py
+        run: uv run --no-sync --no-build python tests/test_measured_safe_callables.py
       - name: session jail
         shell: bash
         # Path confinement is where platforms differ most: Windows has drive
         # letters, case-insensitive paths and a different separator, and the
         # boundary check must hold under all of them.
-        run: uv run --no-sync python tests/test_session_jail.py
+        run: uv run --no-sync --no-build python tests/test_session_jail.py
       # tests/test_execution_service.py already runs above ("provider boundary
       # and execution service (spec identity + receipt)") — that step now also
       # covers run_submit/run_inspect/run_cancel (fake providers, no
@@ -458,7 +460,7 @@ jobs:
       # a platform difference breaks quietly — session workers, file
       # descriptors, subprocess semantics — so they run on all three.
       - name: session + worker regressions
-        run: uv run --no-sync python tests/test_python_sweep.py
+        run: uv run --no-sync --no-build python tests/test_python_sweep.py
       # Reliability-tier evidence for the compiled `tested` languages: compiles
       # and runs a real rust and go program through the execute path and asserts
       # the computed stdout. Linux leg only, and there a missing toolchain FAILS
@@ -471,35 +473,35 @@ jobs:
         if: runner.os == 'Linux'
         env:
           CODECALC_REQUIRE_TIER_EVIDENCE: '1'
-        run: uv run --no-sync python tests/test_tier_evidence.py
+        run: uv run --no-sync --no-build python tests/test_tier_evidence.py
       # CODECALC_SESSION_IDLE_TTL_SECONDS is unset by default (no
       # expiry, ever) but reaps an idle worker on next access once
       # configured. Covers both worker languages and asserts on the OS-level
       # PID, not just the in-memory bookkeeping — same platform reasoning as
       # the sweep above.
       - name: session idle-expiry
-        run: uv run --no-sync python tests/test_session_idle_expiry.py
+        run: uv run --no-sync --no-build python tests/test_session_idle_expiry.py
       # per-session/global disk quotas, per-artifact size/count caps,
       # the host-free-space floor, and doctor's reporting of all of them.
       # Platform-neutral (only shutil.disk_usage and plain file I/O), so this
       # runs on all three the same way the sweeps above do.
       - name: session disk quotas
-        run: uv run --no-sync python tests/test_session_quota.py
+        run: uv run --no-sync --no-build python tests/test_session_quota.py
       # `codecalc status`/`cleanup` (read-only snapshot + the
       # dry-run-by-default disk reclaimer) and audit-log size rotation.
       # Platform-neutral (plain file I/O, subprocess, no sandbox or native
       # executor), so this runs on all three the same way the quota suite
       # above does.
       - name: status/cleanup CLI + audit-log rotation
-        run: uv run --no-sync python tests/test_ops.py
+        run: uv run --no-sync --no-build python tests/test_ops.py
       # No network needed and none permitted: this asserts the package cannot
       # make an outbound request at all, so it cannot flake on connectivity.
       - name: offline guarantee (no network calls anywhere)
-        run: uv run --no-sync python tests/test_offline.py
+        run: uv run --no-sync --no-build python tests/test_offline.py
       # Pure Python and no toolchain needed, so it belongs on the matrix rather
       # than in the sandbox job.
       - name: absent-input regressions
-        run: uv run --no-sync python tests/test_absent_input_sweep.py
+        run: uv run --no-sync --no-build python tests/test_absent_input_sweep.py
 
       # ── the BASE install, without the extras (#88) ───────────────────────
       #
@@ -515,7 +517,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv venv /tmp/base-venv
+          UV_PROJECT_ENVIRONMENT=/tmp/base-venv uv sync --locked --no-build --no-install-project --no-dev
           # Windows venvs put the interpreter in Scripts/python.exe, not
           # bin/python. Hardcoding the POSIX layout failed both Windows legs
           # with "No virtual environment ... found for path .../bin/python" —
@@ -523,7 +525,6 @@ jobs:
           BASE_PY=/tmp/base-venv/bin/python
           [ -x "$BASE_PY" ] || BASE_PY=/tmp/base-venv/Scripts/python.exe
           echo "base interpreter: $BASE_PY"
-          uv pip install --python "$BASE_PY" .
           # The server must IMPORT. This is the regression that would hurt
           # most: an import error here is a server that will not start at all.
           "$BASE_PY" -c "import codecalc.server; print('import ok')"
@@ -556,7 +557,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          backend=$(uv run --no-sync python -c 'from codecalc import executor; print(executor.backend())')
+          backend=$(uv run --no-sync --no-build python -c 'from codecalc import executor; print(executor.backend())')
           echo "backend: $backend"
           [ "$backend" = "python" ] || { echo "::error::backend is '$backend', expected 'python' — this job is the fallback's only coverage."; exit 1; }
 
@@ -565,7 +566,7 @@ jobs:
       # file used to skip its entire body without a native executor and exit 0,
       # so on this job it was a green check covering nothing.
       - name: platform contract (fallback tells the truth)
-        run: uv run --no-sync python tests/test_platform_contract.py
+        run: uv run --no-sync --no-build python tests/test_platform_contract.py
 
       # LAST IN THE JOB. The fork-bomb assertions drive the machine's process
       # count to the ceiling, so anything that needs to spawn must already have
@@ -588,12 +589,12 @@ jobs:
       # Windows still self-skips the fork probe (os.fork does not exist there)
       # and covers the ceiling with the portable spawn probe instead.
       - name: security regressions (on the fallback)
-        run: uv run --no-sync python tests/test_security.py
+        run: uv run --no-sync --no-build python tests/test_security.py
       # `serve-http --oauth-issuer`: real subprocesses, real loopback HTTP,
       # an in-process fake issuer minting real JWTs — no dependency on the
       # native executor, so it belongs here rather than in `sandbox` below.
       - name: serve-http OAuth bearer-token validation
-        run: uv run --no-sync python tests/test_serve_http_oauth.py
+        run: uv run --no-sync --no-build python tests/test_serve_http_oauth.py
 
   sandbox:
     # The security suite. Split out from `tests` because it needs the Rust binary built first, and
@@ -606,6 +607,8 @@ jobs:
     # against the real binary.
     name: sandbox + security (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONPATH: ${{ github.workspace }}
     strategy:
       fail-fast: false
       matrix:
@@ -645,7 +648,7 @@ jobs:
             Write-Host "Defender exclusion skipped: $_"
           }
       - name: install (locked)
-        run: uv sync --locked --all-extras
+        run: uv sync --locked --no-build --no-install-project --all-extras
       # codecalc/executor.py picks the binary out of bin/ by architecture. Build it into place so
       # the suite exercises the RUST path — the production one. Without this step every executor
       # assertion below would silently run against the pure-Python fallback instead, testing the
@@ -654,7 +657,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --manifest-path executor/Cargo.toml
+          cargo build --release --locked --manifest-path executor/Cargo.toml
           mkdir -p bin
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp executor/target/release/codecalc-exec.exe bin/
@@ -676,7 +679,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          backend=$(uv run --no-sync python -c 'from codecalc import executor; print(executor.backend())')
+          backend=$(uv run --no-sync --no-build python -c 'from codecalc import executor; print(executor.backend())')
           echo "backend: $backend"
           [ "$backend" = "rust" ] || { echo "::error::backend is '$backend', expected 'rust' — the suite would be testing the fallback."; exit 1; }
       # The MCP surface is how every consumer reaches this code. A tool that raises on import, or a
@@ -690,7 +693,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv run --no-sync python tests/test_executor_sweep.py | tee /tmp/executor-sweep.out
+          uv run --no-sync --no-build python tests/test_executor_sweep.py | tee /tmp/executor-sweep.out
 
           # FLOOR: this file resolves the binary via tests/_helpers.resolve_native_executor
           # — the SAME resolution codecalc/executor.py uses (CODECALC_EXEC_BIN first, then
@@ -715,7 +718,7 @@ jobs:
       - name: translation/optimization verification gate (native executor path)
         shell: bash
         run: |
-          uv run --no-sync python tests/test_translation_verify.py 2>&1 | tee /tmp/translation-verify.out
+          uv run --no-sync --no-build python tests/test_translation_verify.py 2>&1 | tee /tmp/translation-verify.out
           exit "${PIPESTATUS[0]}"
       # FLOOR, same reason as the executor-sweep grep above: both live real-win
       # checks in that file now calibrate against the runner and SKIP (with a
@@ -759,13 +762,13 @@ jobs:
       # skipped on Windows for the same class of reason).
       - name: session artifacts against the real Rust backend
         if: runner.os == 'Linux'
-        run: uv run --no-sync python tests/test_execution_service.py
+        run: uv run --no-sync --no-build python tests/test_execution_service.py
       # Asserts that every ceiling NOT named in `unenforced` actually bites on
       # THIS platform — the half of the promise that cannot be checked by
       # reading the code, because a limit that is set but ignored looks exactly
       # like one that is enforced until something exceeds it.
       - name: platform contract (unenforced tells the truth)
-        run: uv run --no-sync python tests/test_platform_contract.py
+        run: uv run --no-sync --no-build python tests/test_platform_contract.py
       # The AppContainer strict backend, bounded to what CI can see:
       # the source contract runs on every OS here; on windows-latest the runtime
       # smoke sets CODECALC_WIN_APPCONTAINER=1 and confirms the executor still
@@ -777,7 +780,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv run --no-sync python tests/test_appcontainer.py | tee /tmp/appcontainer.out
+          uv run --no-sync --no-build python tests/test_appcontainer.py | tee /tmp/appcontainer.out
 
           # FLOOR, same resolution and same reason as the "executor regressions" step above —
           # this file also switched from a hardcoded `bin/codecalc-exec` + `.exists()` check to
@@ -788,7 +791,7 @@ jobs:
             exit 1
           fi
       - name: runtime self-update tools
-        run: uv run --no-sync python tests/test_runtimes_mcp.py
+        run: uv run --no-sync --no-build python tests/test_runtimes_mcp.py
       # MCP-stdio round-trips that EXECUTE code (python3) and drive sessions,
       # files, artifacts, streaming, packages and units through the real server.
       # They need the built executor and a working python3 runtime. This job is
@@ -803,7 +806,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv run --no-sync python tests/test_features.py | tee /tmp/features.out
+          uv run --no-sync --no-build python tests/test_features.py | tee /tmp/features.out
 
           # FLOOR: main() (session lifecycle, files, artifacts, verdicts,
           # compact mode, streaming, package install — the whole surface this
@@ -829,15 +832,15 @@ jobs:
           fi
       - name: MCP resources + session_run + units (gap items 1-4)
         if: runner.os == 'Linux'
-        run: uv run --no-sync python tests/test_gap4.py
+        run: uv run --no-sync --no-build python tests/test_gap4.py
       - name: MCP stdio surface answers (values, not just non-empty)
         if: runner.os == 'Linux'
-        run: uv run --no-sync python tests/test_mcp.py
+        run: uv run --no-sync --no-build python tests/test_mcp.py
       - name: MCP stdio round-trip
         shell: bash
         run: |
           set -euo pipefail
-          uv run --no-sync python tests/test_mcp_all.py | tee /tmp/mcp.out
+          uv run --no-sync --no-build python tests/test_mcp_all.py | tee /tmp/mcp.out
 
           # FLOOR on the TOOL SURFACE, not on the absence of the word "error" in the output.
           # tests/test_mcp_all.py now asserts this itself, and asserts the ANSWERS its tools give
@@ -852,28 +855,28 @@ jobs:
           # (a count passes when one tool is lost and another gained), and it asserts
           # against the silent path that actually exists, a duplicate name that add_tool discards
           # with a warning nothing reads, rather than a schema failure, which RAISES.
-          uv run --no-sync python scripts/check_tool_names.py /tmp/mcp.out
+          uv run --no-sync --no-build python scripts/check_tool_names.py /tmp/mcp.out
       # Every registered tool carries a complete ToolAnnotations, no
       # calculator-group tool is non-read-only, and the typed `-> dict[str, Any]`
       # returns actually populate structuredContent (with the contract stamp
       # inside it) rather than only the text block.
       - name: tool annotations + structured output
-        run: uv run --no-sync python tests/test_tool_annotations.py
+        run: uv run --no-sync --no-build python tests/test_tool_annotations.py
       # Server-side policy `_meta` lands on exactly the tools it is
       # supposed to, and nowhere else.
       - name: tool policy metadata
-        run: uv run --no-sync python tests/test_tool_meta.py
+        run: uv run --no-sync --no-build python tests/test_tool_meta.py
       # MCP Apps ui:// views for verify_translation/verify_optimization: the
       # resources list/read correctly, the _meta.ui shape matches the spec,
       # and tools/call is unchanged for hosts without Apps support.
       - name: MCP Apps verification views
-        run: uv run --no-sync python tests/test_mcp_apps_views.py
+        run: uv run --no-sync --no-build python tests/test_mcp_apps_views.py
       # every declared tool names a real CODECALC_TOOLS group, and the default
       # (unset) configuration still registers all of them — the tool-surface-reduction
       # analogue of the check just above. Needs `mcp` installed to import codecalc.server,
       # which is why it lives here rather than the stdlib-only ci-security gates.
       - name: tool groups (CODECALC_TOOLS invariant)
-        run: uv run --no-sync python scripts/check_tool_groups.py
+        run: uv run --no-sync --no-build python scripts/check_tool_groups.py
       # LAST STEP IN THE JOB, deliberately. The fork-bomb assertions are the only
       # destructive thing here: they drive the process count to the limit, and on
       # a 3-core macOS runner the reaping is slow enough that the NEXT step's
@@ -887,7 +890,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv run --no-sync python tests/test_security.py | tee /tmp/sec.out
+          uv run --no-sync --no-build python tests/test_security.py | tee /tmp/sec.out
 
           # Count with BASH BUILTINS ONLY — no grep, no sleep, no subshell.
           #
