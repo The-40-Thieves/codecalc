@@ -28,10 +28,9 @@
 #   bash/awk (base image)       jq        sqlite3   lua
 #   c / cpp (gcc, g++)
 #
-# `go` was tried and dropped: `golang-go` on Debian bookworm pulls in
-# ~450MB (golang-1.19-go + golang-1.19-src) on its own — roughly a third of
-# this image's total size for one language — measured with `docker history`,
-# not assumed.
+# `go` was tried and dropped: `golang-go` on Debian pulls in ~450MB on
+# its own — roughly a third of this image's total size for one language —
+# measured with `docker history` on bookworm, not assumed.
 #
 # Anything else (`go`, `rust`, `java`, `csharp`, `swift`, `kotlin`, `deno`,
 # `bun`, `typescript`, `r`, `elixir`, `erlang`, `zig`, `fortran`, `gleam`,
@@ -40,7 +39,7 @@
 # is the honest state, not an error. Extend this Dockerfile with more
 # `apt-get install` targets (and, for `lua`, a PATH symlink — see below) if
 # your use case needs a runtime that isn't here.
-FROM python:3.12-slim-bookworm
+FROM python:3.13-slim-trixie
 
 LABEL org.opencontainers.image.title="codecalc" \
       org.opencontainers.image.description="Code & logic calculator MCP server: execute code in multiple languages, symbolic math, SMT logic, complexity analysis. Runs codecalc's default rlimit sandbox (NOT the opt-in gVisor strict boundary, which needs host Docker+runsc outside this container)." \
@@ -77,20 +76,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 #  (1) matches what a plain `pip install codecalc` gives every other user
 #      (pyproject.toml's own tradeoff: the symbolic/parsing extras are ~90MB
 #      that a caller who "only runs code" shouldn't have to download);
-#  (2) measured on this box: z3-solver's latest resolvable version (5.1.0.0,
-#      satisfying codecalc's `z3-solver>=4.13,<6`) currently ships NO
-#      prebuilt wheel for linux/arm64 on PyPI — only an sdist that needs
-#      cmake/ninja to build, which this image doesn't carry. Since the
-#      Docker MCP Catalog build is expected to target both amd64 and arm64,
-#      pulling `[full]` in here would make the arm64 build brittle against
-#      an upstream wheel-availability gap that is unrelated to this image.
+#  (2) z3-solver>=5.5 now publishes prebuilt linux/arm64 wheels on PyPI,
+#      but keeping the default image slim keeps the container small for callers
+#      who only execute code (`--build-arg CODECALC_EXTRA=full` now works on
+#      both amd64 and arm64).
 # The wheel bundles the Rust codecalc-exec binary for this platform, so
 # `execute_code` and every non-symbolic tool work with nothing to compile.
 # `evaluate_expression` / `z3_check` / `solve_linear` /
 # `analyze_complexity`'s parsing report "extra not installed" inside this
 # image — `codecalc doctor` surfaces exactly that, by design (see
-# pyproject.toml). Rebuild with `--build-arg CODECALC_EXTRA=full` (x86_64
-# only, until the arm64 z3-solver wheel gap above closes) to get them.
+# pyproject.toml). Rebuild with `--build-arg CODECALC_EXTRA=full` to get them.
 ARG CODECALC_VERSION=0.13.0
 ARG CODECALC_EXTRA=
 RUN pip install --no-cache-dir "codecalc${CODECALC_EXTRA:+[$CODECALC_EXTRA]}==${CODECALC_VERSION}"

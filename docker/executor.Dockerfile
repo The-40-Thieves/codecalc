@@ -10,7 +10,7 @@
 # Multi-stage: the builder compiles the Rust core from source (so the binary in
 # the image is provably built from this repo, not copied from a dev box), and
 # the final stage is a minimal glibc runtime with nothing but python3 and the
-# executor. Both stages are bookworm/glibc so the binary and shim built in the
+# executor. Both stages are trixie/glibc so the binary and shim built in the
 # first stage run unchanged in the second.
 #
 # BUILD (from the repo root, on a runsc-capable host — see scripts/build_executor_image.sh):
@@ -24,7 +24,7 @@
 # the conformance suite); it is not the execution-path image.
 
 # ── builder: compile codecalc-exec + blocknet.so from source ────────────────
-FROM rust:1-slim-bookworm AS builder
+FROM rust:1-slim-trixie AS builder
 
 # cc for build.rs's blocknet shim (-shared -fPIC). Nothing else is needed:
 # the crate has no system dependencies of its own.
@@ -46,7 +46,7 @@ RUN RUSTC_WRAPPER= cargo build --release --locked \
     && test -f target/release/blocknet.so
 
 # ── runtime: minimal, non-root, python3 + the executor ──────────────────────
-FROM python:3.12-slim-bookworm
+FROM python:3.13-slim-trixie
 
 # tini is an init, and it is REQUIRED, not cosmetic. `DockerGVisorRuntime` runs
 # `codecalc-exec` as the container command, which would otherwise be PID 1 — and

@@ -1131,13 +1131,16 @@ check("cached is derived from a grammar COUNT, not directory existence",
 _empty = pathlib.Path(_d) / "empty-grammar-cache"
 _empty.mkdir(exist_ok=True)
 try:
-    import tree_sitter_language_pack as _tslp
-    _saved_cd = _tslp.cache_dir
-    _tslp.cache_dir = lambda: str(_empty)
+    import tree_sitter_language_pack as _tslp  # noqa: F401
+
+    from codecalc import prefetch as _prefetch
+
+    _saved_cd = _prefetch._resolve_cache_dir
+    _prefetch._resolve_cache_dir = lambda: str(_empty)
     try:
         _cold = doctor._grammar_cache()
     finally:
-        _tslp.cache_dir = _saved_cd
+        _prefetch._resolve_cache_dir = _saved_cd
     check("an EMPTY cache directory reports cold, not warm",
           _cold["cached"] is False and _cold["grammars"] == 0,
           f"-> {_cold['cached']} / {_cold['grammars']}")
