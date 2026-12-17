@@ -1,5 +1,7 @@
 # codecalc — universal code & logic calculator for AI models
 
+[![codecalc project overview](https://the40thieves.dev/og/card/codecalc.svg?v=glass-1)](https://the40thieves.dev/codecalc/)
+
 <!-- mcp-name: io.github.The-40-Thieves/codecalc -->
 
 [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/The-40-Thieves/codecalc?utm_source=badge)
