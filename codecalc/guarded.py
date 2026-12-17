@@ -40,6 +40,7 @@ would be the failure this repository keeps correcting.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import ctypes
 import ctypes.wintypes
 import json
@@ -47,7 +48,7 @@ import os
 import queue
 import select
 import signal
-import subprocess
+import subprocess  # nosec B404 -- spawns fixed internal codecalc._guarded_worker only
 import sys
 import threading
 from pathlib import Path
@@ -205,17 +206,18 @@ class _SpawnWorker:
 
     def __init__(self, memory_mb: int) -> None:
         self.memory_mb = memory_mb
-        kwargs: dict = {
-            "stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
-            "stderr": subprocess.DEVNULL, "env": _spawn_env(),
-        }
+        worker_env = _spawn_env()
+        argv = [sys.executable, "-m", "codecalc._guarded_worker"]
         if os.name == "nt":
-            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            self.proc = subprocess.Popen(  # nosec B603  # nosemgrep
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                shell=False, env=worker_env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
         else:
-            kwargs["start_new_session"] = True
-        self.proc = subprocess.Popen(
-            [sys.executable, "-m", "codecalc._guarded_worker"], **kwargs
-        )
+            self.proc = subprocess.Popen(  # nosec B603  # nosemgrep
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                shell=False, env=worker_env, start_new_session=True,
+            )
         self.job = _create_windows_job(memory_mb)
         _assign_windows_job(self.job, self.proc)
         self._lines: queue.Queue[bytes] = queue.Queue()
@@ -226,11 +228,9 @@ class _SpawnWorker:
         if self.proc.stdout is None:
             return
         try:
-            for line in self.proc.stdout:
-                self._lines.put(line)
-        except Exception:
-            # Worker exited or closed stdout; notify waiter with EOF sentinel.
-            pass
+            with contextlib.suppress(Exception):
+                for line in self.proc.stdout:
+                    self._lines.put(line)
         finally:
             self._lines.put(b"")
 
@@ -241,24 +241,15 @@ class _SpawnWorker:
         _terminate_windows_job(self.job)
         self.job = None
         if os.name != "nt":
-            try:
+            with contextlib.suppress(OSError):
                 os.killpg(self.proc.pid, signal.SIGKILL)
-            except OSError:
-                # Worker group already exited before SIGKILL.
-                pass
         for stream in (self.proc.stdin, self.proc.stdout):
             if stream is not None:
-                try:
+                with contextlib.suppress(OSError):
                     stream.close()
-                except OSError:
-                    # Stream already closed on worker death.
-                    pass
-        try:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
             self.proc.kill()
             self.proc.wait(timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            # Best-effort teardown when process was already terminated by Job Object.
-            pass
 
 
 def _shutdown_spawn_worker() -> None:
@@ -284,7 +275,6 @@ def _get_spawn_worker(memory_mb: int) -> _SpawnWorker:
 def _run_spawned(fn, args: tuple, kwargs: dict, cpu_seconds: int,
                  memory_mb: int, wall_seconds: int) -> dict:
     """Run an allowlisted callable in the killable warm spawn worker."""
-    global _SPAWN_WORKER
     req = json.dumps({
         "module": fn.__module__, "name": fn.__name__,
         "args": list(args), "kwargs": kwargs,

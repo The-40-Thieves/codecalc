@@ -8,13 +8,11 @@ only imported lazily when an evaluation request arrives.
 
 from __future__ import annotations
 
-import importlib
 import json
 import sys
 
 from . import errors
 
-_ALLOWED_MODULES = frozenset({"codecalc.logic", "codecalc.exact", "codecalc.linalg"})
 _MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
 _OOM_PAYLOAD = json.dumps(
     errors.error_result(errors.RESOURCE_EXHAUSTED, "expression exhausted the memory ceiling")
@@ -30,18 +28,37 @@ def _error_json(exc: BaseException) -> str:
         return '{"ok": false, "error": "evaluation failed"}'
 
 
+def _load_target(module: str, name: str):
+    if not isinstance(name, str) or not name or name.startswith("__"):
+        return None
+    if module == "codecalc.logic":
+        from . import logic
+
+        return getattr(logic, name, None)
+    if module == "codecalc.exact":
+        from . import exact
+
+        return getattr(exact, name, None)
+    if module == "codecalc.linalg":
+        from . import linalg
+
+        return getattr(linalg, name, None)
+    return None
+
+
 def _invoke(req: dict) -> str:
     module = req.get("module")
     name = req.get("name")
     args = req.get("args", ())
     kwargs = req.get("kwargs", {})
-    if module not in _ALLOWED_MODULES or not isinstance(name, str) or name.startswith("__"):
+    if module not in ("codecalc.logic", "codecalc.exact", "codecalc.linalg") or not isinstance(
+        name, str
+    ) or name.startswith("__"):
         return json.dumps(errors.error_result(errors.PERMISSION_DENIED, "target not allowlisted"))
     if not isinstance(args, (list, tuple)) or not isinstance(kwargs, dict):
         return json.dumps(errors.error_result(errors.VALIDATION, "invalid worker arguments"))
     try:
-        mod = importlib.import_module(module)
-        fn = getattr(mod, name, None)
+        fn = _load_target(module, name)
         if not callable(fn):
             return json.dumps(errors.error_result(errors.VALIDATION, f"unknown callable {name!r}"))
         payload = json.dumps({"ok": True, "value": fn(*args, **kwargs)})
