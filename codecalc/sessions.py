@@ -245,6 +245,10 @@ _LOCK_FILE_NAME = ".codecalc-session-lock"
 #: ever creates the scratch directory at all.
 _RUNNER_SCRATCH_DIRNAME = registry.RUN_SCRATCH_DIRNAME
 
+#: Internal scratch temp directory created by `_worker_env()` for worker temp
+#: files; excluded alongside `_SPILL_DIRNAME` and `_RUNNER_SCRATCH_DIRNAME`.
+_TMP_DIRNAME = ".tmp"
+
 
 #: A Windows 8.3 "short name" always carries a literal `~` immediately
 #: followed by a digit (`CODECA~1`, `LOCKFI~2.TXT`) — the generated
@@ -389,7 +393,9 @@ def _is_runner_internal(rel_parts: tuple[str, ...]) -> bool:
     """
     if not rel_parts:
         return False
-    if _normalized_component_matches(rel_parts[0], _SPILL_DIRNAME, _RUNNER_SCRATCH_DIRNAME):
+    if _normalized_component_matches(
+        rel_parts[0], _SPILL_DIRNAME, _RUNNER_SCRATCH_DIRNAME, _TMP_DIRNAME,
+    ):
         return True
     if (any(part.casefold() == "__pycache__" for part in rel_parts)
             or rel_parts[-1].casefold().endswith(".pyc")):
@@ -3990,7 +3996,7 @@ def _worker_env(workdir: Path) -> dict:
     calling `tempfile.mkstemp()` gets EACCES, because /tmp is not granted.
     """
     env = executor._env()
-    tmp = workdir / ".tmp"
+    tmp = workdir / _TMP_DIRNAME
     with contextlib.suppress(OSError):
         tmp.mkdir(parents=True, exist_ok=True)
     for key in ("TMPDIR", "TEMP", "TMP"):

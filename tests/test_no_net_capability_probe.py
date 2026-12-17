@@ -227,11 +227,11 @@ with tempfile.TemporaryDirectory(prefix="codecalc-capprobe-") as _td_c:
     _cases: list[tuple[str, str, int]] = [
         ("exit-nonzero-with-true-output",
          '{"no_net_kernel_enforcement": true}', 1),
-        ("string-\"false\"-is-not-boolean-false",
+        ("string-false-is-not-boolean-false",
          '{"no_net_kernel_enforcement": "false"}', 0),
         ("integer-1-is-not-boolean-true",
          '{"no_net_kernel_enforcement": 1}', 0),
-        ("string-\"yes\"-is-not-boolean-true",
+        ("string-yes-is-not-boolean-true",
          '{"no_net_kernel_enforcement": "yes"}', 0),
     ]
     _old_rust_c = executor._rust

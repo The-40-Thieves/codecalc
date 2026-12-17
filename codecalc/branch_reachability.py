@@ -143,6 +143,7 @@ catch.
 from __future__ import annotations
 
 import ast
+import re
 import time
 from typing import Any
 
@@ -548,8 +549,34 @@ class _Ctx:
             elif dtype == "bool":
                 out[name] = bool(self.z3.is_true(val))
             else:
-                out[name] = val.as_string()
+                out[name] = _z3_string_value(val, self.z3)
         return out
+
+
+_Z3_UNICODE_ESCAPE_RE = re.compile(r"\\u\{([0-9a-fA-F]+)\}")
+
+
+def _z3_string_value(val, z3_mod, max_len: int = 10_000) -> str:
+    """Extract a concrete Python `str` from a Z3 String model value.
+
+    Z3 5.5+ can emit symbolic string terms such as `Concat(..., str.power("a", 3))`
+    and SMT-LIB `\\u{...}` escapes from `as_string()`; evaluate both safely.
+    """
+    if z3_mod.is_string_value(val):
+        raw = val.as_string()
+        return _Z3_UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), raw)
+    decl_name = val.decl().name()
+    children = val.children()
+    if decl_name == "str.++":
+        parts = [_z3_string_value(c, z3_mod, max_len) for c in children]
+        return "".join(parts)
+    if decl_name == "str.power" and len(children) == 2:
+        base = _z3_string_value(children[0], z3_mod, max_len)
+        if hasattr(children[1], "as_long"):
+            count = children[1].as_long()
+            if count >= 0 and len(base) * count <= max_len:
+                return base * count
+    return val.as_string()
 
 
 def _translate(node: ast.expr, env: dict[str, tuple[Any, str]], ctx: _Ctx) -> tuple[Any, str]:

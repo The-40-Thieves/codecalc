@@ -145,10 +145,13 @@ async def main() -> None:
 
         comp = await complete("language", "py")
         check("language completion is prefix-filtered",
-              set(comp.completion.values) == {"py", "python", "python3", "python3.12", "python3.14"},
+              set(comp.completion.values) == {
+                  "py", "python", "python3",
+                  "python3.12", "python3.13", "python3.14", "python3.15",
+              },
               f"-> {comp.completion.values}")
         check("language completion reports total/has_more accurately",
-              comp.completion.total == 5 and comp.completion.has_more is False,
+              comp.completion.total == 7 and comp.completion.has_more is False,
               f"-> total={comp.completion.total} has_more={comp.completion.has_more}")
 
         comp = await complete("language", "zzz-no-such-language")

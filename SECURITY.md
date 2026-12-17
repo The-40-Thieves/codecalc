@@ -129,7 +129,7 @@ fails if the scan reached only one of them. It is listed in `SHA256SUMS` like
 everything else.
 
 **PEP 740 attestations** on the PyPI wheels — generated automatically by
-`pypa/gh-action-pypi-publish` (pinned at v1.14.2, above the 1.11.0 floor) as part
+`pypa/gh-action-pypi-publish` (pinned at v1.14.3, above the 1.11.0 floor) as part
 of Trusted Publishing. These are Sigstore-backed build provenance tied to the
 workflow identity, with no long-lived key that could be lost or stolen. `pip`
 verifies them where supported; PyPI shows them on the file listing.
