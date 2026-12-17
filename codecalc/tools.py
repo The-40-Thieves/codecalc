@@ -105,7 +105,7 @@ def compare_execution(snippets: dict[str, str], stdin: str = "", timeout: int = 
             row["cold_retry_recovered"] = cold_retry_recovered
             row["first_attempt_ms"] = first_attempt_ms
         if (registry.canonical(language) == "python3"
-                and dependencies_module.PEP723_REGEX.search(code)):
+                and dependencies_module.has_pep723_block(code)):
             row["dependencies"] = {
                 "status": "unsupported",
                 "reason": "this snippet carries a PEP 723 '# /// script' "

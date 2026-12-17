@@ -24,9 +24,12 @@ Three things nobody else offers together cleanly:
   runtime-update tools, executed code unless `no_net`, and a one-time
   in-process grammar download on first `analyze_complexity` — full breakdown
   in the network-boundary table below).
-- **Safe execution of untrusted code** — an opt-in *strict* isolation
-  boundary (gVisor+Docker on Linux, AppContainer on Windows) layered above
-  the default rlimit sandbox, fail-closed and attested.
+- **Sandboxed & opt-in strict execution** — default local execution applies
+  resource limits and a scrubbed environment only (no filesystem, network,
+  or syscall boundary, disclosed via `strict_profile_not_requested` in
+  `unenforced`). Opt-in *strict* isolation (gVisor+Docker on Linux,
+  AppContainer on Windows) adds a fail-closed, attested containment boundary
+  above the default executor.
 - **Verification tools** — `verify_translation` proves a port to another
   language behaves identically, `verify_optimization` proves an optimization
   preserved behavior, and `z3_check` proves or refutes logic with an SMT
@@ -171,7 +174,7 @@ tool that appears to exist and doesn't work.
 |---|---|---|
 | **Full** | `uvx 'codecalc[full]'` / `pip install 'codecalc[full]'` | The recommended local product: the native (Rust) executor, symbolic tools (`evaluate_expression`, `symbolic`, `z3_check`, …), and parsing (`analyze_complexity`). Everything this README documents actually runs. |
 | **Core** | `uvx codecalc` / `pip install codecalc` | Execution + non-symbolic tools only — the base install in the table above. Every symbolic/parsing tool is still *listed* by `tools/list` (MCP doesn't support per-install schemas), but calling one returns `dependency_missing` naming the extra, before any other work happens. |
-| **Docker** | `docker build -f docker/mcp-server.Dockerfile .` | The MCP server itself, packaged to run as an ordinary container. Core-shaped **by default**: ships `python3`/`node`/`ruby`/`php`/`perl`/`gawk`/`lua`/`c`/`cpp`/`jq`/`sqlite3` and the default rlimit sandbox — symbolic/parsing are absent by design (no `[full]` in the base image; see the Dockerfile's own comment for why, including an arm64 z3-solver wheel gap). `--build-arg CODECALC_EXTRA=full` adds them. This image cannot nest the Strict Host boundary below inside itself (no privileged docker-in-docker), and `codecalc doctor` inside it says so rather than claiming a boundary it doesn't have. |
+| **Docker** | `docker build -f docker/mcp-server.Dockerfile .` | The MCP server itself, packaged to run as an ordinary container. Core-shaped **by default**: ships `python3`/`node`/`ruby`/`php`/`perl`/`gawk`/`lua`/`c`/`cpp`/`jq`/`sqlite3` and the default rlimit executor (resource limits and scrubbed env only — no fs/net/syscall containment) — symbolic/parsing are absent by design (no `[full]` in the base image; see the Dockerfile's own comment for why, including an arm64 z3-solver wheel gap). `--build-arg CODECALC_EXTRA=full` adds them. This image cannot nest the Strict Host boundary below inside itself (no privileged docker-in-docker), and `codecalc doctor` inside it says so rather than claiming a boundary it doesn't have. |
 | **Strict Host** | opt-in; `CODECALC_STRICT_URL` (client) or the gVisor+Docker host itself (server) — see [`docs/deployment/README.md`](docs/deployment/README.md) | Not an install, a *boundary*: the gVisor `runsc` sandbox on Linux, or AppContainer hardening on Windows, layered above whichever install above is already running. Fails closed — no digest pinned, no fallback to unenforced local execution. |
 
 `codecalc doctor` reports which of these you're actually running (backend,
@@ -344,32 +347,29 @@ difference is worth stating rather than leaving a reader to discover:
 | configured Piston provider | **Yes, explicitly.** Calls only the operator-supplied `CODECALC_PISTON_URL`; credentials stay in its authorization header and are redacted from results |
 | `install_package` | **Yes, by design.** It runs uv / npm / gem / cargo, which fetch from their registries. Installer hooks also run *outside* the sandbox — see [SECURITY.md](SECURITY.md) |
 | `runtimes_status`, `update_runtimes` | **Yes.** They shell out to mise / rustup / swiftly / npm, which check remote versions |
-| code you execute | **Yes, unless `no_net=True`** — and that guarantee needs the native executor (seccomp-bpf where the Linux kernel supports it, a symbol shim otherwise; see the guarantee table below), so the pure-Python fallback reports it in `unenforced` instead of applying it. Set `CODECALC_REQUIRE_NATIVE=1` to turn "fallback in use" into a startup failure instead of a result you have to notice by reading `unenforced` |
-| `execute_code` / `session_run` / `execute_code_stream` / `run_submit` with declared `dependencies` | **Yes, before the sandboxed step, through the confined `install_package` path.** A PEP 723 block (python3) or the `dependencies` argument is installed BEFORE the code runs — never inside the sandbox — and refused (`capability_not_requested`, no fetch attempted) when `no_net=True` was requested or the capability policy denies or strictly limits network. `run_submit`'s install runs on its own background worker, same as the code that follows it — the call itself still returns a run_id immediately |
+| code you execute | **Yes, by default — rlimits are not isolation.** Default local execution applies resource ceilings and a scrubbed env only: **no filesystem egress restriction** (payloads can read files outside the temp workdir), `RLIMIT_NPROC` is **uid-wide / shared-pool**, and `no_net` is **opt-in** (in-kernel seccomp-bpf only on supporting Linux kernels; bypassable symbol shim elsewhere; unavailable on Windows — non-strict runs disclose `strict_profile_not_requested` in `unenforced`). Set `CODECALC_REQUIRE_NATIVE=1` to fail startup when the native executor is absent, and configure `CODECALC_STRICT_URL` (gVisor) or `CODECALC_WIN_APPCONTAINER=1` (Windows) for containment |
+| `execute_code` / `session_run` / `execute_code_stream` / `run_submit` with declared `dependencies` | **Yes when explicitly opted in, before the sandboxed step, through the confined `install_package` path.** An explicit `dependencies` argument — or a Python PEP 723 block with `allow_implicit_dependencies=True` — installs BEFORE the code runs, never inside the sandbox, and is refused (`capability_not_requested`, no fetch attempted) when `no_net=True` or the capability policy denies or strictly limits network. Implicit PEP 723 blocks without opt-in are refused (`implicit_dependencies_not_allowed`). `run_submit`'s install runs on its own background worker |
 
 These distinctions are stated precisely on purpose: a guarantee described more
 broadly than it is enforced is exactly the failure mode this project works to
 avoid, so "offline-core" is scoped to what the structural test can actually
 support rather than claimed as a blanket "no network calls".
 
-**A PEP 723 block alone, with no `dependencies` argument, can trigger the
-install above.** `execute_code`/`session_run` read the block out of the source
-text itself — a caller who passes no `dependencies` argument at all still gets
-a confined `uv`/`npm` subprocess and real egress if the code they submit
-happens to carry a `# /// script` block, whenever the refusal rule above does
-not apply. This is logged distinctly (`dependency_install_implicit` in the
-audit trail, alongside `install_denied`) so an operator can tell "source text
-alone triggered this" from an explicit `install_package`/`dependencies=` call.
-To disable it: `no_net=True` on the call, or a `deny-network`/`strict`
-`CODECALC_CAPABILITY_POLICY` — either one refuses before any fetch, block or
-no block. `execute_code_stream` and `run_submit` read the block the same way
-`execute_code` does. `compare_execution` is the one holdout: it fans out
-across several languages with no per-language install plumbing behind it, so
-it REJECTS an explicit `dependencies` argument with a `validation` error
-rather than approximating one, and DISCLOSES rather than silently drops an
-inline PEP 723 block it finds in a snippet — that row's result carries
-`dependencies: {"status": "unsupported", "reason": ...}` instead of
-installing from it.
+**PEP 723 blocks require explicit opt-in (`allow_implicit_dependencies=True` or
+explicit `dependencies=[...]`).** `execute_code`, `execute_code_stream`,
+`run_submit`, and `session_run` refuse a Python `# /// script` block by default
+(`permission_denied` / `implicit_dependencies_not_allowed`, audited as
+`dependency_install_implicit` with `decision="refused"`) before any broker or
+fetch step, so submitted source text alone never triggers an unsandboxed
+package install. Pass `allow_implicit_dependencies=True` (which surfaces a
+top-level `warnings` entry on the result and logs `decision="allowed"`) or pass
+explicit `dependencies=[...]` to run the confined `uv`/`npm` install beforehand.
+Setting `no_net=True` or a `deny-network`/`strict` `CODECALC_CAPABILITY_POLICY`
+still refuses all per-run installs (`capability_not_requested`).
+`compare_execution` never installs dependencies, REJECTS an explicit
+`dependencies` argument with a `validation` error, and surfaces an
+**advisory-only** `dependencies: {"status": "unsupported", "reason": ...}`
+note on any Python row carrying an unparsed PEP 723 block.
 
 **Two ceilings govern a dependency-bearing run, not one.** The run's own
 `timeout` bounds the sandboxed step; it says nothing about installing
@@ -813,11 +813,11 @@ pinned by `@sha256:` digest on the execution path. That image is published to
 GHCR (`ghcr.io/the-40-thieves/codecalc-exec`, multi-arch amd64+arm64) by the
 `publish-executor-image` workflow, which an operator dispatches
 (`workflow_dispatch`); the workflow commits the immutable digest into
-`docker/executor-image.lock`, and `published_strict_image()` resolves it as the
-production default. Until that first dispatch no digest is pinned and the
-execution path **fails closed** — it never falls back to the mutable local
-diagnostic tag (`codecalc-exec:strict`), which `doctor` and the conformance
-suite keep using. The default `systrap` platform works without KVM, so the same
+`docker/executor-image.lock`, which is pinned and committed in this repository,
+and `published_strict_image()` resolves it as the production default. If the
+lock file is ever absent or unpinned, the execution path **fails closed** — it
+never falls back to the mutable local diagnostic tag (`codecalc-exec:strict`),
+which `doctor` and the conformance suite keep using. The default `systrap` platform works without KVM, so the same
 authenticated service can be used from Linux, macOS, and Windows; strict clients
 never fall back to native local execution.
 

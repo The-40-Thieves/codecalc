@@ -1263,7 +1263,7 @@ _COMPACT_ALWAYS = ("ok", "verdict", "stdout", "exit_code")
 _COMPACT_DISCLOSURE = (
     "unenforced", "output_error", "provider",
     "stdout_spill", "stderr_spill", "stdout_spill_capped", "stderr_spill_capped",
-    "artifacts_created", "truncated_inline", "dependencies",
+    "artifacts_created", "truncated_inline", "dependencies", "warnings",
     "code", "error", "remedy", "code_inferred",
 )
 
@@ -1391,6 +1391,7 @@ def execute_code(
     compact: Annotated[bool, Field(description="Drop diagnostic fields (timings, workdir, platform) from the result; safety disclosures are always kept, and stderr is kept whenever the run did not succeed — dropped only on a clean successful run (ok=true, exit_code 0, verdict OK)")] = False,
     provider: Annotated[str | None, Field(description="Execution backend id to use (see list_execution_providers); default picks automatically")] = None,
     dependencies: Annotated[list[str] | None, Field(description="Packages to install before running, e.g. ['requests==2.31.0']; merged with any PEP 723 block")] = None,
+    allow_implicit_dependencies: Annotated[bool, Field(description="Opt in to installing packages declared only in a Python PEP 723 '# /// script' block before the sandbox step; default False refuses implicit source-driven installs")] = False,
     ctx: Context = None,
 ) -> dict[str, Any]:
     """Execute `code` in `language` in a sandbox. Use this, not
@@ -1419,16 +1420,18 @@ def execute_code(
       no-seccomp kernel: best-effort symbol shim, disclosed in `unenforced`
       when that's the only guarantee that held. See SECURITY.md.
     - `compact`: never drops `unenforced`, `output_error`,
-      `artifacts_created`, or `dependencies` — if a guarantee you asked for
-      was not applied, or a declared install failed, a compact result still
-      says so.
+      `artifacts_created`, `dependencies`, or `warnings` — if a guarantee you
+      asked for was not applied, or a declared install failed/warned, a compact
+      result still says so.
     - `dependencies`: merged with a PEP 723 `# /// script` block for
       python3, deduped by normalized name with this argument winning; the
-      only source for node. A block ALONE, with no
-      `dependencies` argument, is enough to trigger an install — see
-      SECURITY.md. Installed BEFORE the sandboxed step, through the same
-      confined `install_package` path — never inside the sandbox — and
-      refused (`capability_not_requested`) without installing anything when
+      only source for node. A PEP 723 block ALONE (with no explicit
+      `dependencies` argument) is refused by default unless
+      `allow_implicit_dependencies=True` is passed, and implicit installs
+      emit a `warnings` entry alongside the audit event — see SECURITY.md.
+      Installed BEFORE the sandboxed step, through the same confined
+      `install_package` path — never inside the sandbox — and refused
+      (`capability_not_requested`) without installing anything when
       `no_net=True` or the capability policy denies or strictly limits
       network. Bounded by a fixed install-time budget separate from
       `timeout` (120s aggregate across every dependency;
@@ -1477,12 +1480,15 @@ def execute_code(
         result = _execution_service.execute_session(
             _session_service, session_id, spec, provider_id=provider,
             dependencies=dependencies,
+            allow_implicit_dependencies=allow_implicit_dependencies,
         )
         if result.get("ok"):
             _notify_resources_changed(ctx)
     else:
-        result = _execution_service.execute(spec, provider_id=provider,
-                                            dependencies=dependencies)
+        result = _execution_service.execute(
+            spec, provider_id=provider, dependencies=dependencies,
+            allow_implicit_dependencies=allow_implicit_dependencies,
+        )
     if compact:
         # `ensure_code` BEFORE `compact_result`, not after: `compact_result`
         # builds a fresh dict naming only `_COMPACT_ALWAYS`/
@@ -1705,6 +1711,7 @@ async def execute_code_stream(
     no_net: Annotated[bool, Field(description="Block outbound network access for this run; best-effort on platforms without seccomp")] = False,
     provider: Annotated[str | None, Field(description="Execution backend id to use (see list_execution_providers); default picks automatically")] = None,
     dependencies: Annotated[list[str] | None, Field(description="Packages to install before running, e.g. ['requests==2.31.0']; merged with any PEP 723 block")] = None,
+    allow_implicit_dependencies: Annotated[bool, Field(description="Opt in to installing packages declared only in a Python PEP 723 '# /// script' block before the sandbox step; default False refuses implicit source-driven installs")] = False,
     ctx: Context = None,
 ) -> dict[str, Any]:
     """Execute code and STREAM progress + partial output as it runs. Use
@@ -1751,6 +1758,7 @@ async def execute_code_stream(
 
     return await _execution_service.execute_stream(
         spec, provider_id=provider, dependencies=dependencies,
+        allow_implicit_dependencies=allow_implicit_dependencies,
         on_progress=report_progress
     )
 
@@ -1878,6 +1886,7 @@ def run_submit(
     no_net: Annotated[bool, Field(description="Block outbound network access for this run; best-effort on platforms without seccomp")] = False,
     provider: Annotated[str | None, Field(description="Execution backend id to use (see list_execution_providers); default picks automatically")] = None,
     dependencies: Annotated[list[str] | None, Field(description="Packages to install before running, e.g. ['requests==2.31.0']; merged with any PEP 723 block")] = None,
+    allow_implicit_dependencies: Annotated[bool, Field(description="Opt in to installing packages declared only in a Python PEP 723 '# /// script' block before the sandbox step; default False refuses implicit source-driven installs")] = False,
 ) -> dict[str, Any]:
     """Submit code for BACKGROUND execution; returns a run_id immediately.
     Use this, not execute_code/execute_code_stream/session_run, when you do
@@ -1939,17 +1948,13 @@ def run_submit(
         )
 
     # Same parse/merge as execute_code's sessionless path, before brokering —
-    # a malformed PEP 723 block is a validation refusal regardless of policy.
-    dep_specs, dep_parse_error, dep_implicit = dependencies_module.resolve(
-        spec.language, spec.code, dependencies)
+    # a malformed or unopted implicit PEP 723 block is refused regardless of policy.
+    dep_specs, dep_parse_error, dep_implicit = execution_service.resolve_and_audit_dependencies(
+        _audit_log, spec.language, spec.code, dependencies,
+        allow_implicit_dependencies=allow_implicit_dependencies,
+    )
     if dep_parse_error is not None:
         return dep_parse_error
-    if dep_specs and dep_implicit:
-        _audit_log.emit(
-            audit_module.DEPENDENCY_INSTALL_IMPLICIT,
-            decision="detected", language=spec.language,
-            dependency_count=len(dep_specs),
-        )
 
     run_spec, decision, rejection = execution_service.broker_run(
         spec, provider_obj, policy=capabilities.policy_from_env(), audit=_audit_log)
@@ -2008,10 +2013,12 @@ def run_submit(
                 # `CodedRunFailure` (the ALREADY-coded failure, verbatim) and
                 # never calls attach_receipt: a receipt claims "this ran",
                 # which this did not.
-                raise run_supervisor.CodedRunFailure({**failure, "dependencies": entries})
+                failed_payload = execution_service.attach_dependency_metadata(
+                    dict(failure), entries, dep_specs, dep_implicit=dep_implicit)
+                raise run_supervisor.CodedRunFailure(failed_payload)
             result = dict(provider_obj.execute(_run_spec))
-            result["dependencies"] = entries
-            return result
+            return execution_service.attach_dependency_metadata(
+                result, entries, dep_specs, dep_implicit=dep_implicit)
 
         runner = _install_then_execute
 
@@ -2299,8 +2306,8 @@ def compare_execution(snippets: Annotated[dict[str, str], Field(description="Lan
     This tool fans out across every language with no per-language install
     plumbing behind it; use `install_package`/`execute_code(dependencies=...)`
     beforehand instead. A `# /// script` block in a snippet is likewise never
-    installed, but is DISCLOSED, not dropped: a python3 row that carries one
-    gets `dependencies: {"status": "unsupported", "reason": ...}`.
+    installed, but is DISCLOSED (advisory-only), not dropped: a python3 row
+    that carries one gets `dependencies: {"status": "unsupported", "reason": ...}`.
     """
     # Progress not documented in the docstring above — same reasoning as
     # benchmark's own comment just above it: the docstring feeds
@@ -2581,6 +2588,7 @@ def session_run(session_id: Annotated[str, Field(description="Id of the session 
                 stdin: Annotated[str, Field(description="Text piped to the program's standard input; empty means no input")] = "",
                 timeout: Annotated[int, Field(description="Wall-clock seconds before the run is killed")] = 30,
                 dependencies: Annotated[list[str] | None, Field(description="Packages to install before running, e.g. ['requests==2.31.0']")] = None,
+                allow_implicit_dependencies: Annotated[bool, Field(description="Opt in to installing packages declared only in a Python PEP 723 '# /// script' block before the sandbox step; default False refuses implicit source-driven installs")] = False,
                 ctx: Context = None):
     """Run a multi-file program already written into a session workspace
     (via session_write_file). Use this, not
@@ -2620,6 +2628,7 @@ def session_run(session_id: Annotated[str, Field(description="Id of the session 
     result = _session_service.run_file(
         session_id, entry_file, language=language, stdin=stdin, timeout=timeout,
         dependencies=dependencies,
+        allow_implicit_dependencies=allow_implicit_dependencies,
     )
     if result.get("ok"):
         _notify_resources_changed(ctx)
