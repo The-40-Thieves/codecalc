@@ -18,7 +18,8 @@ on:
     paths:
       - '**'
 
-permissions: read-all
+permissions:
+  contents: read
 
 jobs:
   PR:

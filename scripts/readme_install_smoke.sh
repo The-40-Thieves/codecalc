@@ -73,8 +73,8 @@ echo "== asserting the documented outcome =="
 # The README's own promised verification step, run again independently of the
 # block above so a doctor call REMOVED from the README (rather than merely
 # broken) still fails this job.
-uv run --no-sync codecalc doctor
-uv run --no-sync python -c "
+uv run --no-sync --no-build codecalc doctor
+uv run --no-sync --no-build python -c "
 from codecalc import executor
 backend = executor.backend()
 print('backend:', backend)

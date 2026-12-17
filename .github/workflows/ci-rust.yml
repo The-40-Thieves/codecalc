@@ -128,7 +128,7 @@ jobs:
       - name: build release
         working-directory: executor
         shell: bash
-        run: cargo build --release
+        run: cargo build --release --locked
       # Every assertion is on OBSERVED output of the real binary, not on source.
       # The checker is Python rather than a bash heredoc: the previous version
       # could only run on a POSIX shell, which is a poor way to test a

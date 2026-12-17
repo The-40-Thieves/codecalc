@@ -63,7 +63,7 @@ jobs:
           version: '0.12.1'
           python-version: '3.12'
       - name: install (locked)
-        run: uv sync --locked --all-extras
+        run: uv sync --locked --no-build --all-extras
 
       # Same as ci-python.yml's sandbox job: without this the loop below would
       # exercise the pure-Python fallback, which is NOT where the flake was seen.
@@ -71,7 +71,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --manifest-path executor/Cargo.toml
+          cargo build --release --locked --manifest-path executor/Cargo.toml
           mkdir -p bin
           cp executor/target/release/codecalc-exec.exe bin/
           # No shim on Windows: there is no LD_PRELOAD equivalent, and the
@@ -85,10 +85,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          backend=$(uv run --no-sync python -c 'from codecalc import executor; print(executor.backend())')
+          backend=$(uv run --no-sync --no-build python -c 'from codecalc import executor; print(executor.backend())')
           echo "backend: $backend"
           [ "$backend" = "rust" ] || { echo "::error::backend is '$backend', expected 'rust' — this would measure the fallback."; exit 1; }
-          avail=$(uv run --no-sync python -c "from codecalc import executor; print(executor.probe().get('node'))" 2>/dev/null || echo unknown)
+          avail=$(uv run --no-sync --no-build python -c "from codecalc import executor; print(executor.probe().get('node'))" 2>/dev/null || echo unknown)
           echo "node available (probe): $avail"
 
       - name: loop the node case and classify every failure
@@ -103,7 +103,7 @@ jobs:
           case "$ITERATIONS" in
             ''|*[!0-9]*) echo "::error::iterations must be a positive integer, got '$ITERATIONS'"; exit 1 ;;
           esac
-          uv run --no-sync python - "$ITERATIONS" <<'PY'
+          uv run --no-sync --no-build python - "$ITERATIONS" <<'PY'
           import collections, json, sys
 
           from codecalc import executor, tools
@@ -213,19 +213,19 @@ jobs:
           version: '0.12.1'
           python-version: '3.12'
       - name: install (locked)
-        run: uv sync --locked --all-extras
+        run: uv sync --locked --no-build --all-extras
       - name: build the executor into bin/
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --manifest-path executor/Cargo.toml
+          cargo build --release --locked --manifest-path executor/Cargo.toml
           mkdir -p bin
           cp executor/target/release/codecalc-exec.exe bin/
       - name: assert the RUST backend is what we are measuring
         shell: bash
         run: |
           set -euo pipefail
-          backend=$(uv run --no-sync python -c 'from codecalc import executor; print(executor.backend())')
+          backend=$(uv run --no-sync --no-build python -c 'from codecalc import executor; print(executor.backend())')
           [ "$backend" = "rust" ] || { echo "::error::backend is '$backend'"; exit 1; }
           echo "backend: $backend"
 
@@ -259,7 +259,7 @@ jobs:
               ''|*[!0-9]*) echo "::error::$v must be a positive integer, got '$val'"; exit 1 ;;
             esac
           done
-          uv run --no-sync python - "$ITERATIONS" "$PARKED" <<'PY'
+          uv run --no-sync --no-build python - "$ITERATIONS" "$PARKED" <<'PY'
           import collections, json, subprocess, sys, time
 
           from codecalc import executor, tools

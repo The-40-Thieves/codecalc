@@ -29,7 +29,7 @@ bash "${REPO_ROOT}/scripts/build_executor_image.sh"
 echo
 echo "== running the hostile-workload conformance under runsc =="
 if command -v uv >/dev/null 2>&1; then
-  uv run --no-sync python tests/test_gvisor_conformance.py
+  uv run --no-sync --no-build python tests/test_gvisor_conformance.py
 else
   python3 tests/test_gvisor_conformance.py
 fi
