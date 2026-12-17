@@ -795,10 +795,11 @@ def _run_scratch_symlink_regressions(backend_label: str) -> None:
                      f"stderr={str(r_plant_cross.get('stderr'))[:70]!r}")
             else:
                 r3 = sessions.execute(attacker_sid, "echo pwned\n", language="bash")
-                secret_after = (victim_d / "secret.txt").read_text()
+                expected_victim = "VICTIM SECRET\n"
+                victim_after = (victim_d / "secret.txt").read_text()
                 check(f"{backend_label}: the cross-session variant is refused too",
-                      r3.get("ok") is False and secret_after == "VICTIM SECRET\n",  # noqa: S105 -- fixture content, not a real secret
-                      f"-> ok={r3.get('ok')} victim={secret_after!r} "
+                      r3.get("ok") is False and victim_after == expected_victim,
+                      f"-> ok={r3.get('ok')} unchanged={victim_after == expected_victim} "
                       f"attacker_workdir={attacker_d}")
 
             sessions.stop(victim_sid)

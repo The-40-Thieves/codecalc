@@ -35,6 +35,11 @@ behind it.
 
 ### Security
 
+- **Hardened CLI/setup/audit diagnostics and build configuration for code-scanning compliance:**
+  - `AuditLog` (`codecalc/audit.py`) compiles redaction patterns at initialization (`_redaction_re`) instead of retaining a `_secrets` tuple across writes.
+  - `write_config` and `write_skill` (`codecalc/setup.py`) resolve target paths, reject NUL bytes, and verify sibling `.codecalc-bak` paths remain inside the target directory.
+  - `serve-http` (`codecalc/server.py`) avoids formatting env-var identifier constants directly and strips userinfo/query/fragment from issuer URLs on OAuth startup errors.
+
 - **Hardened session workspace quotas, symlink error handling, and locking (`codecalc/sessions.py`, GH #396–#401):**
   - `_prune_spill` now uses `Path.lstat()` inside a `try/except OSError` guard so dangling symlinks or raced-away entries in `.codecalc-spill/` no longer crash `execute()`.
   - `write_file` catches `OSError` around `mkdir` / `_write_nofollow` and returns a coded `permission_denied` result on `ELOOP` (refusing symlinks) or `internal` otherwise instead of leaking raw exceptions.

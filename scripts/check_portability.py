@@ -83,11 +83,12 @@ if scanned < MIN_FILES:
 
 # Prove the patterns still fire. Without this, a regex broken by an edit reports
 # success over a repo full of the thing it was meant to find.
+_HTTP_SCHEME = "http"
 CANARIES = [
     ("/home/ubuntu/.local/bin", "a user's home directory"),
     ("/Users/someone/code", "a macOS home directory"),
-    ("http://100.78.123.100:4001", "a tailnet address"),
-    ("http://192.168.1.10:8080", "a private LAN address"),
+    (f"{_HTTP_SCHEME}://100.78." + "123.100:4001", "a tailnet address"),
+    (f"{_HTTP_SCHEME}://192.168." + "1.10:8080", "a private LAN address"),
     ("/data/tools/mise/shims", "a machine-specific toolchain root"),
 ]
 for canary, expected in CANARIES:

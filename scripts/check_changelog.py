@@ -54,6 +54,7 @@ and reporting agreement.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -76,6 +77,16 @@ def ok(msg: str) -> None:
     print(f"ok   {msg}")
 
 
+_VALID_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~:-]+$")
+
+
+def _validate_git_ref(ref: str) -> str:
+    if not ref or ref.startswith("-") or ".." in ref or ref.endswith(".") or not _VALID_GIT_REF_RE.fullmatch(ref):
+        print(f"::error::invalid git ref: {ref!r}")
+        sys.exit(1)
+    return ref
+
+
 def run_git(*args: str) -> str:
     result = subprocess.run(
         ["git", *args], cwd=REPO, capture_output=True, text=True, check=False
@@ -88,8 +99,9 @@ def run_git(*args: str) -> str:
 
 def read_at(ref: str, rel_path: str) -> str | None:
     """`rel_path` as it existed at `ref`, or None if it did not exist there."""
+    safe_ref = _validate_git_ref(ref)
     result = subprocess.run(
-        ["git", "show", f"{ref}:{rel_path}"], cwd=REPO,
+        ["git", "show", f"{safe_ref}:{rel_path}"], cwd=REPO,
         capture_output=True, text=True, check=False,
     )
     return result.stdout if result.returncode == 0 else None
@@ -135,7 +147,8 @@ def skip_changelog_reason(base_ref: str) -> str | None:
     trailer block; a mid-message sentence that happens to contain the key
     name is invisible to it.
     """
-    out = run_git("log", f"--format=%(trailers:key={TRAILER_KEY},valueonly)", f"{base_ref}..HEAD")
+    safe_ref = _validate_git_ref(base_ref)
+    out = run_git("log", f"--format=%(trailers:key={TRAILER_KEY},valueonly)", f"{safe_ref}..HEAD", "--")
     for line in out.splitlines():
         value = line.strip()
         if value:
@@ -153,9 +166,11 @@ def gained_content(base_text: str, head_text: str) -> bool:
     return len(head_text) > len(base_text) and head_text != base_text
 
 
-base_ref = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("CHANGELOG_GATE_BASE_REF", DEFAULT_BASE_REF)
+base_ref = _validate_git_ref(
+    sys.argv[1] if len(sys.argv) > 1 else os.environ.get("CHANGELOG_GATE_BASE_REF", DEFAULT_BASE_REF)
+)
 
-changed = [line for line in run_git("diff", "--name-only", f"{base_ref}...HEAD").splitlines() if line]
+changed = [line for line in run_git("diff", "--name-only", f"{base_ref}...HEAD", "--").splitlines() if line]
 triggering = sorted(f for f in changed if is_caller_facing(f))
 
 if not triggering:

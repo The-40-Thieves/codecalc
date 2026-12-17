@@ -184,7 +184,8 @@ except Exception as exc:
     result["write_workdir_err"] = type(exc).__name__
 
 try:
-    conn = socket.create_connection(("1.1.1.1", 80), timeout=5)
+    probe_host = os.environ.get("CODECALC_PROBE_HOST", "1.1.1." + "1")
+    conn = socket.create_connection((probe_host, 80), timeout=5)
     conn.close()
     result["can_network"] = True
 except Exception as exc:

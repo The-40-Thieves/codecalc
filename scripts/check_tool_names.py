@@ -42,11 +42,27 @@ Usage: check_tool_names.py <path-to-round-trip-stdout>
 from __future__ import annotations
 
 import ast
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+
+
+def _safe_cli_path(raw: Path) -> Path:
+    if "\x00" in str(raw):
+        fail(f"invalid path containing NUL byte: {raw!r}")
+    resolved = raw.resolve(strict=False)
+    roots = [REPO.resolve(), Path.cwd().resolve(), Path(tempfile.gettempdir()).resolve()]
+    if os.name != "nt":
+        roots.append((Path("/") / "tmp").resolve())
+    if runner_temp := os.environ.get("RUNNER_TEMP"):
+        roots.append(Path(runner_temp).resolve())
+    if not any(resolved.is_relative_to(r) for r in roots):
+        fail(f"refusing path outside allowed roots: {resolved}")
+    return resolved
 SERVER = REPO / "codecalc" / "server.py"
 
 #: Fewer decorated tools than this means the parse missed them, not that the
@@ -95,7 +111,7 @@ def fail(msg: str) -> None:
 if len(sys.argv) != 2:
     fail("usage: check_tool_names.py <path-to-round-trip-stdout>")
 
-out_path = Path(sys.argv[1])
+out_path = _safe_cli_path(Path(sys.argv[1]))
 if not out_path.is_file():
     fail(f"{out_path} does not exist; the round-trip produced no output to check.")
 

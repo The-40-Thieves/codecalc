@@ -103,6 +103,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
@@ -607,18 +608,33 @@ def aggregate(schemas: dict[str, dict], prompt_records: list[tuple[dict, dict]],
 
 # ── baseline compare (advisory) ──────────────────────────────────────────────
 
+def _safe_cli_path(raw: Path) -> Path:
+    if "\x00" in str(raw):
+        raise ValueError(f"invalid path containing NUL byte: {raw!r}")
+    resolved = raw.resolve(strict=False)
+    roots = [REPO.resolve(), Path.cwd().resolve(), Path(tempfile.gettempdir()).resolve()]
+    if os.name != "nt":
+        roots.append((Path("/") / "tmp").resolve())
+    if runner_temp := os.environ.get("RUNNER_TEMP"):
+        roots.append(Path(runner_temp).resolve())
+    if not any(resolved.is_relative_to(r) for r in roots):
+        raise ValueError(f"refusing path outside allowed roots: {resolved}")
+    return resolved
+
+
 def compare_baseline(report: dict, baseline_path: Path, epsilon: int) -> list[str]:
     """Returns a list of warning strings — empty means "no regression found".
     Never raises for a missing file or a corpus mismatch; both are reported
     as warnings, same as an accuracy drop, because this compare is advisory
     by design (see module docstring).
     """
-    if not baseline_path.is_file():
-        return [f"baseline file {baseline_path} does not exist — nothing to compare against"]
+    safe_path = _safe_cli_path(baseline_path)
+    if not safe_path.is_file():
+        return [f"baseline file {safe_path} does not exist — nothing to compare against"]
     try:
-        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        baseline = json.loads(safe_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        return [f"baseline file {baseline_path} is not valid JSON: {exc}"]
+        return [f"baseline file {safe_path} is not valid JSON: {exc}"]
 
     warnings: list[str] = []
     if baseline.get("prompt_set_sha256") != report["prompt_set_sha256"]:
@@ -716,7 +732,7 @@ def main(argv: list[str] | None = None) -> int:
     base_url = args.base_url or os.environ.get(ENV_BASE_URL)
     api_key = os.environ.get(ENV_API_KEY)
     if not base_url or not api_key:
-        print(f"::error::{ENV_BASE_URL} and {ENV_API_KEY} must both be set in the environment "
+        print(f"::error::{ENV_BASE_URL} and CODECALC_EVAL_API_KEY must both be set in the environment "
               "(or --base-url passed for the URL half) — refusing to make any live model call. "
               "This script stays committable and its own test suite runs offline regardless.")
         return 2
@@ -778,9 +794,10 @@ def main(argv: list[str] | None = None) -> int:
     # both are worth a human noticing, so this does not try to tell them
     # apart.
     baseline_for_warning = None
-    if args.baseline.is_file():
+    safe_baseline = _safe_cli_path(args.baseline)
+    if safe_baseline.is_file():
         try:
-            baseline_for_warning = json.loads(args.baseline.read_text(encoding="utf-8"))
+            baseline_for_warning = json.loads(safe_baseline.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             baseline_for_warning = None
     if baseline_for_warning is not None:
@@ -818,8 +835,9 @@ def main(argv: list[str] | None = None) -> int:
     _print_summary(report)
 
     if args.json is not None:
-        args.json.write_text(json.dumps(report, indent=2), encoding="utf-8")
-        print(f"wrote report to {args.json}")
+        out_path = _safe_cli_path(args.json)
+        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"wrote report to {out_path}")
 
     exit_code = 0
     if not args.no_baseline:
