@@ -33,6 +33,11 @@ behind it.
 
 ## [Unreleased]
 
+### Changed
+
+- **CI actions & tooling refresh (`codecalc/doctor.py`, `.github/workflows/*.yml`):**
+  - Updated pinned GitHub Actions and CI security/lint/benchmark tools (`uv` `0.13.17`, `ruff` `0.17.7`, `typos` `v1.53.0`, `trufflehog` `v3.100.1`, `osv-scanner` `v2.8.0`, `opengrep` `v2.2.0`, `cargo-machete` `0.10.1`, `cargo-llvm-cov` `0.9.4`, `mutmut` `3.10.0`, `pytest` `9.2.0`, `pytest-codspeed` `5.1.0`, `syft` `v1.58.0`, `mcp-publisher` `v1.8.34`), and combined the nested `probe_error` guard in `codecalc/doctor.py` to satisfy `ruff` 0.17.7 (`SIM102`).
+
 ### Security
 
 - **Explicit PEP 723 opt-in and non-strict local execution disclosure (`codecalc/dependencies.py`, `codecalc/execution_service.py`, `codecalc/executor.py`, `executor/src/main.rs`, `codecalc/doctor.py`, `codecalc/server.py`, `codecalc/contract.py`, GH #393, #394):**
