@@ -4,6 +4,8 @@
 
 [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/The-40-Thieves/codecalc?utm_source=badge)
 
+[Project page](https://the40thieves.dev/codecalc/) · [Demo](https://the40thieves.dev/codecalc/#demo) · [Docs](https://docs.the40thieves.dev/codecalc) · [Install](https://the40thieves.dev/codecalc/#install) · [Releases](https://github.com/The-40-Thieves/codecalc/releases) · [Issues](https://github.com/The-40-Thieves/codecalc/issues)
+
 **codecalc is an offline, self-hosted MCP server that gives an AI agent a
 calculator, a code runner, and a logic checker — so it gets a *correct* answer
 instead of a guessed one.** It runs code in **31 languages**, does exact

@@ -3792,6 +3792,12 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
                            local_dict=local_dict, global_dict=safe_global_dict())
     except Exception as exc:
         return None, (CATEGORY_VALIDATION, f"parse error: {exc}")
+    try:
+        symbolic_pow_violation = _evaluated_symbolic_pow_violation(value)
+    except Exception:
+        return None, (CATEGORY_CEILING, _INTERNAL_SCAN_FAILURE_MESSAGE)
+    if symbolic_pow_violation:
+        return None, (CATEGORY_CEILING, symbolic_pow_violation)
     # THE-1095 round 3 (verify-1095-r2, finding 4): no combination of two
     # individually-capped POSITIONS can be proven jointly safe without
     # either a real growth bound (which `_table_function_bound` now
@@ -3840,6 +3846,12 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
                               "it cannot be rendered as a decimal string")
             return None, (CATEGORY_CEILING, digit_message)
         return value, None
+    try:
+        symbolic_pow_violation = _evaluated_symbolic_pow_violation(value)
+    except Exception:
+        return None, (CATEGORY_CEILING, _INTERNAL_SCAN_FAILURE_MESSAGE)
+    if symbolic_pow_violation:
+        return None, (CATEGORY_CEILING, symbolic_pow_violation)
     # THE-1095 round 3 (verify-1095-r2, finding 4): no combination of two
     # individually-capped POSITIONS can be proven jointly safe without
     # either a real growth bound (which `_table_function_bound` now
@@ -8680,67 +8692,79 @@ def _bare_class_violation(tree) -> str | None:
     return None
 
 
-def _strip_zero_symbolic_parts(node):
-    """`node` with its trivially-zero symbolic parts removed, as a residual.
+def _int_digit_count(n: int) -> int:
+    """Approximate decimal digit count of `abs(n)` without converting to str or float."""
+    abs_n = abs(n)
+    if abs_n == 0:
+        return 1
+    if abs_n.bit_length() <= 1000:
+        return int(math.log10(abs_n)) + 1
+    return int(abs_n.bit_length() * math.log10(2)) + 1
 
-    The exponent `3125 + 0*x` is the integer 3125 for every value of `x`, so a
-    free symbol in it does not make it symbolic. Two shapes are zero whatever
-    their symbols are: a `Mul` carrying an `Integer(0)` factor (dropped from an
-    `Add`, and zero outright anywhere else), and a `Pow` whose exponent is 0
-    (`x**0` is 1, so it becomes 1 inside a `Mul`). Recurses through nested
-    `Add`/`Mul`; any other node is returned as it is.
 
-    Works on the tree as built (`evaluate=False`): no `evaluate=True`, no
-    `simplify`, no `evalf`, because that arithmetic is what the deferred tree
-    exists to avoid. The caller judges the residual: one with no free symbols
-    is a constant and gets the cap; one that still has a free symbol is
-    genuinely symbolic and keeps the skip.
+def _is_expandable_pow_base(base) -> bool:
+    """True when SymPy expands `base**k` combinatorially (symbolic or irrational sum base).
+
+    Structural-only check on an already-evaluated `base` — never calls `.is_rational`
+    or SymPy assumption queries (which can trigger evaluation on unevaluated subtrees).
+    Gaussian rationals like `1+I` or `3+4*I` stay False; irrational sums like `pi+1`,
+    `E+2`, `sqrt(2)+1`, `2*(pi+1)`, and `tan(pi/8)` (which evaluates to `sqrt(2)-1`)
+    return True; irrational atoms/products like `pi` or `2*pi` return False.
     """
-    from sympy import Add, Integer, Mul, Pow, S
+    from sympy import Add, Float, Mul, Rational, S
 
-    def has_zero_factor(arg):
-        return isinstance(arg, Mul) and any(isinstance(f, Integer) and f == 0 for f in arg.args)
-
-    if isinstance(node, Add):
-        kept = [
-            S.One if isinstance(arg, Pow) and arg.exp == 0 else _strip_zero_symbolic_parts(arg)
-            for arg in node.args if not has_zero_factor(arg)
-        ]
-        return Add(*kept, evaluate=False) if kept else S.Zero
-    if isinstance(node, Mul):
-        if has_zero_factor(node):
-            return S.Zero
-        factors = [
-            S.One if isinstance(arg, Pow) and arg.exp == 0 else _strip_zero_symbolic_parts(arg) for arg in node.args
-        ]
-        return Mul(*factors, evaluate=False)
-    return node
+    if base.free_symbols:
+        return True
+    if not base.has(Add):
+        return False
+    return any(
+        not isinstance(sub, (Add, Mul, Rational, Float)) and sub is not S.ImaginaryUnit
+        for sub in _walk(base)
+    )
 
 
-def _collapse_exponent_arithmetic(node):
-    """`node` with its `Add`/`Mul` layers rebuilt under SymPy's ordinary
-    evaluation, so like terms cancel: `3125 + x - x` and `3125 + y*x - x*y`
-    both come back as the integer 3125. The syntactic strip above cannot see
-    those; this is the value-level second pass behind it.
+def _evaluated_symbolic_pow_violation(value) -> str | None:
+    """Cap large exponents on expandable bases AFTER SymPy's real parse has folded `value`.
 
-    A `Pow` node is recursed INTO but never itself evaluated: its base and
-    exponent get the same collapse (`(x-x)**2` becomes `0**2`, and that has
-    no free symbol), then the Pow is rebuilt with `evaluate=False`, because
-    `Pow(10, 10**6)` under evaluation would compute a million-digit integer,
-    and a Pow is exactly the node the power tower and digit ceilings have
-    already judged. Add/Mul evaluation is flatten-and-collect, linear in the
-    argument count, with the only arithmetic being the coefficients' own
-    (already under the numeric ceiling). Deferred stand-in calls have no
-    `eval`, so they stay inert.
+    Pre-evaluation partial evaluation on the deferred tree re-opens DoS surfaces and
+    misses symbolic cancellations like `3125 + x**2/x**2 - x` or `tan(pi/8)**8000`.
+    By the time `safe_parse` reaches this backstop, SymPy has already folded those
+    shapes cheaply; this walk checks only the evaluated `Pow` nodes before `simplify`
+    or `expand` runs.
     """
-    from sympy import Add, Mul, Pow
+    from sympy import Add, Basic, Pow, Rational
 
-    if isinstance(node, (Add, Mul)):
-        return node.func(*(_collapse_exponent_arithmetic(arg) for arg in node.args))
-    if isinstance(node, Pow):
-        return Pow(_collapse_exponent_arithmetic(node.base),
-                   _collapse_exponent_arithmetic(node.exp), evaluate=False)
-    return node
+    if not isinstance(value, (Basic, tuple)):
+        return None
+    try:
+        for node in _walk(value):
+            if not isinstance(node, Pow):
+                continue
+            base, exp = node.base, node.exp
+            if not _is_expandable_pow_base(base):
+                continue
+            over_int: int | None = None
+            if isinstance(exp, Rational):
+                int_part = abs(exp.p) // exp.q
+                if int_part > MAX_SYMBOLIC_EXPONENT:
+                    over_int = int_part
+            elif isinstance(exp, Add) and not exp.free_symbols:
+                for term in exp.args:
+                    if isinstance(term, Rational):
+                        int_part = abs(term.p) // term.q
+                        if int_part > MAX_SYMBOLIC_EXPONENT:
+                            over_int = int_part
+                            break
+            if over_int is not None:
+                return (
+                    f"a symbolic power with an exponent of about "
+                    f"{_int_digit_count(over_int)} digits exceeds the limit of "
+                    f"{MAX_SYMBOLIC_EXPONENT}: expanding it is superlinear "
+                    "in the exponent"
+                )
+    except RecursionError:
+        return "expression too deeply nested to evaluate safely"
+    return None
 
 
 def reject_explosive(tree) -> str | None:
@@ -8794,7 +8818,7 @@ def reject_explosive(tree) -> str | None:
     either alone as sufficient. See `tests/test_bug_sweep.py`'s block
     for the assertion that the backstop actually holds for this shape.
     """
-    from sympy import Add, Function, Integer, Pow, Rational
+    from sympy import Function, Integer, Pow, Rational
 
     # #326 (THE-1091): a SEPARATE pass, before the Pow-only walk below,
     # covers a numeric-only Integer/Mul/Add/Pow that the Pow-loop's own
@@ -8924,36 +8948,10 @@ def reject_explosive(tree) -> str | None:
                 return ("a power tower (an exponent that is itself a power) is not "
                         "evaluated: the result grows faster than any useful bound")
 
-            # H1: decide on the VALUE of the exponent, not its syntax. `3125+0*x` is the
-            # integer 3125; once its trivially-zero parts are stripped, only a residual that
-            # still has a free symbol is genuinely symbolic.
             if exponent.free_symbols:
-                exponent = _strip_zero_symbolic_parts(exponent)
-                if exponent.free_symbols:
-                    # `3125 + x - x` survives the syntactic strip; let Add/Mul
-                    # evaluation cancel what cancels (never Pow, see the helper).
-                    exponent = _collapse_exponent_arithmetic(exponent)
-                if exponent.free_symbols:
-                    # Genuinely symbolic (`x**n`, `(x+1)**(x+3125)`): SymPy does not
-                    # binomially expand a power whose exponent carries a symbol
-                    # (measured 2026-10-29: `(x+1)**(x+3125)` evaluates in 0.04 s).
-                    continue
+                continue  # symbolic exponent, e.g. x**n — deferred to post-eval check if it folds
 
-            # H4: an UNRESOLVED numeric base (`pi+1`, `E+2`) expands exactly like a symbolic
-            # one, so it is not handled by this numeric branch: it falls through to the
-            # symbolic-base cap below. A fractional exponent keeps the numeric branch, as before.
-            # An irrational SUM base (`pi+1`, `sqrt(2)+1`) is routed to the cap for EVERY
-            # exponent shape, not only a bare Integer: `(pi+1)**(10**5/2**5)` is
-            # `(pi+1)**3125` and binomially expands the same. An irrational ATOM base is
-            # not: `pi**1464` (what `polygamma(1463, 1)` evaluates to) has no sum to
-            # expand and costs nothing, so it keeps the numeric branch as before.
-            # `has(Add)`, not `isinstance`: `(2*(pi+1))**3125` wraps the sum in a Mul and
-            # expands just the same (measured 2026-10-29: 10.65 s). `is_rational is not
-            # True` so an undetermined base (a stand-in call next to a sum) is routed to
-            # the cap too, the conservative side.
-            irrational_sum_base = base.is_rational is not True and base.has(Add)
-            numeric_base = not base.free_symbols and not irrational_sum_base
-            if numeric_base:
+            if not base.free_symbols:
                 if not isinstance(exponent, Integer):
                     # A UNIT-FRACTION exponent (1/2, 1/3, ... 1/n for an
                     # integer n >= 2) is exactly the shape `sqrt`/`cbrt`/
@@ -9100,10 +9098,7 @@ def reject_explosive(tree) -> str | None:
                     continue
                 base_num, base_den, base_res = _log10_num_den(base, memo)
                 if not base_res:
-                    # Inconclusive: a stand-in call, or an irrational ATOM (`pi**1464`).
-                    # Nothing sound to scale, and no sum to expand. The irrational SUM
-                    # case never reaches here (see `irrational_sum_base`).
-                    continue
+                    continue  # inconclusive -- a Function call, irrational constant, ...
                 # UNSWAPPED regardless of `exponent`'s sign, and always
                 # scaled by `abs_exp`, not `exp_int` directly: the genuine
                 # computational work for `base**exp_int`, POSITIVE or
@@ -9180,22 +9175,8 @@ def reject_explosive(tree) -> str | None:
                 # OTHER `_log10_num_den` call site in this same loop (the
                 # `sqrt`/`cbrt` base check, above) already switched to it.
                 exp_log_num, exp_log_den, exp_res = _resolved_table_aware_magnitude(exponent, memo)
-                if not exp_res and exponent.is_integer is False:
-                    # SymPy's own assumptions prove the exponent is NOT an integer (`pi`,
-                    # `E`, `I`, `log(2)`, `cos(1)`, `1/2`): `sp.expand` never binomially
-                    # expands a non-integer power of a symbolic base, so there is no
-                    # superlinear cost to bound, whatever the exponent's size.
-                    continue
                 if not exp_res:
-                    # H2: inconclusive is not safe. The exponent has no free symbol here (the skip
-                    # above), so nothing in it can stay symbolic. A constant whose size cannot be
-                    # bounded and that SymPy cannot prove non-integer (`re(3125)`, `3125*I**4`,
-                    # `bell(7)*I`) fails closed. Accepted cost: a benign constant of that kind,
-                    # `(x+1)**EulerGamma` (`is_integer` is None for it), is refused too -- a false
-                    # refusal is far cheaper than an unbounded expansion.
-                    return (f"a symbolic power whose exponent could not be bounded is treated as "
-                            f"over the limit of {MAX_SYMBOLIC_EXPONENT}: its size cannot be "
-                            "checked before expanding it")
+                    continue  # inconclusive -- deferred to post-eval check if it folds
                 exp_magnitude = exp_log_num - exp_log_den
 
             # The MAGNITUDE is capped for BOTH signs. `evaluate_expression` expands
