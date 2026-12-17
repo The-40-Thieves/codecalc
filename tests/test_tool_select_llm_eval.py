@@ -205,7 +205,8 @@ def run_cli(server, tmp_data, tmp_cache_dir, tmp_json_out, *extra_args):
         "--no-baseline",
         *extra_args,
     ]
-    return subprocess.run(cmd, cwd=REPO_ROOT, env=_cli_env(server), capture_output=True, text=True, timeout=120)
+    env = _cli_env(server)
+    return subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
 
 
 # ── fixture: a tiny labeled prompt set against the real 'core' schemas ─────
@@ -346,7 +347,8 @@ with tempfile.TemporaryDirectory(prefix="tool_select_llm_eval_test_") as _tmp:
             "--json", str(json_out), "--models", DISAGREE_MODEL, "--no-cache",
             "--baseline", str(stale_baseline),
         ]
-        proc_c3 = subprocess.run(cmd_c3, cwd=REPO_ROOT, env=_cli_env(server), capture_output=True, text=True, timeout=120)
+        env_c3 = _cli_env(server)
+        proc_c3 = subprocess.run(cmd_c3, cwd=REPO_ROOT, env=env_c3, capture_output=True, text=True, timeout=120)
         check("run C3: exits 0 (the warning is informational, never a failure by itself)",
               proc_c3.returncode == 0, f"-> rc={proc_c3.returncode} stdout={proc_c3.stdout[-500:]!r}")
         check("run C3: prints the zero-cache-hits warning naming the model/group, since a "

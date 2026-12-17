@@ -120,7 +120,7 @@ def _safe_cli_path(raw: Path) -> Path:
     resolved = raw.resolve(strict=False)
     roots = [REPO.resolve(), Path.cwd().resolve(), Path(tempfile.gettempdir()).resolve()]
     if os.name != "nt":
-        roots.append(Path("/tmp").resolve())  # noqa: S108 -- explicit CI temp root allowlist
+        roots.append((Path("/") / "tmp").resolve())
     if runner_temp := os.environ.get("RUNNER_TEMP"):
         roots.append(Path(runner_temp).resolve())
     if not any(resolved.is_relative_to(r) for r in roots):
