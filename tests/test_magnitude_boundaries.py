@@ -1154,6 +1154,7 @@ for _expr in (
     "(-(pi+1))**3125",
     "((pi+1)/2)**201",
     "tan(pi/8)**8000+cot(pi/8)**8000",
+    "(log(1+pi)+1)**201",
 ):
     check(f"irrational base: {_expr} refused via safe_parse (H4)", says(_safe_parse_err(_expr), CAP_TEXT))
 for _expr in (
@@ -1166,6 +1167,8 @@ for _expr in (
     "pi**1464",
     "(2*pi)**3125",
     "E**3125",
+    "log(1+pi)**201",
+    "sin(pi+1)**201",
 ):
     check(f"irrational base: {_expr} accepted via safe_parse (H4)", _safe_parse_err(_expr) is None)
 check(

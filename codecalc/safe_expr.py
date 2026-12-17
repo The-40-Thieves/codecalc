@@ -8707,20 +8707,24 @@ def _is_expandable_pow_base(base) -> bool:
 
     Structural-only check on an already-evaluated `base` — never calls `.is_rational`
     or SymPy assumption queries (which can trigger evaluation on unevaluated subtrees).
-    Gaussian rationals like `1+I` or `3+4*I` stay False; irrational sums like `pi+1`,
-    `E+2`, `sqrt(2)+1`, `2*(pi+1)`, and `tan(pi/8)` (which evaluates to `sqrt(2)-1`)
-    return True; irrational atoms/products like `pi` or `2*pi` return False.
+    Descends only through `Mul` layers when looking for an `Add` so opaque functions
+    such as `log(1+pi)` are not misclassified as expandable sums.
     """
     from sympy import Add, Float, Mul, Rational, S
 
     if base.free_symbols:
         return True
-    if not base.has(Add):
-        return False
-    return any(
-        not isinstance(sub, (Add, Mul, Rational, Float)) and sub is not S.ImaginaryUnit
-        for sub in _walk(base)
-    )
+    stack = [base]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, Mul):
+            stack.extend(cur.args)
+        elif isinstance(cur, Add) and any(
+            not isinstance(sub, (Add, Mul, Rational, Float)) and sub is not S.ImaginaryUnit
+            for sub in _walk(cur)
+        ):
+            return True
+    return False
 
 
 def _evaluated_symbolic_pow_violation(value) -> str | None:
