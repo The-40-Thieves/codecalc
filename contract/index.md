@@ -1,8 +1,8 @@
 ---
 title: "The codecalc result contract"
 ---
-**Current version: `1.21.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/53675874460aeb5d4b9bc6f5a0cca5637999f77c/docs/contract/result-v1.schema.json) ·
-Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/53675874460aeb5d4b9bc6f5a0cca5637999f77c/codecalc/contract.py)
+**Current version: `1.21.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/f471c46a59e0353d2c912eeeaf3ce95cfb021ff0/docs/contract/result-v1.schema.json) ·
+Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/f471c46a59e0353d2c912eeeaf3ce95cfb021ff0/codecalc/contract.py)
 
 `1.21.0` is a MINOR bump over `1.20.0`, additively adding two disclosure
 surfaces across execution results:
@@ -1056,6 +1056,10 @@ contract exposes exactly where rather than papering over it:
   signals. Both backends agree with EACH OTHER on the same OS; neither
   backend invents a cross-platform encoding the OS itself does not use. See
   "A program killed by a signal" below.
+- **Python subprocesses force UTF-8 stdio (`PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8`).**
+  Both backends set these unconditionally alongside `PYTHONUNBUFFERED=1` so
+  Windows sandboxed Python programs do not fail with `UnicodeEncodeError` on
+  non-ASCII output under a console code page (e.g. `cp1252`).
 
 ---
 
@@ -1516,8 +1520,8 @@ identity is a byte encoding plus a digest over it:
 
 | Artifact | Where |
 |---|---|
-| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/53675874460aeb5d4b9bc6f5a0cca5637999f77c/docs/contract/computation-spec-v1.schema.json) |
-| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/53675874460aeb5d4b9bc6f5a0cca5637999f77c/docs/contract/computation-spec-v1.vectors.json) |
+| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/f471c46a59e0353d2c912eeeaf3ce95cfb021ff0/docs/contract/computation-spec-v1.schema.json) |
+| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/f471c46a59e0353d2c912eeeaf3ce95cfb021ff0/docs/contract/computation-spec-v1.vectors.json) |
 | Implementation | `codecalc/spec_identity.py` |
 | Version | `COMPUTATION_SPEC_VERSION` — **1.0.0** |
 
