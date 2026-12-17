@@ -321,10 +321,9 @@ if EXE and sys.platform.startswith("linux") and blocknet.exists():
     out = r.get("stdout", "")
     check("--no-net allows AF_UNIX (local IPC)", "AF_UNIX ok" in out, f"-> {out[:80]!r}")
     check("--no-net still blocks network egress", "EGRESS blocked" in out, f"-> {out[:80]!r}")
-    check("--no-net reports nothing unenforced when it was genuinely "
-          "applied (seccomp on this host if the kernel supports it, the "
-          "shim otherwise)",
-          r.get("unenforced") == [], f"-> {r.get('unenforced')}")
+    check("--no-net reports nothing no_net-unenforced when genuinely applied "
+          "(only strict_profile_not_requested remains on non-strict default runs)",
+          r.get("unenforced") == ["strict_profile_not_requested"], f"-> {r.get('unenforced')}")
 
 # ═══ 8. a STALE shim enforces the old policy and nothing notices ═══════════
 # A MISSING shim is already honest on macOS, or a Linux kernel without

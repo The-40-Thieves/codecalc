@@ -1108,6 +1108,10 @@ check("...and the published schema accepts a null version",
 # degrades to regex-fallback rather than after.
 
 _gc = rep["grammar_cache"]
+check("doctor remedies includes strict-isolation hint when strict runtime is unavailable",
+      rep["strict_runtime"]["available"]
+      or any("rlimits only" in r and "CODECALC_STRICT_URL" in r for r in rep["remedies"]),
+      f"-> {rep['remedies']}")
 check("doctor reports the grammar cache", isinstance(_gc, dict),
       f"-> {_gc!r}"[:80])
 for _k in ("extra_installed", "cached", "path", "grammars", "detail"):

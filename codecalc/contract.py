@@ -51,7 +51,7 @@ from . import errors, grades
 #: each component is allowed to change — the short form is that MAJOR is the
 #: only one that may break a reader, and it carries a twelve-month deprecation
 #: window before anything is removed.
-CONTRACT_VERSION = "1.20.0"
+CONTRACT_VERSION = "1.21.0"
 
 # THE `$schema` AND `$id` URIs ARE NOT HERE ON PURPOSE.
 #
@@ -197,6 +197,24 @@ def _dependencies_property() -> dict:
             "Present only when the run declared dependencies. Installed "
             "BEFORE the sandboxed step, through the confined install_package "
             "path — never inside the sandbox."
+        ),
+    }
+
+
+def _warnings_property() -> dict:
+    """The optional `warnings` field: 1.21.0's MINOR addition.
+
+    Surfaces caller-visible warnings when a side-effecting opt-in ran
+    (for instance, an implicit PEP 723 dependency install enabled via
+    `allow_implicit_dependencies=True`). Absent when there is nothing to warn
+    about.
+    """
+    return {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": (
+            "Present when an opted-in side effect warrants an explicit warning "
+            "(such as an implicit PEP 723 install before execution)."
         ),
     }
 
@@ -804,6 +822,7 @@ def _execution_envelope_properties() -> dict:
         },
         "workdir": {"type": "string"},
         "dependencies": _dependencies_property(),
+        "warnings": _warnings_property(),
         # `code`/`error`/`remedy`/`code_inferred` on an envelope
         # that DID reach a runtime, not just on the short
         # `rejected` shape below: a spawn failure (a missing
@@ -1439,6 +1458,7 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                     "output_truncated": {"type": "boolean"},
                     "unenforced": {"type": "array", "items": {"type": "string"}},
                     "dependencies": _dependencies_property(),
+                    "warnings": _warnings_property(),
                     **{k: v for k, v in _error_properties().items() if k != "ok"},
                 },
             },
@@ -1487,6 +1507,8 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                     "exit_code": {"type": ["integer", "null"]},
                     "unenforced": {"type": "array", "items": {"type": "string"}},
                     "output_error": {"type": ["string", "null"]},
+                    "dependencies": _dependencies_property(),
+                    "warnings": _warnings_property(),
                     **{k: v for k, v in _error_properties().items() if k != "ok"},
                 },
             },

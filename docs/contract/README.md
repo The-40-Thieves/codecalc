@@ -1,7 +1,21 @@
 # The codecalc result contract
 
-**Current version: `1.20.0`** · Schema: [`result-v1.schema.json`](result-v1.schema.json) ·
+**Current version: `1.21.0`** · Schema: [`result-v1.schema.json`](result-v1.schema.json) ·
 Source of truth: [`codecalc/contract.py`](../../codecalc/contract.py)
+
+`1.21.0` is a MINOR bump over `1.20.0`, additively adding two disclosure
+surfaces across execution results:
+
+* **Optional `warnings` array** on `execution_envelope`, `session_result`, and
+  `compact_result` (also kept by `compact_result()` whenever non-empty).
+  Surfaced when `allow_implicit_dependencies=True` opts into installing a
+  Python PEP 723 `# /// script` block; omitted when empty. Also adds
+  `dependencies` to `compact_result`'s documented properties (already emitted by
+  `compact_result()`).
+* **`strict_profile_not_requested`** in `unenforced` whenever local execution
+  runs on the default rlimit sandbox without a strict isolation profile
+  (gVisor+Docker on Linux or AppContainer on Windows). Existing consumers that
+  ignore unknown fields or unknown `unenforced` entries are unaffected.
 
 `1.20.0` is a MINOR bump over `1.19.0`, on the **doctor** schema
 (`doctor-v1.schema.json`), additively. `codecalc doctor --deep` is now bounded

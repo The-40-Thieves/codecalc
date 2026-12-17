@@ -942,6 +942,27 @@ _NO_RLIMITS_AT_ALL = "the Python fallback applies no {} ceiling on Windows"
 _MACOS_AS_IGNORED = (
     "max_memory_mb: setrlimit(RLIMIT_AS) is accepted and then ignored on macOS")
 
+STRICT_PROFILE_NOT_REQUESTED = "strict_profile_not_requested"
+
+
+def _strict_profile_requested() -> bool:
+    """Whether a strict OS-level isolation profile is active locally."""
+    return IS_WINDOWS and os.environ.get("CODECALC_WIN_APPCONTAINER", "") in {
+        "1", "true", "True",
+    }
+
+
+def _ensure_strict_profile_disclosure(result: dict) -> dict:
+    """Append `strict_profile_not_requested` on non-strict local envelopes."""
+    if not _strict_profile_requested() and "verdict" in result:
+        unenforced = result.get("unenforced")
+        if not isinstance(unenforced, list):
+            unenforced = []
+            result["unenforced"] = unenforced
+        if STRICT_PROFILE_NOT_REQUESTED not in unenforced:
+            unenforced.append(STRICT_PROFILE_NOT_REQUESTED)
+    return result
+
 
 def _unmeasured(max_memory_mb: int = 0, max_cpu: int = 0) -> list[str]:
     """`unenforced` entries for the pure-Python fallback, for THIS process.
@@ -972,6 +993,7 @@ def _unmeasured(max_memory_mb: int = 0, max_cpu: int = 0) -> list[str]:
             out.append("max_cpu: " + _NO_RLIMITS_AT_ALL.format("CPU"))
     elif sys.platform == "darwin" and max_memory_mb > 0:
         out.append(_MACOS_AS_IGNORED)
+    out.append(STRICT_PROFILE_NOT_REQUESTED)
     return out
 
 
@@ -1934,7 +1956,7 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                 # popped unconditionally (a no-op on an old binary, which
                 # never set it), whether or not the compat branch fired.
                 result.pop("spawn_error", None)
-                return result
+                return _ensure_strict_profile_disclosure(result)
             return {"ok": False, "error": f"executor produced invalid output: {err[:200]!r}"}
         except Exception as exc:
             return {"ok": False, "error": f"executor failed: {exc}"}
@@ -2073,7 +2095,7 @@ async def execute_stream(spec, on_progress=None) -> dict:
         # was the one tool surface (`execute_code_stream`) still handing
         # the key to a caller. Never part of the published envelope.
         result.pop("spawn_error", None)
-        return contract.stamp(result)
+        return contract.stamp(_ensure_strict_profile_disclosure(result))
     except Exception as exc:
         return contract.stamp({"ok": False, "error": f"stream failed: {exc}"})
     finally:

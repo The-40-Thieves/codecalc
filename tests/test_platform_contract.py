@@ -203,6 +203,8 @@ KNOWN_UNENFORCED = {
     # The Python layer (executor.py) expands this terse marker into the full
     # best-effort disclosure; seccomp-enforced runs emit NO no_net marker at all.
     "no_net_best_effort_shim",
+    # main.rs / executor.py — default execution runs rlimits without strict isolation
+    "strict_profile_not_requested",
 }
 
 #: The fallback's vocabulary. Prose rather than the Rust backend's snake_case
@@ -224,6 +226,7 @@ KNOWN_FALLBACK_UNENFORCED = {
     # raises and the ceiling looks applied. The Rust backend has carried
     # `memory_limit_not_enforced_on_macos` for this; the fallback did not.
     "max_memory_mb: setrlimit(RLIMIT_AS) is accepted and then ignored on macOS",
+    "strict_profile_not_requested",
 }
 
 if not executor._rust:
@@ -249,6 +252,9 @@ if not executor._rust:
     check("everything it reports is from the documented vocabulary",
           set(clean.get("unenforced") or []) <= KNOWN_FALLBACK_UNENFORCED,
           f"-> {sorted(set(clean.get('unenforced') or []) - KNOWN_FALLBACK_UNENFORCED)}")
+    check("fallback run discloses strict_profile_not_requested",
+          "strict_profile_not_requested" in (clean.get("unenforced") or []),
+          f"-> {clean.get('unenforced')}")
 
     # The core of #66: asking for network isolation the fallback cannot apply
     # must SAY so. codecalc's documented answer is to report rather than refuse
@@ -352,7 +358,12 @@ else:
     check("everything reported is from the known vocabulary",
           set(reported or []) <= KNOWN_UNENFORCED, f"-> {reported}")
     if IS_LINUX:
-        check("Linux enforces everything on a default run", reported == [],
+        check("Linux enforces everything on a default run except strict profile",
+              reported == ["strict_profile_not_requested"],
+              f"-> {reported}")
+    elif not (IS_WINDOWS and executor._strict_profile_requested()):
+        check("default local run discloses strict_profile_not_requested",
+              "strict_profile_not_requested" in (reported or []),
               f"-> {reported}")
 
     # ── anything NOT reported unenforced must actually bite ────────────────

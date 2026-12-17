@@ -35,6 +35,10 @@ behind it.
 
 ### Security
 
+- **Explicit PEP 723 opt-in and non-strict local execution disclosure (`codecalc/dependencies.py`, `codecalc/execution_service.py`, `codecalc/executor.py`, `executor/src/main.rs`, `codecalc/doctor.py`, `codecalc/server.py`, `codecalc/contract.py`, GH #393, #394):**
+  - Refused implicit PEP 723 `# /// script` installs by default (`permission_denied` / `implicit_dependencies_not_allowed`, audited as `dependency_install_implicit` with `decision="refused"`) before any broker or fetch step unless `allow_implicit_dependencies=True` or explicit `dependencies=[...]` is passed; opted-in implicit installs now surface a top-level `warnings` field (retained in `compact_result`) alongside audit `decision="allowed"` (`contract_version` bumped to `1.21.0`).
+  - Emitted `strict_profile_not_requested` in `unenforced` whenever local execution runs on the default rlimit executor without a strict isolation profile (gVisor+Docker or Windows AppContainer), added a corresponding `codecalc doctor` remedy hint, and clarified default rlimit vs. strict containment boundaries and `docker/executor-image.lock` status in `README.md`.
+
 - **Bounded Windows symbolic evaluation and hardened complexity fallback (`codecalc/guarded.py`, `codecalc/_guarded_worker.py`, `codecalc/complexity.py`, GH #392, #395):**
   - Added a persistent, allowlisted spawn worker (`codecalc._guarded_worker`) with Windows Job Object memory/kill-on-close limits and per-call CPU/wall-clock termination in `codecalc/guarded.py` so symbolic tools are killable on Windows too instead of running unbounded in-process.
   - Hardened `codecalc/complexity.py` regex fallback (used only when tree-sitter cannot parse) to strip string literals and comments, ignore loop-named variables (`loop = 5`), collapse chained `.map/.filter/.reduce` pipelines, track brace nesting and nested comprehensions, detect mutual/lambda recursion, and disclose heuristic/unmeasured semantics in `analyze_complexity`.

@@ -38,6 +38,60 @@ from .run_supervisor import RunSupervisor
 RECEIPT_VERSION = providers.RECEIPT_VERSION
 
 
+def resolve_and_audit_dependencies(
+    audit: audit_module.AuditLog,
+    language: str,
+    code: str,
+    dependencies: list[str] | None,
+    *,
+    allow_implicit_dependencies: bool = False,
+    session_id: str | None = None,
+) -> dependencies_module.Resolution:
+    """Resolve run dependencies and audit implicit PEP 723 decisions."""
+    res = dependencies_module.resolve(
+        language,
+        code,
+        dependencies,
+        allow_implicit_dependencies=allow_implicit_dependencies,
+    )
+    if res.error is not None:
+        if res.implicit:
+            audit.emit(
+                audit_module.DEPENDENCY_INSTALL_IMPLICIT,
+                session_id=session_id,
+                decision="refused",
+                language=language,
+                dependency_count=res.error.get("implicit_dependency_count", 0),
+            )
+        return res
+    if res.specs and res.implicit:
+        audit.emit(
+            audit_module.DEPENDENCY_INSTALL_IMPLICIT,
+            session_id=session_id,
+            decision="allowed",
+            language=language,
+            dependency_count=len(res.specs),
+        )
+    return res
+
+
+def attach_dependency_metadata(
+    result: dict,
+    dep_entries: list[dict] | None,
+    dep_specs: list[str],
+    *,
+    dep_implicit: bool,
+) -> dict:
+    """Attach resolved dependency entries and implicit-install warnings."""
+    if dep_entries is not None:
+        result["dependencies"] = dep_entries
+        if dep_implicit:
+            warnings = list(result.get("warnings") or [])
+            warnings.append(dependencies_module.implicit_install_warning(dep_specs))
+            result["warnings"] = warnings
+    return result
+
+
 def broker_run(spec: ComputationSpec, provider, *,
                policy: capabilities.CapabilityPolicy | None,
                audit: audit_module.AuditLog, session_id: str | None = None):
@@ -130,7 +184,8 @@ class ExecutionService:
                           audit=self.audit, session_id=session_id)
 
     def execute(self, spec: ComputationSpec, *, provider_id: str | None = None,
-               dependencies: list[str] | None = None) -> dict:
+               dependencies: list[str] | None = None,
+               allow_implicit_dependencies: bool = False) -> dict:
         try:
             provider = self.registry.select(provider_id, spec=spec)
         except UnknownProvider as exc:
@@ -143,26 +198,14 @@ class ExecutionService:
             ))
 
         # Parse/merge a PEP 723 block (python3) with the explicit
-        # `dependencies` argument BEFORE brokering — a malformed block is a
-        # `validation` refusal regardless of capability policy, and costs
-        # nothing to check first.
-        dep_specs, dep_parse_error, dep_implicit = dependencies_module.resolve(
-            spec.language, spec.code, dependencies)
+        # `dependencies` argument BEFORE brokering — a malformed or unopted
+        # implicit block is refused regardless of capability policy.
+        dep_specs, dep_parse_error, dep_implicit = resolve_and_audit_dependencies(
+            self.audit, spec.language, spec.code, dependencies,
+            allow_implicit_dependencies=allow_implicit_dependencies,
+        )
         if dep_parse_error is not None:
             return contract.stamp(dep_parse_error)
-        if dep_specs and dep_implicit:
-            # Source text ALONE (a PEP 723 block, no `dependencies` argument)
-            # is about to start a confined install — logged distinctly from an
-            # explicit `install_package`/`dependencies=` call so a reader of
-            # the trail can tell which one happened. Logged here, at the
-            # point of detection, regardless of whether the refusal check
-            # below then blocks it — a refused attempt is still worth knowing
-            # source tried to trigger.
-            self.audit.emit(
-                audit_module.DEPENDENCY_INSTALL_IMPLICIT,
-                decision="detected", language=spec.language,
-                dependency_count=len(dep_specs),
-            )
 
         # broker capabilities BEFORE any side effect. `run_spec` is the
         # possibly-narrowed spec that actually runs (network denied -> no_net
@@ -216,8 +259,8 @@ class ExecutionService:
                 # pre-execution refusal above (broker rejection, unsupported
                 # capability): a receipt claims "this ran", which this did not.
                 executor._rmtree_checked(dep_workdir, dep_workdir_identity)
-                result = dict(failure)
-                result["dependencies"] = dep_entries
+                result = attach_dependency_metadata(
+                    dict(failure), dep_entries, dep_specs, dep_implicit=dep_implicit)
                 return contract.stamp(result)
             run_spec = dataclasses.replace(run_spec, workdir=dep_workdir)
 
@@ -272,15 +315,16 @@ class ExecutionService:
         finally:
             if dep_workdir is not None:
                 executor._rmtree_checked(dep_workdir, dep_workdir_identity)
-        if dep_entries is not None:
-            result["dependencies"] = dep_entries
+        attach_dependency_metadata(
+            result, dep_entries, dep_specs, dep_implicit=dep_implicit)
         return contract.stamp(attach_receipt(spec, provider, result,
                                              capability_decision=decision))
 
     def execute_session(self, session_service: SessionService, session_id: str,
                         spec: ComputationSpec, *,
                         provider_id: str | None = None,
-                        dependencies: list[str] | None = None) -> dict:
+                        dependencies: list[str] | None = None,
+                        allow_implicit_dependencies: bool = False) -> dict:
         """Execute a CodeCalc workspace session without changing providers."""
         try:
             provider = self.registry.select(provider_id, spec=spec)
@@ -302,16 +346,13 @@ class ExecutionService:
                 capability=exc.capability,
             ))
         # Same parse/merge as the sessionless path, before brokering.
-        dep_specs, dep_parse_error, dep_implicit = dependencies_module.resolve(
-            spec.language, spec.code, dependencies)
+        dep_specs, dep_parse_error, dep_implicit = resolve_and_audit_dependencies(
+            self.audit, spec.language, spec.code, dependencies,
+            allow_implicit_dependencies=allow_implicit_dependencies,
+            session_id=session_id,
+        )
         if dep_parse_error is not None:
             return contract.stamp(dep_parse_error)
-        if dep_specs and dep_implicit:
-            self.audit.emit(
-                audit_module.DEPENDENCY_INSTALL_IMPLICIT,
-                session_id=session_id, decision="detected",
-                language=spec.language, dependency_count=len(dep_specs),
-            )
         # broker before the worker runs; a denied network forces no_net
         # on the spec the session worker receives where the provider can enforce
         # it (the local provider on the rust backend does).
@@ -333,12 +374,12 @@ class ExecutionService:
             if failure is not None:
                 # Never reached the worker/workspace — no receipt, same
                 # reasoning as the sessionless path above.
-                result = dict(failure)
-                result["dependencies"] = dep_entries
+                result = attach_dependency_metadata(
+                    dict(failure), dep_entries, dep_specs, dep_implicit=dep_implicit)
                 return contract.stamp(result)
         result = dict(session_service.execute(session_id, run_spec))
-        if dep_entries is not None:
-            result["dependencies"] = dep_entries
+        attach_dependency_metadata(
+            result, dep_entries, dep_specs, dep_implicit=dep_implicit)
         # F6 (cross-vendor): name the session in the receipt. The spec is
         # identical across sessions, so without this two sessions running the
         # same code produced byte-identical receipts despite different state.
@@ -348,6 +389,7 @@ class ExecutionService:
 
     async def execute_stream(self, spec: ComputationSpec, *, provider_id: str | None = None,
                              dependencies: list[str] | None = None,
+                             allow_implicit_dependencies: bool = False,
                              on_progress=None) -> dict:
         """Stream through the selected provider using protocol-neutral progress.
 
@@ -370,16 +412,12 @@ class ExecutionService:
             ))
 
         # Same parse/merge as execute()'s sessionless path, before brokering.
-        dep_specs, dep_parse_error, dep_implicit = dependencies_module.resolve(
-            spec.language, spec.code, dependencies)
+        dep_specs, dep_parse_error, dep_implicit = resolve_and_audit_dependencies(
+            self.audit, spec.language, spec.code, dependencies,
+            allow_implicit_dependencies=allow_implicit_dependencies,
+        )
         if dep_parse_error is not None:
             return contract.stamp(dep_parse_error)
-        if dep_specs and dep_implicit:
-            self.audit.emit(
-                audit_module.DEPENDENCY_INSTALL_IMPLICIT,
-                decision="detected", language=spec.language,
-                dependency_count=len(dep_specs),
-            )
 
         run_spec, decision, rejection = self._broker(spec, provider)
         if rejection is not None:
@@ -408,8 +446,8 @@ class ExecutionService:
                 workdir=dep_workdir, audit=self.audit)
             if failure is not None:
                 executor._rmtree_checked(dep_workdir, dep_workdir_identity)
-                result = dict(failure)
-                result["dependencies"] = dep_entries
+                result = attach_dependency_metadata(
+                    dict(failure), dep_entries, dep_specs, dep_implicit=dep_implicit)
                 return contract.stamp(result)
             run_spec = dataclasses.replace(run_spec, workdir=dep_workdir)
 
@@ -427,8 +465,8 @@ class ExecutionService:
         finally:
             if dep_workdir is not None:
                 executor._rmtree_checked(dep_workdir, dep_workdir_identity)
-        if dep_entries is not None:
-            result["dependencies"] = dep_entries
+        attach_dependency_metadata(
+            result, dep_entries, dep_specs, dep_implicit=dep_implicit)
         return contract.stamp(attach_receipt(spec, provider, result,
                                              capability_decision=decision))
 
@@ -592,7 +630,8 @@ class SessionService:
     def run_file(self, session_id: str, entry_file: str,
                  language: str | None = None, stdin: str = "",
                  timeout: int = 30,
-                 dependencies: list[str] | None = None) -> dict:
+                 dependencies: list[str] | None = None,
+                 allow_implicit_dependencies: bool = False) -> dict:
         """Run a workspace entry file as a fresh process in its session."""
         try:
             workdir = sessions._session_dir(session_id)
@@ -632,16 +671,13 @@ class SessionService:
         # network open — see the module docstring), so the refusal check is
         # policy-only: `no_net=False` unconditionally, `network_refused` still
         # catches a deny-network/strict CODECALC_CAPABILITY_POLICY.
-        dep_specs, dep_parse_error, dep_implicit = dependencies_module.resolve(
-            language, source, dependencies)
+        dep_specs, dep_parse_error, dep_implicit = resolve_and_audit_dependencies(
+            self.audit, language, source, dependencies,
+            allow_implicit_dependencies=allow_implicit_dependencies,
+            session_id=session_id,
+        )
         if dep_parse_error is not None:
             return dep_parse_error
-        if dep_specs and dep_implicit:
-            self.audit.emit(
-                audit_module.DEPENDENCY_INSTALL_IMPLICIT,
-                session_id=session_id, decision="detected",
-                language=language, dependency_count=len(dep_specs),
-            )
         dep_entries = None
         if dep_specs:
             policy = capabilities.policy_from_env()
@@ -651,9 +687,8 @@ class SessionService:
                 language, dep_specs, session_id=session_id, workdir=None,
                 audit=self.audit)
             if failure is not None:
-                result = dict(failure)
-                result["dependencies"] = dep_entries
-                return result
+                return attach_dependency_metadata(
+                    dict(failure), dep_entries, dep_specs, dep_implicit=dep_implicit)
         # Taken AFTER any dependency install, immediately before the entry
         # file runs — deliberately NOT at its original position (right after
         # quota_precheck, before resource_read/dependency resolution). A
@@ -698,8 +733,8 @@ class SessionService:
         result = sessions.spill_if_truncated(session_id, result, 0)
         result["entry_file"] = entry_file
         result["language"] = language
-        if dep_entries is not None:
-            result["dependencies"] = dep_entries
+        attach_dependency_metadata(
+            result, dep_entries, dep_specs, dep_implicit=dep_implicit)
         # point 4: the entry file just ran arbitrary code with the
         # workspace as its cwd — measure what it left behind and disclose an
         # over-quota session rather than let it grow silently forever. ONE
