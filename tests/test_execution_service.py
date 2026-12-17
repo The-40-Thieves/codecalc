@@ -1102,9 +1102,10 @@ def test_mcp_session_adapters_delegate_to_the_shared_service() -> None:
         def run_file(self, session_id: str, entry_file: str,
                      language: str | None = None, stdin: str = "",
                      timeout: int = 30,
-                     dependencies: list[str] | None = None) -> dict:
+                     dependencies: list[str] | None = None,
+                     allow_implicit_dependencies: bool = False) -> dict:
             calls.append(("run", session_id, entry_file, language, stdin, timeout,
-                          dependencies))
+                          dependencies, allow_implicit_dependencies))
             return {"operation": "run"}
 
         def snapshot(self, session_id: str, action: str, *,
@@ -1148,7 +1149,7 @@ def test_mcp_session_adapters_delegate_to_the_shared_service() -> None:
         ("artifacts", "sid"),
         ("read", "sid", "data/x", 7, False),
         ("read", "sid", "data/x", 4 * 1024 * 1024, False),
-        ("run", "sid", "main.py", "python3", "input", 9, None),
+        ("run", "sid", "main.py", "python3", "input", 9, None, False),
         ("snapshot", "sid", "save", "snap1", "my label", True),
     ])
 
@@ -1275,7 +1276,10 @@ def test_mcp_stream_adapter_compiles_spec_and_delegates_progress() -> None:
 
     class RecordingExecutionService:
         async def execute_stream(self, spec: providers.ComputationSpec, *,
-                                 provider_id=None, dependencies=None, on_progress=None) -> dict:
+                                 provider_id=None, dependencies=None,
+                                 allow_implicit_dependencies: bool = False,
+                                 on_progress=None) -> dict:
+            del allow_implicit_dependencies
             calls.append((spec, provider_id))
             if on_progress is not None:
                 await on_progress(3, "three")

@@ -947,6 +947,28 @@ for _tlabel in ("rust", "python"):
     finally:
         executor._rust = _saved_trace
 
+_warn_envelope = {
+    "ok": True, "contract_version": contract.CONTRACT_VERSION,
+    "language": "python3", "phase": "run", "backend": "python",
+    "platform": sys.platform, "stdout": "", "stderr": "",
+    "exit_code": 0, "timed_out": False, "verdict": "OK",
+    "output_truncated": False, "output_error": None,
+    "stdout_bytes": 0, "stderr_bytes": 0,
+    "duration_ms": 0, "compile_ms": 0, "total_ms": 0, "cpu_ms": 0,
+    "peak_memory_kb": None, "unenforced": ["strict_profile_not_requested"],
+    "workdir": "",
+    "warnings": ["implicit PEP 723 dependencies installed before sandbox step"],
+}
+check("envelope with warnings validates against result-v1 schema",
+      not errors_for(_warn_envelope), f"-> {errors_for(_warn_envelope)[:2]}")
+_warn_compact = {
+    "ok": True, "contract_version": contract.CONTRACT_VERSION,
+    "verdict": "OK", "stdout": "", "exit_code": 0,
+    "warnings": ["implicit PEP 723 dependencies installed before sandbox step"],
+}
+check("compact_result with warnings validates against result-v1 schema",
+      not errors_for(_warn_compact), f"-> {errors_for(_warn_compact)[:2]}")
+
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else
       "\n=== ALL CONTRACT TESTS PASS ===")

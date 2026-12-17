@@ -935,6 +935,22 @@ struct StepEnv<'a> {
 /// named parameter for every future one. Both live on one `StepEnv` rather
 /// than as two more bare arguments to this function, which clippy's
 /// `too_many_arguments` already flagged once at 8.
+fn strict_profile_active() -> bool {
+    if std::env::var("CODECALC_STRICT_CONTAINER").as_deref() == Ok("1") {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if matches!(
+            std::env::var("CODECALC_WIN_APPCONTAINER").as_deref(),
+            Ok("1" | "true" | "True")
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 fn run_step(
     argv: &[String],
     io_dir: &Path,
@@ -1107,6 +1123,9 @@ fn run_step(
             // read as "network blocked" when nothing was.
             unenforced.push("no_net_requested_but_no_shim_available");
         }
+    }
+    if !strict_profile_active() {
+        unenforced.push("strict_profile_not_requested");
     }
 
     // Both files are read first and split once, against one combined budget, so
@@ -1741,6 +1760,10 @@ fn execute(
                 // --timeout 10 request, a 10.5s compile used to still get a
                 // guaranteed extra second for the run, pushing the total to
                 // ~11.5s.
+                let mut timeout_unenforced: Vec<&'static str> = Vec::new();
+                if !strict_profile_active() {
+                    timeout_unenforced.push("strict_profile_not_requested");
+                }
                 let result = json!({
                     "ok": false, "language": lang.name, "phase": "run",
                     "stdout": "", "stderr": "<killed: exceeded wall-clock timeout>",
@@ -1749,7 +1772,7 @@ fn execute(
                     "total_ms": elapsed_ms,
                     "cpu_ms": 0, "peak_memory_kb": 0,
                     "timed_out": true, "verdict": "TLE",
-                    "unenforced": Vec::<&str>::new(),
+                    "unenforced": timeout_unenforced,
                     // This return carries a `verdict`, so it IS a full envelope
                     // by the contract's own discrimination rule, and it was
                     // missing four of the envelope's fields — two of them
