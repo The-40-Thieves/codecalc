@@ -540,7 +540,9 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
                     row["detail"] = (probe.get("error")
                                      or (probe.get("stderr") or "")[:200]
                                      or f"verdict={probe.get('verdict')}")
-            elif probe_error:
+            elif probe_error and (
+                probe_hard_failure or (not probe_timed_out and cmd in _VERSION_FLAG)
+            ):
                 # No hello program to arbitrate, so this is the only signal
                 # there is — and it is trusted ONLY when it is real evidence
                 # of brokenness, not a guessed flag this runtime never spoke,
@@ -581,16 +583,15 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
                 #   `_VERSION_FLAG` entries existed were exactly this, and
                 #   demoting them was reporting a failure this code's own
                 #   wrong guess manufactured.
-                if probe_hard_failure or (not probe_timed_out and cmd in _VERSION_FLAG):
-                    row["status"] = "unhealthy"
-                    row["detail"] = f"version probe failed: {probe_error}"
-                # else: leave `status` at `installed`. Two shapes land here
-                # now: a nonzero exit on an UNCONFIRMED flag (unchanged,
-                # #282), and ANY timeout (new — confirmed flag or not, a
-                # timeout is never trusted on its own). `version` already
-                # stayed None (see _probe_version) — "not measured", not "no
-                # version" — and `probe_error` is still recorded above for a
-                # human to see WHY, without it driving `status` on a guess.
+                row["status"] = "unhealthy"
+                row["detail"] = f"version probe failed: {probe_error}"
+            # else: leave `status` at `installed`. Two shapes land here
+            # now: a nonzero exit on an UNCONFIRMED flag (unchanged,
+            # #282), and ANY timeout (new — confirmed flag or not, a
+            # timeout is never trusted on its own). `version` already
+            # stayed None (see _probe_version) — "not measured", not "no
+            # version" — and `probe_error` is still recorded above for a
+            # human to see WHY, without it driving `status` on a guess.
         runtimes.append(row)
 
     deep_elapsed_ms = (time.monotonic() - deep_start) * 1000 if deep else None
