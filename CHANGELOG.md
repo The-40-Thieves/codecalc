@@ -33,6 +33,8 @@ behind it.
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-16
+
 ### Security
 
 - **Symbolic exponent cap (200) now runs on the evaluated `safe_parse` value as well as the deferred screen.**
@@ -6944,7 +6946,8 @@ it, so there was no upgrade path to describe — only what the thing is.
   `ok: false` through the sandbox. Tracked, with a dated reproduction, at
   [#42](https://github.com/The-40-Thieves/codecalc/issues/42).
 
-[Unreleased]: https://github.com/The-40-Thieves/codecalc/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/The-40-Thieves/codecalc/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.14.0
 [0.13.0]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.13.0
 [0.12.0]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.12.0
 [0.11.0]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.11.0
