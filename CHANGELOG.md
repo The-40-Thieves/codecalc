@@ -35,6 +35,17 @@ behind it.
 
 ### Security
 
+- **Symbolic exponent cap (200) now runs on the evaluated `safe_parse` value as well as the deferred screen.**
+  SymPy folds hidden constants (`(x+1)**(3125+0*x)`, `(x+1)**(3125+x**2/x**2-x**0)`,
+  `3125+sqrt(x)**2-x`), constant calls (`re(3125)`, `3125*cos(0)`, `exp(0)*3125`),
+  nested powers (`((x+1)**50)**50`), large rational/add exponents (`(x+1)**(6251/2)`,
+  `(x+1)**(3125+sin(1))`), and irrational sum bases (`(pi+1)**3125`, `tan(pi/8)**8000`)
+  cheaply during parse before `simplify`/`expand`. Capping `Pow` nodes on the
+  evaluated value (plus capping negative exponents by magnitude in `reject_explosive`)
+  refuses all four bypass classes in under a second without evaluating deferred
+  subtrees or rejecting benign float (`1000*(1+0.05/12)**360`), Gaussian
+  (`(1+I)**300`), or bounded function-call expressions (`x**Abs(-2)`, `(x+1)**(bell(7)*I)`).
+
 - **A symbolic power whose exponent cancels to an integer over 200 is now
   refused.** `(x+1)**(10**5/2**5)`, which is `(x+1)**3125`, used to get past the
   200 symbolic exponent cap and run `evaluate_expression` to its 10 s CPU limit;

@@ -25,6 +25,7 @@ from fractions import Fraction
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from codecalc import logic
 from codecalc import safe_expr as se
 
 FAILS = []
@@ -888,7 +889,13 @@ check(
     == f"a symbolic power with an exponent of about 3 digits exceeds the limit of {se.MAX_SYMBOLIC_EXPONENT}: "
     "expanding it is superlinear in the exponent",
 )
-check("reject2: (x+1)**(-201) accepted: a negative exponent is not expanded", explode("(x+1)**(-201)") is None)
+# Flipped 2026-10-29: `evaluate_expression` expands `(x+1)**(-201)` as expensively as
+# `(x+1)**201` (both measured at the 10 s CPU limit), so the cap now bounds the magnitude
+# for either sign. See the "negative exponent" block below for the boundary itself.
+check(
+    "reject2: (x+1)**(-201) refused: a negative exponent is expanded just the same",
+    says(explode("(x+1)**(-201)"), f"exceeds the limit of {se.MAX_SYMBOLIC_EXPONENT}"),
+)
 
 
 # A benign node visited before the symbolic power must not end the walk: each of
@@ -913,6 +920,7 @@ _benign = {
     "2**1": "2**1",
     "(x+1)**(1/10**300)": "(x+1)**(1/10**300)",
     "(x+1)**(-1)": "(x+1)**(-1)",
+    "(x+1)**(pi/2)": "(x+1)**(pi/2)",
     "(x+1)**(bell(3)*I)": "(x+1)**(bell(3)*I)",
 }
 for _label, _expr in _benign.items():
@@ -922,13 +930,21 @@ for _label, _expr in _benign.items():
     )
 
 # Exponent carrying a table function: the untrusted path. bell is a growing table
-# function, so its positive power refuses and its negative power does not.
+# function, so both positive and negative integer powers refuse, while an imaginary
+# exponent stays accepted (no binomial expansion).
 check(
     "reject2: (x+1)**bell(7) refused on the untrusted-multiset path",
     says(explode("(x+1)**bell(7)"), "a symbolic power with an exponent of about"),
 )
-check("reject2: (x+1)**(-bell(7)) accepted: the sign is negative", explode("(x+1)**(-bell(7))") is None)
-check("reject2: (x+1)**(bell(7)*I) skipped: an inconclusive exponent", explode("(x+1)**(bell(7)*I)") is None)
+# Flipped 2026-10-29: the cap bounds the magnitude for either sign.
+check(
+    "reject2: (x+1)**(-bell(7)) refused: the negative sign no longer exempts it",
+    says(explode("(x+1)**(-bell(7))"), "a symbolic power with an exponent of about"),
+)
+check(
+    "reject2: (x+1)**(bell(7)*I) accepted: imaginary exponent stays skipped",
+    explode("(x+1)**(bell(7)*I)") is None,
+)
 
 # ---------------------------------------------------------------- coprime refinement: cost, property, rounds
 
@@ -1055,6 +1071,179 @@ check(
     "table sign: -bell(7) reads as negative, bell(7) does not",
     se._table_product_is_negative(tree("-bell(7)")) and not se._table_product_is_negative(tree("bell(7)")),
 )
+
+# ---------------------------------------------------------------- symbolic-exponent cap: four bypasses (Round 2: post-evaluation)
+
+# Round 2 moves the symbolic exponent check for folded/evaluated expressions onto the
+# real parsed `value` inside `safe_parse` (before simplify/expand), instead of running a
+# partial evaluator on the deferred tree.
+def _safe_parse_err(expr):
+    _val, err = se.safe_parse(expr)
+    return None if err is None else err[1]
+
+
+def _timed_safe_parse(expr):
+    t0 = time.perf_counter()
+    val, err = se.safe_parse(expr)
+    return time.perf_counter() - t0, val, err
+
+
+# H1: constant exponents hidden behind free symbols that fold during real parse.
+for _expr in (
+    "(x+1)**(3125+0*x)",
+    "(x+1)**(10**5/2**5*x**0)",
+    "(x+1)**(3125+x**0)",
+    "(x+1)**(3125+x-x)",
+    "(x+1)**(3125+x**1-x)",
+    "(x+1)**(3125+x**(2/2)-x)",
+    "(x+1)**(3125*x**2/x**2)",
+    "(x+1)**(3125*x**y/x**y)",
+    "(x+1)**(3125+sqrt(x)**2-x)",
+    "(x+1)**(3125+exp(log(x))-x)",
+):
+    check(f"hidden constant: {_expr} refused via safe_parse (H1)", says(_safe_parse_err(_expr), CAP_TEXT))
+for _expr in ("(x+1)**(200+0*x)", "(x+1)**(200+x-x)", "(x+1)**(x+3125)", "(x+1)**(3125*y)"):
+    check(f"hidden constant: {_expr} accepted via safe_parse (H1)", _safe_parse_err(_expr) is None)
+
+# H2: constant calls, large rational exponents, Add exponents with large constant term, nested powers.
+for _expr in (
+    "(x+1)**(re(3125))",
+    "(x+1)**(3125*I**4)",
+    "(x+1)**(3125*cos(0))",
+    "(x+1)**(exp(0)*3125)",
+    "(x+1)**(log(E)*3125)",
+    "(x+1)**(Abs(-3125)*1)",
+    "(x+1)**(6251/2)",
+    "(x+1)**(3125+sin(1))",
+    "((x+1)**50)**50",
+):
+    check(f"folded/rational exponent: {_expr} refused via safe_parse (H2)", says(_safe_parse_err(_expr), CAP_TEXT))
+for _expr in (
+    "x**pi",
+    "x**E",
+    "(x+1)**I",
+    "x**(log(2))",
+    "(x+1)**cos(1)",
+    "x**(pi/2)",
+    "x**EulerGamma",
+    "x**Catalan",
+    "x**Abs(-2)",
+    "x**Max(2,3)",
+    "x**floor(5/2)",
+    "x**gcd(4,6)",
+    "x**sign(-1)",
+    "(1+x)**Mod(5,3)",
+    "(x+1)**(bell(7)*I)",
+):
+    check(f"benign/non-expandable exponent: {_expr} accepted via safe_parse (H2)", _safe_parse_err(_expr) is None)
+
+# H3: negative exponents are capped on MAGNITUDE, the same as positive ones.
+for _expr in ("(x+1)**(-3125)", "(x+1)**(-201)", "(x+1)**(-10**5/2**5)", "(x+1)**(-factorial(7)/factorial(3))"):
+    check(f"negative exponent: {_expr} refused via safe_parse (H3)", says(_safe_parse_err(_expr), CAP_TEXT))
+check("negative exponent: (x+1)**(-200) accepted at the cap (H3)", _safe_parse_err("(x+1)**(-200)") is None)
+
+# H4: irrational sum bases (including folded ones like tan(pi/8) -> sqrt(2)-1 and rational exponents).
+for _expr in (
+    "(pi+1)**3125",
+    "(E+2)**201",
+    "(sqrt(2)+1)**201",
+    "(pi+1)**(10**5/2**5)",
+    "(pi+1)**(6251/2)",
+    "(E+1)**(6251/2)",
+    "(2*(pi+1))**3125",
+    "(-(pi+1))**3125",
+    "((pi+1)/2)**201",
+    "tan(pi/8)**8000+cot(pi/8)**8000",
+    "(log(1+pi)+1)**201",
+):
+    check(f"irrational base: {_expr} refused via safe_parse (H4)", says(_safe_parse_err(_expr), CAP_TEXT))
+for _expr in (
+    "(pi+1)**200",
+    "(E+2)**200",
+    "(sqrt(2)+1)**200",
+    "(pi+1)**(1/2)",
+    "(pi+1)**(3/2)",
+    "(pi+1)**(-1)",
+    "pi**1464",
+    "(2*pi)**3125",
+    "E**3125",
+    "log(1+pi)**201",
+    "sin(pi+1)**201",
+):
+    check(f"irrational base: {_expr} accepted via safe_parse (H4)", _safe_parse_err(_expr) is None)
+check(
+    "irrational base: 10**5000 still refused by the digit ceiling, not the cap (H4)",
+    _safe_parse_err("10**5000") is not None and not says(_safe_parse_err("10**5000"), CAP_TEXT),
+)
+
+# Opus A DoS non-regression: cancelling huge powers inside deferred/base trees must refuse fast (< 0.5 s).
+_deep_add_150 = "+".join(["x"] * 150)
+for _expr in (
+    "(x+1)**(x+3**10000000*3**(-10000000))",
+    "(x+1)**(x+5**10000000/5**10000000)",
+    "(sqrt(3**3000000*3**(-3000000))+1)**2",
+):
+    _secs, _val, _err = _timed_safe_parse(_expr)
+    check(
+        f"Opus A non-regression: {_expr} refused in < 0.5 s ({_secs:.3f}s)",
+        _val is None and _err is not None and _secs < 0.5,
+        f"-> {_secs:.3f}s err={_err}",
+    )
+_secs_deep, _val_deep, _err_deep = _timed_safe_parse(f"({_deep_add_150})**2")
+check(
+    f"Opus D non-regression: depth-150 Add parses fast (< 0.5 s, {_secs_deep:.3f}s)",
+    _err_deep is None and _secs_deep < 0.5,
+)
+
+# Opus C benign non-regression: floats, Gaussian integers, and resolved integer sums stay accepted fast.
+for _expr in (
+    "1000*(1+0.05/12)**360",
+    "(1+0.05)**365",
+    "(2.5+1)**300",
+    "(1+I)**300",
+    "(3+4*I)**201",
+    "(factorial(3)+1)**300",
+    "(fibonacci(10)+1)**300",
+):
+    _secs, _val, _err = _timed_safe_parse(_expr)
+    check(
+        f"Opus C benign non-regression: {_expr} accepted in < 0.5 s ({_secs:.3f}s)",
+        _val is not None and _err is None and _secs < 0.5,
+        f"-> {_secs:.3f}s err={_err}",
+    )
+
+
+def timed_evaluate(expr):
+    """Wall seconds and the result of `logic.evaluate_expression` on `expr`."""
+    _t0 = time.perf_counter()
+    _r = logic.evaluate_expression(expr)
+    return time.perf_counter() - _t0, _r
+
+
+# End to end, through the guarded child process: fast refusals and fast benign accepts.
+for _expr, _text in (
+    ("(x+1)**(3125+0*x)", CAP_TEXT),
+    ("(x+1)**(3125+x**2/x**2-x**0)", CAP_TEXT),
+    ("(x+1)**(re(3125))", CAP_TEXT),
+    ("(x+1)**(-3125)", CAP_TEXT),
+    ("(x+1)**(6251/2)", CAP_TEXT),
+    ("(pi+1)**3125", CAP_TEXT),
+    ("tan(pi/8)**8000+cot(pi/8)**8000", CAP_TEXT),
+):
+    _secs, _r = timed_evaluate(_expr)
+    check(
+        f"end-to-end refusal: {_expr} refused in under 1.0 s",
+        _r.get("ok") is False and _text in str(_r.get("error", "")) and _secs < 1.0,
+        f"-> {_secs:.2f}s ok={_r.get('ok')} code={_r.get('code')}",
+    )
+
+for _expr in ("1000*(1+0.05/12)**360", "(1+I)**300", "(x+1)**(bell(7)*I)"):
+    _secs, _r = timed_evaluate(_expr)
+    check(
+        f"end-to-end benign: {_expr} succeeds in under 1.0 s",
+        _r.get("ok") is True and _secs < 1.0,
+        f"-> {_secs:.2f}s ok={_r.get('ok')} err={_r.get('error')}",
+    )
 
 # ---------------------------------------------------------------- output and timing
 

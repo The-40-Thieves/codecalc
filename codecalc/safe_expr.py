@@ -3792,6 +3792,12 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
                            local_dict=local_dict, global_dict=safe_global_dict())
     except Exception as exc:
         return None, (CATEGORY_VALIDATION, f"parse error: {exc}")
+    try:
+        symbolic_pow_violation = _evaluated_symbolic_pow_violation(value)
+    except Exception:
+        return None, (CATEGORY_CEILING, _INTERNAL_SCAN_FAILURE_MESSAGE)
+    if symbolic_pow_violation:
+        return None, (CATEGORY_CEILING, symbolic_pow_violation)
     # THE-1095 round 3 (verify-1095-r2, finding 4): no combination of two
     # individually-capped POSITIONS can be proven jointly safe without
     # either a real growth bound (which `_table_function_bound` now
@@ -3840,6 +3846,12 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
                               "it cannot be rendered as a decimal string")
             return None, (CATEGORY_CEILING, digit_message)
         return value, None
+    try:
+        symbolic_pow_violation = _evaluated_symbolic_pow_violation(value)
+    except Exception:
+        return None, (CATEGORY_CEILING, _INTERNAL_SCAN_FAILURE_MESSAGE)
+    if symbolic_pow_violation:
+        return None, (CATEGORY_CEILING, symbolic_pow_violation)
     # THE-1095 round 3 (verify-1095-r2, finding 4): no combination of two
     # individually-capped POSITIONS can be proven jointly safe without
     # either a real growth bound (which `_table_function_bound` now
@@ -8680,6 +8692,85 @@ def _bare_class_violation(tree) -> str | None:
     return None
 
 
+def _int_digit_count(n: int) -> int:
+    """Approximate decimal digit count of `abs(n)` without converting to str or float."""
+    abs_n = abs(n)
+    if abs_n == 0:
+        return 1
+    if abs_n.bit_length() <= 1000:
+        return int(math.log10(abs_n)) + 1
+    return int(abs_n.bit_length() * math.log10(2)) + 1
+
+
+def _is_expandable_pow_base(base) -> bool:
+    """True when SymPy expands `base**k` combinatorially (symbolic or irrational sum base).
+
+    Structural-only check on an already-evaluated `base` — never calls `.is_rational`
+    or SymPy assumption queries (which can trigger evaluation on unevaluated subtrees).
+    Descends only through `Mul` layers when looking for an `Add` so opaque functions
+    such as `log(1+pi)` are not misclassified as expandable sums.
+    """
+    from sympy import Add, Float, Mul, Rational, S
+
+    if base.free_symbols:
+        return True
+    stack = [base]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, Mul):
+            stack.extend(cur.args)
+        elif isinstance(cur, Add) and any(
+            not isinstance(sub, (Add, Mul, Rational, Float)) and sub is not S.ImaginaryUnit
+            for sub in _walk(cur)
+        ):
+            return True
+    return False
+
+
+def _evaluated_symbolic_pow_violation(value) -> str | None:
+    """Cap large exponents on expandable bases AFTER SymPy's real parse has folded `value`.
+
+    Pre-evaluation partial evaluation on the deferred tree re-opens DoS surfaces and
+    misses symbolic cancellations like `3125 + x**2/x**2 - x` or `tan(pi/8)**8000`.
+    By the time `safe_parse` reaches this backstop, SymPy has already folded those
+    shapes cheaply; this walk checks only the evaluated `Pow` nodes before `simplify`
+    or `expand` runs.
+    """
+    from sympy import Add, Basic, Pow, Rational
+
+    if not isinstance(value, (Basic, tuple)):
+        return None
+    try:
+        for node in _walk(value):
+            if not isinstance(node, Pow):
+                continue
+            base, exp = node.base, node.exp
+            if not _is_expandable_pow_base(base):
+                continue
+            over_int: int | None = None
+            if isinstance(exp, Rational):
+                int_part = abs(exp.p) // exp.q
+                if int_part > MAX_SYMBOLIC_EXPONENT:
+                    over_int = int_part
+            elif isinstance(exp, Add) and not exp.free_symbols:
+                for term in exp.args:
+                    if isinstance(term, Rational):
+                        int_part = abs(term.p) // term.q
+                        if int_part > MAX_SYMBOLIC_EXPONENT:
+                            over_int = int_part
+                            break
+            if over_int is not None:
+                return (
+                    f"a symbolic power with an exponent of about "
+                    f"{_int_digit_count(over_int)} digits exceeds the limit of "
+                    f"{MAX_SYMBOLIC_EXPONENT}: expanding it is superlinear "
+                    "in the exponent"
+                )
+    except RecursionError:
+        return "expression too deeply nested to evaluate safely"
+    return None
+
+
 def reject_explosive(tree) -> str | None:
     """Reason this PARSED expression must not be evaluated, or None.
 
@@ -8862,7 +8953,7 @@ def reject_explosive(tree) -> str | None:
                         "evaluated: the result grows faster than any useful bound")
 
             if exponent.free_symbols:
-                continue  # symbolic exponent, e.g. x**n — nothing to expand
+                continue  # symbolic exponent, e.g. x**n — deferred to post-eval check if it folds
 
             if not base.free_symbols:
                 if not isinstance(exponent, Integer):
@@ -9041,8 +9132,8 @@ def reject_explosive(tree) -> str | None:
             # symbolic, or gets partially EXPANDED), but a CPU-cost ceiling
             # (`MAX_SYMBOLIC_EXPONENT`; see its own definition above for the
             # measured superlinear cost of `sp.expand`/`sp.factor` on a
-            # large symbolic power). Needs the exponent's sign and an
-            # UPPER BOUND on its magnitude, WITHOUT ever materializing the
+            # large symbolic power). Needs an UPPER BOUND on the exponent's
+            # magnitude, for either sign, WITHOUT ever materializing the
             # exponent's actual value (#326 finding 3, round 4, and finding
             # 1, round 5: an exact `Mul.flatten`-based reconstruction, and
             # later an exact-multiset-or-nothing requirement, both left an
@@ -9056,13 +9147,8 @@ def reject_explosive(tree) -> str | None:
             # back to `_log10_num_den`'s general (possibly-upper-bound)
             # magnitude for anything `_factor_multiset` cannot decompose
             # (an `Add` exponent, most commonly) — sign-agnostic by
-            # design (see `_safe_scale_log10`'s own docstring), so sign
-            # comes from SymPy's own assumption system instead
-            # (`.is_negative`, cheap — no evaluation, just the expression's
-            # own cached/derivable assumptions) with the SAFE default
-            # (assume positive, i.e. do not skip the check) when even that
-            # is undetermined, matching this ceiling's own "a false
-            # refusal is far cheaper than an unbounded `sp.expand`" trade.
+            # design (see `_safe_scale_log10`'s own docstring). The cap
+            # bounds the magnitude for either sign, so no sign is needed.
             multiset = _factor_multiset(exponent, memo.setdefault("__multiset__", {}))
             if _table_multiset_trusted(multiset):
                 terms, exp_sign = multiset
@@ -9094,17 +9180,15 @@ def reject_explosive(tree) -> str | None:
                 # `sqrt`/`cbrt` base check, above) already switched to it.
                 exp_log_num, exp_log_den, exp_res = _resolved_table_aware_magnitude(exponent, memo)
                 if not exp_res:
-                    continue  # inconclusive -- a Function call, irrational constant, ...
+                    continue  # inconclusive -- deferred to post-eval check if it folds
                 exp_magnitude = exp_log_num - exp_log_den
-                exp_sign = -1 if exponent.is_negative or _table_product_is_negative(exponent) else 1
 
-            # abs(), because the danger is the MAGNITUDE — a large negative
-            # exponent on a symbolic base is not expanded the same way a
-            # large positive one is, so only the positive side is bounded
-            # below, matching this loop's behavior since #214.
+            # The MAGNITUDE is capped for BOTH signs. `evaluate_expression` expands
+            # `(x+1)**-3125` as expensively as `(x+1)**3125` (measured 2026-10-22: both hit
+            # the 10 s CPU budget), so a negative exponent is no cheaper to refuse.
             if exp_magnitude <= 0:  # |value| <= 1 (or exactly 0) -- trivial
                 continue
-            if exp_sign > 0 and exp_magnitude > math.log10(MAX_SYMBOLIC_EXPONENT):
+            if exp_magnitude > math.log10(MAX_SYMBOLIC_EXPONENT):
                 # NEVER interpolate the exponent's own value: report the
                 # (cheap, bounded) digit count instead — see
                 # `_approx_decimal_digits`'s own docstring for why
