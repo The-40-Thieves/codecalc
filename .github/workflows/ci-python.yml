@@ -108,7 +108,7 @@ jobs:
       # tested separately below with `uv pip install .`, which resolves from pyproject rather than
       # the lock — that step is what proves the extras are actually optional.
       - name: install (locked, with extras)
-        run: uv sync --locked --no-build --all-extras
+        run: uv sync --locked --no-build --no-install-project --all-extras
       # ── tree-sitter grammars are DOWNLOADED, not bundled ──────────────────────────────
       #
       # `tree-sitter-language-pack` ships a ~4.7 MB native extension and fetches each grammar on
@@ -515,7 +515,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          UV_PROJECT_ENVIRONMENT=/tmp/base-venv uv sync --locked --no-build --no-dev
+          UV_PROJECT_ENVIRONMENT=/tmp/base-venv uv sync --locked --no-build --no-install-project --no-dev
           # Windows venvs put the interpreter in Scripts/python.exe, not
           # bin/python. Hardcoding the POSIX layout failed both Windows legs
           # with "No virtual environment ... found for path .../bin/python" —
@@ -644,7 +644,7 @@ jobs:
             Write-Host "Defender exclusion skipped: $_"
           }
       - name: install (locked)
-        run: uv sync --locked --no-build --all-extras
+        run: uv sync --locked --no-build --no-install-project --all-extras
       # codecalc/executor.py picks the binary out of bin/ by architecture. Build it into place so
       # the suite exercises the RUST path — the production one. Without this step every executor
       # assertion below would silently run against the pure-Python fallback instead, testing the

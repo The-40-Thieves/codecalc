@@ -63,7 +63,7 @@ jobs:
           version: '0.12.1'
           python-version: '3.12'
       - name: install (locked)
-        run: uv sync --locked --no-build --all-extras
+        run: uv sync --locked --no-build --no-install-project --all-extras
 
       # Same as ci-python.yml's sandbox job: without this the loop below would
       # exercise the pure-Python fallback, which is NOT where the flake was seen.
@@ -213,7 +213,7 @@ jobs:
           version: '0.12.1'
           python-version: '3.12'
       - name: install (locked)
-        run: uv sync --locked --no-build --all-extras
+        run: uv sync --locked --no-build --no-install-project --all-extras
       - name: build the executor into bin/
         shell: bash
         run: |
