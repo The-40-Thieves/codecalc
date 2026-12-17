@@ -768,6 +768,73 @@ def _test_duplicate_member_path_refused():
 _test_duplicate_member_path_refused()
 
 
+# ── 16. GH #399 & #400: snapshot restore quota math + _disk_lock locking ────
+def _test_snapshot_restore_quota_and_locking():
+    import unittest.mock as mock
+
+    # #399: restore into a new session (replace=False) must NOT add origin
+    # session's current size to the new session's per-session quota check, and
+    # replace=True must account for the net replacement delta rather than double-counting.
+    sid = _new_session("bash")
+    restored_sid = None
+    try:
+        payload = "A" * (600 * 1024)  # 600 KiB (< 1 MiB session quota, 600+600 > 1 MiB)
+        w = _with_env({}, lambda: sessions.write_file(sid, "data.txt", payload))
+        assert w.get("ok"), w
+        save = _with_env({}, lambda: sessions.snapshot_save(sid))
+        assert save.get("ok"), save
+
+        # replace=False under 1 MiB session quota and 2 MiB global quota must succeed
+        r_new = _with_env(
+            {sessions.SESSION_DISK_QUOTA_MB_ENV: "1",
+             sessions.TOTAL_DISK_QUOTA_MB_ENV: "2"},
+            lambda: sessions.snapshot_restore(sid, save["snapshot_id"], replace=False),
+        )
+        check("GH #399 (replace=False): 600 KiB snapshot from 600 KiB origin restores under 1 MiB session quota",
+              r_new.get("ok") is True, f"-> {r_new}")
+        if r_new.get("ok"):
+            restored_sid = r_new["session_id"]
+
+        # Clean up restored session before testing replace=True under tight 1 MiB global quota
+        if restored_sid:
+            sessions.stop(restored_sid)
+            restored_sid = None
+
+        r_rep = _with_env(
+            {sessions.SESSION_DISK_QUOTA_MB_ENV: "1",
+             sessions.TOTAL_DISK_QUOTA_MB_ENV: "1"},
+            lambda: sessions.snapshot_restore(sid, save["snapshot_id"], replace=True),
+        )
+        check("GH #399 (replace=True): 600 KiB replacement of 600 KiB session fits 1 MiB session & global quota",
+              r_rep.get("ok") is True, f"-> {r_rep}")
+
+        # GH #400: _disk_lock is held during _disk_quota_refusal in both save and restore
+        lock_states: list[bool] = []
+        orig_refusal = sessions._disk_quota_refusal
+
+        def _spy_refusal(*args, **kwargs):
+            lock_states.append(sessions._disk_lock.locked())
+            return orig_refusal(*args, **kwargs)
+
+        with mock.patch.object(sessions, "_disk_quota_refusal", side_effect=_spy_refusal):
+            s2 = _with_env({}, lambda: sessions.snapshot_save(sid))
+            assert s2.get("ok"), s2
+            r2 = _with_env({}, lambda: sessions.snapshot_restore(sid, s2["snapshot_id"], replace=False))
+            assert r2.get("ok"), r2
+            sessions.stop(r2["session_id"])
+            r3 = _with_env({}, lambda: sessions.snapshot_restore(sid, s2["snapshot_id"], replace=True))
+            assert r3.get("ok"), r3
+        check("GH #400: _disk_lock is held across quota check on save, restore-new, and restore-replace",
+              len(lock_states) == 3 and all(lock_states), f"-> {lock_states}")
+    finally:
+        if restored_sid:
+            sessions.stop(restored_sid)
+        sessions.stop(sid)
+
+
+_test_snapshot_restore_quota_and_locking()
+
+
 print(f"\n=== {len(FAILS)} FAILURE(S), {len(SKIPS)} skipped ===" if FAILS else
       f"\n=== SESSION_SNAPSHOT ROUND-TRIPS AND REFUSES HOSTILE ARCHIVES ({len(SKIPS)} skipped) ===")
 sys.exit(1 if FAILS else 0)
