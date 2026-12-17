@@ -1144,6 +1144,7 @@ def _write_lock_file(d: Path) -> None:
     try:
         _write_nofollow(d / _LOCK_FILE_NAME, str(os.getpid()))
     except OSError:
+        # Lockfile write is best-effort; liveness still falls back to worker tracking.
         pass
 
 
@@ -1163,6 +1164,7 @@ def _remove_lock_file(session_id: str) -> None:
         d = _session_dir(session_id)
         (d / _LOCK_FILE_NAME).unlink(missing_ok=True)
     except (OSError, ValueError):
+        # Lockfile removal on teardown/reap is best-effort if the workspace is already gone.
         pass
 
 
@@ -1366,6 +1368,7 @@ def _write_expired_marker(session_id: str) -> None:
             f"reaped {time.time():.3f} (idle-expiry, {IDLE_TTL_ENV})\n",
             encoding="utf-8")
     except (OSError, ValueError):
+        # Expired marker write is best-effort; eviction still falls back to timestamp checks.
         pass
 
 
@@ -3708,6 +3711,7 @@ class Worker:
                 if len(self._stderr_log) > 200:
                     self._stderr_log.pop(0)
         except Exception:
+            # Pipe closes on worker exit; stop draining stderr silently.
             pass
 
     def _drain_stdout(self):
@@ -3718,6 +3722,7 @@ class Worker:
             for _ in self.proc.stdout:
                 pass
         except Exception:
+            # Pipe closes on worker exit; stop draining stdout silently.
             pass
 
     def stderr_tail(self, n: int = 5) -> str:
@@ -3813,37 +3818,6 @@ class Worker:
             if stream is not None:
                 with contextlib.suppress(Exception):
                     stream.close()
-
-
-_WORKER_BOOTSTRAP = r'''
-import sys, json, io, traceback, contextlib
-
-ns = {"__name__": "__main__", "__builtins__": __builtins__}
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        req = json.loads(line)
-    except Exception:
-        continue
-    code, stdin_data = req.get("code", ""), req.get("stdin", "")
-    out_buf, err_buf = io.StringIO(), io.StringIO()
-    prev_stdin, prev_out, prev_err = sys.stdin, sys.stdout, sys.stderr
-    try:
-        sys.stdin = io.StringIO(stdin_data)
-        sys.stdout, sys.stderr = out_buf, err_buf
-        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-            exec(compile(code, "<session>", "exec"), ns)
-        ok, err = True, ""
-    except BaseException:
-        ok, err = False, traceback.format_exc()
-    finally:
-        sys.stdin, sys.stdout, sys.stderr = prev_stdin, prev_out, prev_err
-    print(json.dumps({"ok": ok, "stdout": out_buf.getvalue(),
-                      "stderr": err_buf.getvalue() or err,
-                      "exit_code": 0 if ok else 1}), flush=True)
-'''
 
 
 #: Test seam: force the file-backed protocol channel on a platform that would

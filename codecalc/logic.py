@@ -7,6 +7,7 @@ keeps server startup and pure-execution calls fast on older machines.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import re
 
@@ -14,8 +15,6 @@ from . import errors
 from .guarded import guarded_call
 from .optional import require
 from .safe_expr import classify_unsafe, safe_parse
-
-_BOOL_TRANSFORMS = None
 
 
 def _sympy():
@@ -37,9 +36,7 @@ def evaluate_expression(expression: str, **variables) -> dict:
     return guarded_call(_evaluate_expression, expression, **variables)
 
 
-_WARMED = False
-
-
+@functools.cache
 def _warm_sympy() -> None:
     """Touch the lazy paths ONCE, in the parent, before anything is forked.
 
@@ -55,10 +52,6 @@ def _warm_sympy() -> None:
     importing a list of module names, because what needs warming is whatever
     simplify/expand actually reach, which is not something to guess at.
     """
-    global _WARMED
-    if _WARMED:
-        return
-    _WARMED = True
     try:
         # A REPRESENTATIVE SET, not one expression. Warming with "1+1" alone
         # left `sin(x)**2 + cos(x)**2` at 196ms of overhead, because trig
@@ -144,6 +137,7 @@ def _evaluate_expression(expression: str, **variables) -> dict:
     try:
         result["expanded"] = str(sp.expand(expr))
     except Exception:
+        # Expanded form is supplementary; simplified result suffices if expand fails.
         pass
     return result
 
@@ -409,6 +403,7 @@ def z3_check(smt2: str, timeout_ms: int = 5000) -> dict:
             try:
                 core = [str(c) for c in solver.unsat_core()]
             except Exception:
+                # Some solver configurations do not populate an unsat core; report None.
                 pass
             model = {"unsat_core": core}
         return {

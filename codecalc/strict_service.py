@@ -633,6 +633,7 @@ def main(argv: list[str]) -> int:
     try:
         server.serve_forever()  # NOSONAR -- local HTTP control-plane listener; TLS terminated externally if exposed
     except KeyboardInterrupt:
+        # Clean shutdown on Ctrl-C; server_close() runs in finally below.
         pass
     finally:
         server.server_close()

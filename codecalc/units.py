@@ -409,7 +409,6 @@ def constants(name: str | None = None) -> dict:
     # fallbacks where sympy lacks conversion factors". The code did the
     # opposite: the fallback won whenever one existed, so sympy was consulted
     # only for constants that had none. Try sympy first, and say which was used.
-    val, source = None, None
     try:
         expr = _parse_unit(sym)
         tgt = _parse_unit(target)
@@ -417,7 +416,7 @@ def constants(name: str | None = None) -> dict:
         val = float(u.convert_to(expr, tgt).evalf(12) / tgt.evalf(12))
         source = "sympy"
     except Exception:
-        val = None
+        val, source = None, None
     if val is None:
         val, source = fallback, "hardcoded (CODATA)" if fallback is not None else None
     out = {"ok": True, "name": key, "description": desc,

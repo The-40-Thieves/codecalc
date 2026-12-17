@@ -430,7 +430,7 @@ def _call_timeboxed(fn, args, timeout: float):
     def _run():
         try:
             q.put(("ok", fn(*args)))
-        except BaseException as exc:  # see docstring above for why this is BaseException
+        except (Exception, SystemExit, KeyboardInterrupt) as exc:  # see docstring above for why this catches all non-generator exits
             q.put(("exc", exc))
 
     t = threading.Thread(target=_run, daemon=True)
@@ -497,6 +497,7 @@ def _plant_symlink_trap(base: Path) -> None:
         if not link.exists():
             link.symlink_to(outside, target_is_directory=True)
     except OSError:
+        # Symlink creation may require elevated privileges on Windows; degrade gracefully.
         pass
 
 

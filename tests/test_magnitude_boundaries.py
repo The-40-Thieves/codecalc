@@ -978,7 +978,7 @@ check(
 # no zero exponent, and the input dict itself is never mutated.
 _rng = random.Random(0)  # noqa: S311 — seeded test input, not cryptography; determinism is the point
 _property_bad = []
-for _trial in range(300):
+for _ in range(300):
     _terms = {}
     for _ in range(_rng.randint(0, 6)):
         _base = _rng.choice(

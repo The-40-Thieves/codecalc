@@ -58,7 +58,6 @@ import re
 import shutil
 import subprocess
 import sys
-from pathlib import Path
 
 from . import errors, executor, registry
 
@@ -251,7 +250,7 @@ _DECLINED_REASON = {
 }
 
 #: shared cache dir for ad-hoc (non-session) installs; sessions get their own
-CACHE_ROOT = Path("~/.codecalc/pkgs").expanduser()
+CACHE_ROOT = pathlib.Path("~/.codecalc/pkgs").expanduser()
 
 
 #: Managers verified to work under the Landlock ruleset below. python3 was
@@ -649,7 +648,7 @@ def install(language: str, package: str, session_id: str | None = None,
         # A caller-supplied directory (a sessionless run's own workdir), not a
         # session and not the shared cache. No quota check: this directory
         # belongs to the run, not to a session this module can measure.
-        cwd = Path(workdir)
+        cwd = pathlib.Path(workdir)
         if not cwd.is_dir():
             return {"ok": False, "error": f"no such workdir: {workdir}"}
     else:

@@ -274,6 +274,7 @@ def _test_save_refuses_swapped_workspace():
                 try:
                     p.unlink() if p.is_file() else p.rmdir()
                 except OSError:
+                    # Best-effort test fixture teardown; outer tempdir cleans up remainder.
                     pass
     finally:
         sessions.stop(sid)

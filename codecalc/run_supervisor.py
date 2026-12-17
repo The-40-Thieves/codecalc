@@ -622,6 +622,7 @@ class RunSupervisor:
                         changed = True
                         recovered.append(run_id)
                     except (KeyError, OSError, ValueError, TypeError):
+                        # Orphan cleanup is best-effort per journal entry; keep sweeping remaining entries.
                         pass
             # The workdir sweep: independent of the branch above (see the
             # method docstring). `run_submit`'s in-memory `_Run` — the only
@@ -642,11 +643,13 @@ class RunSupervisor:
                     record["workdir_cleaned"] = True
                     changed = True
             except (KeyError, OSError, ValueError, TypeError):
+                # Best-effort orphaned workdir removal; never fail startup on stale paths.
                 pass
             if changed:
                 try:
                     path.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
                 except OSError:
+                    # Journal state update is best-effort if the file is locked or unwritable.
                     pass
         self._prune()
         return recovered

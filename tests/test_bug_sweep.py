@@ -8,6 +8,7 @@ most of these are a failure, or an absence, encoded as a valid-looking result.
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 import math
 import os
@@ -276,11 +277,11 @@ check("benchmark: a timed-out run aborts instead of being recorded",
 before = {"sizes": [100, 200, 400], "durations_ms": [50.0, 100.0, 200.0]}
 after = {"sizes": [100, 200, 400], "durations_ms": [0, 10.0, 20.0]}
 try:
-    r = optimization._speedup(before, after,
-                              comparable=optimization._comparable_positions(before, after)[0])
+    optimization._speedup(before, after,
+                          comparable=optimization._comparable_positions(before, after)[0])
     ok = True
 except ZeroDivisionError:
-    ok, r = False, {}
+    ok = False
 check("_speedup: a 0ms optimized run does not raise", ok)
 
 before = {"sizes": [100, 200, 400, 800], "durations_ms": [0.5, 100.0, 200.0, 400.0]}
@@ -676,7 +677,7 @@ else:
 # binaries. A source checkout still keeps built binaries at <repo>/bin, so both
 # roots are searched; package-local must come FIRST so an installed artifact
 # wins over anything lying in a working copy.
-import codecalc as _cc
+_cc = importlib.import_module("codecalc")
 
 _pkg = pathlib.Path(_cc.__file__).resolve().parent
 _cands = [pathlib.Path(c) for c in executor._binary_candidates()]
@@ -832,6 +833,7 @@ if _ex._rust and os.name != "nt":
                 try:
                     _f.chmod(0o000)
                 except OSError:
+                    # Best-effort chmod probe teardown; file may not exist on all platforms.
                     pass
 
         _t = _th.Thread(target=_lock_output, daemon=True)
@@ -856,6 +858,7 @@ if _ex._rust and os.name != "nt":
             try:
                 _f.chmod(0o644)
             except OSError:
+                # Best-effort permission restore before temp directory removal.
                 pass
         _shutil.rmtree(_w, ignore_errors=True)
 else:
@@ -1954,7 +1957,7 @@ check("  ...promptly", _nontrivial_base_elapsed < 2.0, f"-> {_nontrivial_base_el
 # `_NumericTooLarge` / `_SUBTREE_BIT_BUDGET` / `_SAFE_RECONSTRUCT_DIGITS`
 # were all dead code by round 5 (nothing in `reject_explosive`'s call graph
 # reached them anymore) -- deleted rather than documented as retained.
-import codecalc.safe_expr as _se5
+_se5 = importlib.import_module("codecalc.safe_expr")
 
 for _dead_name in ("_safe_multiset_rational", "_bounded_numeric_value",
                    "_NumericTooLarge", "_SUBTREE_BIT_BUDGET", "_SAFE_RECONSTRUCT_DIGITS"):
@@ -3287,7 +3290,7 @@ _CRASH_343R3_INPUT = ("breakpoint()!!z!al^aZ!al^zaa!az!al^jalZZZZZZZZZZZZZZZZZZZ
                       "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
                       "^jtal^jaa!az!al^aZ!al^jaa!az!exceptal^jal^jt")
 try:
-    _crash_v, _crash_e = _se5.classify_unsafe(_CRASH_343R3_INPUT), None
+    _se5.classify_unsafe(_CRASH_343R3_INPUT)
     _crash_v, _crash_e = _boundary_parse(_CRASH_343R3_INPUT)
     _crash_raised = False
 except Exception as _crash_exc:
@@ -3756,11 +3759,10 @@ for _expr in _R5_REFUSE_SHAPES:
 for _expr in ("factorial(cos(y)) - factorial(cos(y))",
               "2*factorial(cos(y)) - factorial(cos(y))"):
     try:
-        _v, _e = _boundary_parse(_expr)
+        _boundary_parse(_expr)
         _raised = False
     except Exception as _exc:
         _raised = True
-        _v = _e = None
     check(f"THE-1095 round-3-follow-up #2: {_expr!r} (a table call over a "
           "symbolic, non-numeric argument, combined additively) never "
           "raises",
@@ -5276,7 +5278,6 @@ for _expr in _SPECIAL_FUNCTION_NESTED_HANGS:
 _t0_sp = time.time()
 import sympy as _sp15
 
-_x15 = _sp15.Symbol("x")
 _euler_gamma15 = 0.5772156649015329  # the Euler-Mascheroni constant
 
 # THE-1095 round 17 (grok issue 1, `verify-1095-r16-grok.log`): the

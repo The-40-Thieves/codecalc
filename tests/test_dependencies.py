@@ -698,7 +698,6 @@ check("execute_code_stream: strict policy — packages.install never called",
 # fast `print(...)` to actually execute once install "succeeds").
 
 import tempfile as _tempfile12
-from pathlib import Path as _Path12
 
 from codecalc import providers as _providers12
 from codecalc import run_supervisor as _run_supervisor_mod12
@@ -720,7 +719,7 @@ def _wait_run_future(run_id: str, timeout: float = 5.0) -> None:
 
 try:
     _srv976._run_supervisor = _run_supervisor_mod12.RunSupervisor(
-        _real_local_registry12, state_dir=_Path12(_run_state_dir12.name))
+        _real_local_registry12, state_dir=pathlib.Path(_run_state_dir12.name))
     try:
         # refusal: no run is ever created, same as execute_code's refusal —
         # both an explicit no_net=True AND a deny-network/strict POLICY.
@@ -804,7 +803,7 @@ try:
             check("run_inspect terminal result: the run itself still succeeded",
                   terminal12.get("ok") is True, f"-> {terminal12}")
             check("run_inspect: the install workdir is released after the terminal poll",
-                  dep_workdir12 is not None and not _Path12(dep_workdir12).exists(),
+                  dep_workdir12 is not None and not pathlib.Path(dep_workdir12).exists(),
                   f"-> {dep_workdir12}")
             again12 = _srv976.run_inspect(run_id12)
             check("run_inspect: a second read still carries dependencies (retention)",
@@ -831,14 +830,14 @@ try:
             forgotten_workdir = (stub_forgotten.calls[0]["workdir"]
                                 if stub_forgotten.calls else None)
         check("fire-and-forget: the workdir still exists — nothing has collected it yet",
-              forgotten_workdir is not None and _Path12(forgotten_workdir).exists(),
+              forgotten_workdir is not None and pathlib.Path(forgotten_workdir).exists(),
               f"-> {forgotten_workdir}")
 
         with _StubInstall():
             _srv976.run_submit("python3", "print('next')")
         check("fire-and-forget: the NEXT run_submit's own reap released the "
               "forgotten run's workdir — run_inspect was never called on it",
-              not _Path12(forgotten_workdir).exists(), f"-> {forgotten_workdir}")
+              not pathlib.Path(forgotten_workdir).exists(), f"-> {forgotten_workdir}")
 
         # install FAILURE surfaces as the run's own terminal CODED error via
         # run_inspect — not a generic INTERNAL wrapping, and with NO

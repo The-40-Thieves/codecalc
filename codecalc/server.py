@@ -26,7 +26,6 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlsplit
 
 import anyio
 from mcp.server import CacheHint, MCPServer
@@ -628,6 +627,7 @@ def _notify_resources_changed(ctx: Context) -> None:
     try:
         anyio.from_thread.run(ctx.notify_resources_changed)
     except Exception:
+        # Notification is best-effort; caller session does not depend on client ACK.
         pass
 
 
@@ -637,6 +637,7 @@ def _notify_resource_updated(ctx: Context, uri: str) -> None:
     try:
         anyio.from_thread.run(ctx.notify_resource_updated, uri)
     except Exception:
+        # Notification is best-effort; caller session does not depend on client ACK.
         pass
 
 
@@ -657,6 +658,7 @@ def _sync_progress(ctx: Context):
         try:
             anyio.from_thread.run(ctx.report_progress, float(done), float(total), message)
         except Exception:
+            # Progress reporting is best-effort; do not interrupt computation.
             pass
 
     return _progress
@@ -1686,6 +1688,7 @@ async def install_package(language: Annotated[str, Field(description="Language w
         try:
             await ctx.notify_resources_changed()
         except Exception:
+            # Notification is best-effort; return the execution result regardless.
             pass
     return result
 
@@ -1743,6 +1746,7 @@ async def execute_code_stream(
                 progress=float(value), total=None, message=message
             )
         except Exception:
+            # Progress notification is best-effort; keep streaming stdout/stderr.
             pass
 
     return await _execution_service.execute_stream(
@@ -3257,7 +3261,6 @@ def _doctor(as_json: bool = False, deep: bool = False) -> int:
     is the MCP transport, so anything printed during a normal run corrupts the
     protocol stream. This path never starts the server.
     """
-    import json
     import shutil
     import sys
 
@@ -3479,8 +3482,6 @@ def _status(as_json: bool = False) -> int:
     this path never starts the MCP server, so nothing is corrupting the
     stdio transport.
     """
-    import json
-
     rep = ops.status_report()
     if as_json:
         print(json.dumps(rep, indent=2, sort_keys=True))
@@ -3565,16 +3566,6 @@ def _cleanup_cmd(write: bool = False, include_unmarked: bool = False) -> int:
               f"{rep['total_candidate_bytes']} bytes reclaimable "
               f"— pass --write to actually remove")
     return 0
-
-
-def _safe_issuer_origin(url: str) -> str:
-    """Extract only scheme://host[:port] for diagnostics (never userinfo/query)."""
-    parts = urlsplit(url)
-    if not parts.scheme or not parts.hostname:
-        return "<unrecognized>"
-    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
-    port_suffix = f":{parts.port}" if parts.port else ""
-    return f"{parts.scheme}://{host}{port_suffix}"
 
 
 def main() -> None:
@@ -3770,15 +3761,14 @@ def main() -> None:
                 )
                 _apply_oauth_auth(mcp, auth_kwargs)
             except (ValueError, OSError, RuntimeError) as exc:
-                issuer_origin = _safe_issuer_origin(oauth_issuer_effective)
                 hint = (
                     " -- --oauth-issuer must use https:// for non-loopback hosts"
                     if isinstance(exc, ValueError) and "https://" in str(exc)
                     else ""
                 )
                 print(
-                    f"codecalc serve-http: could not configure OAuth against "
-                    f"{issuer_origin!r} ({type(exc).__name__}{hint}). Refusing to start — a "
+                    f"codecalc serve-http: could not configure OAuth against the configured issuer "
+                    f"({type(exc).__name__}{hint}). Refusing to start — a "
                     "server no token could ever pass is worse than one that "
                     "fails at the command line.",
                     file=sys.stderr,
