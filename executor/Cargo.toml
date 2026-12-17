@@ -21,7 +21,6 @@ license = "Apache-2.0"
 # and the audit. A crates.io page with no repository link makes that harder
 # than it needs to be.
 repository = "https://github.com/The-40-Thieves/codecalc"
-homepage = "https://github.com/The-40-Thieves/codecalc"
 keywords = ["sandbox", "executor", "mcp", "rlimit", "seccomp"]
 categories = ["command-line-utilities", "development-tools"]
 

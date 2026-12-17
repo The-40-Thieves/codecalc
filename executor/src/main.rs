@@ -936,19 +936,19 @@ struct StepEnv<'a> {
 /// than as two more bare arguments to this function, which clippy's
 /// `too_many_arguments` already flagged once at 8.
 fn strict_profile_active() -> bool {
-    if std::env::var("CODECALC_STRICT_CONTAINER").as_deref() == Ok("1") {
-        return true;
-    }
+    let strict_container = std::env::var("CODECALC_STRICT_CONTAINER").as_deref() == Ok("1");
     #[cfg(windows)]
     {
-        if matches!(
-            std::env::var("CODECALC_WIN_APPCONTAINER").as_deref(),
-            Ok("1" | "true" | "True")
-        ) {
-            return true;
-        }
+        strict_container
+            || matches!(
+                std::env::var("CODECALC_WIN_APPCONTAINER").as_deref(),
+                Ok("1" | "true" | "True")
+            )
     }
-    false
+    #[cfg(not(windows))]
+    {
+        strict_container
+    }
 }
 
 fn run_step(
