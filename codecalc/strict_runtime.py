@@ -32,7 +32,7 @@ ENFORCEMENT_CONTROLS = (
 _DIGEST_IMAGE = re.compile(r"^[^\s]+@sha256:[0-9a-fA-F]{64}$")
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 # This is the container's private, bounded tmpfs mount point, not a host temp path.
-_TMP_DIRECTORY = "/tmp"  # noqa: S108
+_TMP_DIRECTORY = "/tmp"  # noqa: S108  # NOSONAR -- container guest tmpfs mount path, never host temp
 #: Guest path program stdin is bind-mounted to. Fixed and deliberately
 #: NOT under `_TMP_DIRECTORY`: that mount is the workload's own noexec/nosuid
 #: tmpfs, and stacking a caller-controlled read-only bind on top of it would

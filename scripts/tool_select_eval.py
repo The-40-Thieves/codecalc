@@ -109,8 +109,23 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
+
+
+def _safe_cli_path(raw: Path) -> Path:
+    if "\x00" in str(raw):
+        raise ValueError(f"invalid path containing NUL byte: {raw!r}")
+    resolved = raw.resolve(strict=False)
+    roots = [REPO.resolve(), Path.cwd().resolve(), Path(tempfile.gettempdir()).resolve()]
+    if os.name != "nt":
+        roots.append(Path("/tmp").resolve())  # noqa: S108 -- explicit CI temp root allowlist
+    if runner_temp := os.environ.get("RUNNER_TEMP"):
+        roots.append(Path(runner_temp).resolve())
+    if not any(resolved.is_relative_to(r) for r in roots):
+        raise ValueError(f"refusing path outside allowed roots: {resolved}")
+    return resolved
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_PROMPTS = REPO / "scripts" / "data" / "tool_select_prompts.jsonl"
@@ -281,8 +296,9 @@ def _doc_text(name: str, description: str) -> str:
 
 def load_prompts(path: Path = DEFAULT_PROMPTS) -> list[dict]:
     """One `{"prompt": str, "expected": [tool_name, ...]}` per line."""
+    safe_path = _safe_cli_path(path)
     prompts = []
-    with path.open(encoding="utf-8") as f:
+    with safe_path.open(encoding="utf-8") as f:
         for lineno, line in enumerate(f, 1):
             line = line.strip()
             if not line:
@@ -667,7 +683,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.epsilon < 0:
             print(f"::error::--epsilon must be >= 0 (got {args.epsilon})")
             return 1
-        base = json.loads(args.baseline.read_text(encoding="utf-8"))
+        safe_baseline = _safe_cli_path(args.baseline)
+        base = json.loads(safe_baseline.read_text(encoding="utf-8"))
         current_hash = prompts_content_hash(prompts)
         base_hash = base.get("prompt_set_sha256")
         if not base_hash:

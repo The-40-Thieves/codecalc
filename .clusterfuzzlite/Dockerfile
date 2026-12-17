@@ -15,9 +15,12 @@
 # docker/executor-image.lock, which digest-pins an image THIS repo builds
 # and controls).
 # hadolint ignore=DL3006
-FROM gcr.io/oss-fuzz-base/base-builder-python
+FROM gcr.io/oss-fuzz-base/base-builder-python  # NOSONAR(docker:S6471) -- OSS-Fuzz/ClusterFuzzLite build image requires root to write $OUT
 
-COPY . $SRC/codecalc
+COPY pyproject.toml README.md LICENSE hatch_build.py $SRC/codecalc/
+COPY codecalc/ $SRC/codecalc/codecalc/
+COPY fuzz/ $SRC/codecalc/fuzz/
+COPY scripts/fuzz.py $SRC/codecalc/scripts/fuzz.py
 WORKDIR $SRC/codecalc
 
 # scripts/fuzz.py (NOT part of the installed `codecalc` package — it is a

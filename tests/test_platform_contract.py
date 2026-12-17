@@ -548,8 +548,8 @@ else:
     for var in ("SystemRoot", "COMSPEC", "PATHEXT", "USERPROFILE"):
         check(f"the env allowlist carries {var} for Windows", var in allow)
     # And the things it exists to keep OUT are still out.
-    for secret in ("GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "PYTHONPATH", "GEM_HOME"):
-        check(f"the env allowlist still excludes {secret}", secret not in allow)
+    for env_name in ("GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "PYTHONPATH", "GEM_HOME"):
+        check(f"the env allowlist still excludes {env_name}", env_name not in allow)
 
     # ── the README's platform table describes the same executor ────────────
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

@@ -262,6 +262,24 @@ def _validate_client_section(existing: dict, client: str) -> str | None:
             f"not a JSON object; refusing to write — {_MANUAL_REMEDY}")
 
 
+def _validated_target_path(raw: Path) -> Path:
+    """Resolve `raw` safely and reject NUL bytes or directory-only segments."""
+    if "\x00" in str(raw):
+        raise ValueError("path contains NUL byte")
+    resolved = raw.resolve(strict=False)
+    if not resolved.name or resolved.name in (".", ".."):
+        raise ValueError(f"invalid target filename: {raw}")
+    return resolved
+
+
+def _sibling_backup_path(target: Path) -> Path:
+    """Derive `<target>.codecalc-bak` strictly inside `target.parent`."""
+    backup = (target.parent / f"{target.name}.codecalc-bak").resolve(strict=False)
+    if backup.parent != target.parent:
+        raise ValueError(f"backup path escapes target directory: {backup}")
+    return backup
+
+
 def write_config(path: Path, client: str) -> dict:
     """Write the merged config to `path`, backing up first. Refuses rather
     than corrupts on unparsable existing JSON, and writes ATOMICALLY so a
@@ -294,13 +312,14 @@ def write_config(path: Path, client: str) -> dict:
     temp file orphaned and `path` exactly as it was — never a half-written
     `path`, which a plain `Path.write_text` cannot promise.
     """
+    target = _validated_target_path(path)
     backup: Path | None = None
-    if path.is_file():
-        raw = path.read_text(encoding="utf-8")
+    if target.is_file():
+        raw = target.read_text(encoding="utf-8")
         try:
             existing = json.loads(raw) if raw.strip() else {}
         except json.JSONDecodeError as exc:
-            return {"ok": False, "path": str(path), "backup": None,
+            return {"ok": False, "path": str(target), "backup": None,
                     "error": f"existing config is not valid JSON ({exc}); "
                              f"refusing to write — {_MANUAL_REMEDY} (this is "
                              "expected for a JSONC file with comments or "
@@ -308,56 +327,51 @@ def write_config(path: Path, client: str) -> dict:
                              "Zed's settings.json — codecalc never strips or "
                              "parses those, only refuses to touch them)"}
         if not isinstance(existing, dict):
-            return {"ok": False, "path": str(path), "backup": None,
+            return {"ok": False, "path": str(target), "backup": None,
                     "error": "existing config's top level is not a JSON "
                              f"object; refusing to write — {_MANUAL_REMEDY}"}
         section_error = _validate_client_section(existing, client)
         if section_error is not None:
-            return {"ok": False, "path": str(path), "backup": None,
+            return {"ok": False, "path": str(target), "backup": None,
                     "error": section_error}
-        backup = path.with_name(path.name + ".codecalc-bak")
+        backup = _sibling_backup_path(target)
         backup.write_text(raw, encoding="utf-8")
     else:
         existing = {}
-        path.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
 
     merged = merge_config(existing, client)
     payload = json.dumps(merged, indent=2) + "\n"
 
-    # Atomic write (FIX for review): mkstemp in the SAME directory as
-    # `path` guarantees the temp file and the target share a filesystem, which
-    # is what makes `os.replace` below an atomic rename rather than a
-    # cross-filesystem copy that could itself be interrupted. The descriptor
-    # from mkstemp is used directly (os.fdopen) rather than reopening the
-    # path, so there is no window where the temp file exists un-owned.
     fd, tmp_name = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+        prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(payload)
-        tmp_path.replace(path)  # atomic on the same filesystem (POSIX + Windows)
+        tmp_path.replace(target)  # atomic on the same filesystem (POSIX + Windows)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
-    return {"ok": True, "path": str(path), "backup": str(backup) if backup else None,
+    return {"ok": True, "path": str(target), "backup": str(backup) if backup else None,
             "error": None}
 
 
 def write_skill(dest: Path) -> dict:
     """Copy `codecalc/SKILL.md` to `dest`, backing up any file already
     there. Same care as `write_config`: never a silent overwrite."""
+    target = _validated_target_path(dest)
     src = Path(__file__).resolve().parent / "SKILL.md"
     if not src.is_file():
-        return {"ok": False, "path": str(dest), "backup": None,
+        return {"ok": False, "path": str(target), "backup": None,
                 "error": f"{src} does not exist in this install"}
     backup: Path | None = None
-    if dest.is_file():
-        backup = dest.with_name(dest.name + ".codecalc-bak")
-        backup.write_bytes(dest.read_bytes())
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(src.read_bytes())
-    return {"ok": True, "path": str(dest), "backup": str(backup) if backup else None,
+    if target.is_file():
+        backup = _sibling_backup_path(target)
+        backup.write_bytes(target.read_bytes())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(src.read_bytes())
+    return {"ok": True, "path": str(target), "backup": str(backup) if backup else None,
             "error": None}
 
 

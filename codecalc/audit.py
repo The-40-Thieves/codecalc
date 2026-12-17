@@ -51,6 +51,7 @@ EFFORT above, which this extends rather than replaces.
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 import time
@@ -135,6 +136,14 @@ def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=UTC).isoformat()
 
 
+def _compile_redaction_pattern(values: tuple[str, ...]) -> re.Pattern[str] | None:
+    """Build a single longest-first regex covering every non-empty configured token."""
+    unique = sorted({v for v in values if v}, key=len, reverse=True)
+    if not unique:
+        return None
+    return re.compile("|".join(re.escape(v) for v in unique))
+
+
 class AuditLog:
     """Append-only JSON-lines audit sink. Thread-safe enough for append-only.
 
@@ -147,9 +156,7 @@ class AuditLog:
                  secrets: tuple[str, ...] = ()) -> None:
         self.path = Path(path) if path is not None else None
         self._clock = clock
-        # Longest first, so a credential that contains a shorter secret as a
-        # substring is redacted whole rather than partially.
-        self._secrets = tuple(sorted({s for s in secrets if s}, key=len, reverse=True))
+        self._redaction_re = _compile_redaction_pattern(secrets)
         self._warned = False
         # guards the "check size, maybe rotate, then append" sequence
         # in `emit()` — without it, two threads racing past the size check
@@ -168,9 +175,9 @@ class AuditLog:
                   file=sys.stderr)
 
     def _redact(self, line: str) -> str:
-        for secret in self._secrets:
-            line = line.replace(secret, "[REDACTED]")
-        return line
+        if self._redaction_re is None:
+            return line
+        return self._redaction_re.sub("[REDACTED]", line)
 
     def _rotate(self) -> None:
         """Rotate `self.path` -> `.1` -> `.2` .. dropping the oldest beyond

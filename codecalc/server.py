@@ -26,6 +26,7 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 import anyio
 from mcp.server import CacheHint, MCPServer
@@ -247,9 +248,9 @@ def _http_auth(*, oauth_issuer: str | None = None, oauth_audience: str | None = 
 
     if os.environ.get(HTTP_TOKEN_ENV, ""):
         print(
-            f"codecalc serve-http: both {OAUTH_ISSUER_ENV} and {HTTP_TOKEN_ENV} "
+            "codecalc serve-http: both CODECALC_OAUTH_ISSUER and CODECALC_HTTP_TOKEN "
             "are set. The issuer wins — only a JWT that verifies against it is "
-            f"accepted, and the static {HTTP_TOKEN_ENV} value is REJECTED like "
+            "accepted, and the static CODECALC_HTTP_TOKEN value is REJECTED like "
             "any other invalid bearer token. Unset one to silence this warning.",
             file=sys.stderr,
         )
@@ -3566,6 +3567,16 @@ def _cleanup_cmd(write: bool = False, include_unmarked: bool = False) -> int:
     return 0
 
 
+def _safe_issuer_origin(url: str) -> str:
+    """Extract only scheme://host[:port] for diagnostics (never userinfo/query)."""
+    parts = urlsplit(url)
+    if not parts.scheme or not parts.hostname:
+        return "<unrecognized>"
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    port_suffix = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://{host}{port_suffix}"
+
+
 def main() -> None:
     """stdio MCP server, or `doctor` when asked.
 
@@ -3702,8 +3713,8 @@ def main() -> None:
         if not loopback and not os.environ.get(HTTP_TOKEN_ENV) and not oauth_issuer_effective:
             print(
                 f"codecalc serve-http: refusing to bind {host}: it is not a "
-                f"loopback address and neither {HTTP_TOKEN_ENV} nor "
-                f"{OAUTH_ISSUER_ENV}/--oauth-issuer is set. An unauthenticated "
+                "loopback address and neither CODECALC_HTTP_TOKEN nor "
+                "CODECALC_OAUTH_ISSUER/--oauth-issuer is set. An unauthenticated "
                 "bind on a routable interface would expose every execution "
                 "tool to that network. Configure one and restart, or bind "
                 "127.0.0.1.",
@@ -3731,7 +3742,7 @@ def main() -> None:
         transport_security = TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=[f"{host_for_header}:*"],
-            allowed_origins=[f"http://{host_for_header}:*"],
+            allowed_origins=[f"http://{host_for_header}:*"],  # NOSONAR -- loopback-only bind validated above
         )
         # Reassigning `mcp.settings.auth`/`mcp._token_verifier` ONLY happens
         # in this `if`, and ONLY when an issuer is actually configured. The
@@ -3759,9 +3770,15 @@ def main() -> None:
                 )
                 _apply_oauth_auth(mcp, auth_kwargs)
             except (ValueError, OSError, RuntimeError) as exc:
+                issuer_origin = _safe_issuer_origin(oauth_issuer_effective)
+                hint = (
+                    " -- --oauth-issuer must use https:// for non-loopback hosts"
+                    if isinstance(exc, ValueError) and "https://" in str(exc)
+                    else ""
+                )
                 print(
                     f"codecalc serve-http: could not configure OAuth against "
-                    f"{oauth_issuer_effective!r}: {exc}. Refusing to start — a "
+                    f"{issuer_origin!r} ({type(exc).__name__}{hint}). Refusing to start — a "
                     "server no token could ever pass is worse than one that "
                     "fails at the command line.",
                     file=sys.stderr,

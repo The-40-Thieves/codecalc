@@ -41,7 +41,7 @@ COPY executor/ ./
 # RUSTC_WRAPPER is cleared: any host sccache config must not leak into the image
 # build, matching how the repo is built elsewhere. build.rs compiles blocknet.so
 # beside the binary in target/release.
-RUN RUSTC_WRAPPER= cargo build --release \
+RUN RUSTC_WRAPPER= cargo build --release --locked \
     && test -f target/release/codecalc-exec \
     && test -f target/release/blocknet.so
 

@@ -182,6 +182,19 @@ def base_url_for(server) -> str:
     return f"http://{host}:{port}/v1"
 
 
+def _cli_env(server) -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", ""),
+        **{
+            k: os.environ[k]
+            for k in ("SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "LOCALAPPDATA")
+            if k in os.environ
+        },
+        tsle.ENV_BASE_URL: base_url_for(server),
+        tsle.ENV_API_KEY: FAKE_API_KEY,
+    }
+
+
 def run_cli(server, tmp_data, tmp_cache_dir, tmp_json_out, *extra_args):
     cmd = [
         sys.executable, str(REPO_ROOT / "scripts" / "tool_select_llm_eval.py"),
@@ -192,12 +205,7 @@ def run_cli(server, tmp_data, tmp_cache_dir, tmp_json_out, *extra_args):
         "--no-baseline",
         *extra_args,
     ]
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        tsle.ENV_BASE_URL: base_url_for(server),
-        tsle.ENV_API_KEY: FAKE_API_KEY,
-    }
-    return subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
+    return subprocess.run(cmd, cwd=REPO_ROOT, env=_cli_env(server), capture_output=True, text=True, timeout=120)
 
 
 # ── fixture: a tiny labeled prompt set against the real 'core' schemas ─────
@@ -338,9 +346,7 @@ with tempfile.TemporaryDirectory(prefix="tool_select_llm_eval_test_") as _tmp:
             "--json", str(json_out), "--models", DISAGREE_MODEL, "--no-cache",
             "--baseline", str(stale_baseline),
         ]
-        env_c3 = {"PATH": os.environ.get("PATH", ""), tsle.ENV_BASE_URL: base_url_for(server),
-                  tsle.ENV_API_KEY: FAKE_API_KEY}
-        proc_c3 = subprocess.run(cmd_c3, cwd=REPO_ROOT, env=env_c3, capture_output=True, text=True, timeout=120)
+        proc_c3 = subprocess.run(cmd_c3, cwd=REPO_ROOT, env=_cli_env(server), capture_output=True, text=True, timeout=120)
         check("run C3: exits 0 (the warning is informational, never a failure by itself)",
               proc_c3.returncode == 0, f"-> rc={proc_c3.returncode} stdout={proc_c3.stdout[-500:]!r}")
         check("run C3: prints the zero-cache-hits warning naming the model/group, since a "
@@ -368,8 +374,7 @@ with tempfile.TemporaryDirectory(prefix="tool_select_llm_eval_test_") as _tmp:
             "--json", str(json_out), "--models", TOOLS_MODEL,
             "--baseline", str(doctored_baseline), "--epsilon", "0",
         ]
-        env4 = {"PATH": os.environ.get("PATH", ""), tsle.ENV_BASE_URL: base_url_for(server),
-                tsle.ENV_API_KEY: FAKE_API_KEY}
+        env4 = _cli_env(server)
         proc4 = subprocess.run(cmd4, cwd=REPO_ROOT, env=env4, capture_output=True, text=True, timeout=120)
         check("run D (advisory, default): a doctored baseline claiming an impossible "
               "top1_hits count prints a ::warning:: but still exits 0",
