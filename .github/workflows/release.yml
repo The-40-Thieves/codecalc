@@ -167,23 +167,16 @@ jobs:
             shim: none
             exe_ext: '.exe'
             wheel_tags: 'py3-none-win_amd64'
-          # Windows ARM64: STANDALONE ARCHIVE ONLY, no wheel. This
-          # is upstream, not policy: codecalc -> mcp 2.0 -> pyjwt[crypto] ->
-          # cryptography, and pyca/cryptography publishes no win_arm64 wheel
-          # (verified against PyPI, latest 50.0.0), so `pip install` of ANY
-          # mcp-2.0 package on this platform tries to build cryptography from
-          # sdist and dies in openssl-sys — measured on the first dispatch of
-          # this very matrix entry. Publishing our wheel would hand users an
-          # install that fails in its dependencies while looking like our
-          # fault. The executor binary has no Python dependency chain, so the
-          # archive ships; the wheel returns when cryptography does.
+          # Windows ARM64: enabled once cryptography>=51.0.1 and z3-solver>=5.5
+          # began publishing win_arm64 wheels on PyPI (removing the old sdist
+          # OpenSSL build failure on windows-11-arm).
           - id: windows-aarch64
             os: windows-11-arm
             rust_target: aarch64-pc-windows-msvc
             kind: native
             shim: none
             exe_ext: '.exe'
-            wheel_tags: ''
+            wheel_tags: 'py3-none-win_arm64'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
@@ -463,12 +456,11 @@ jobs:
             os: macos-15-intel
           - id: windows-x86_64
             os: windows-latest
-          # Archive-only (see the build matrix note): there is no wheel to
-          # install, so this leg verifies what actually ships — the executor
-          # binary's JSON contract, run on the target's native architecture.
+          # Verifies the built win_arm64 wheel directly on windows-11-arm now
+          # that cryptography>=51.0.1 ships win_arm64 wheels.
           - id: windows-aarch64
             os: windows-11-arm
-            mode: archive
+            mode: wheel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

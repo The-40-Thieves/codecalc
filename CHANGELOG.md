@@ -35,6 +35,11 @@ behind it.
 
 ### Changed
 
+- **Major stack upgrades (`codecalc/parsing.py`, `codecalc/prefetch.py`, `codecalc/doctor.py`, `executor/Cargo.toml`, `docker/*.Dockerfile`, `.github/workflows/ci-python.yml`, `.github/workflows/release.yml`):**
+  - Upgraded `tree-sitter-language-pack` to `>=2.2,<3` (`2.2.0` + `tree-sitter` `0.27.0`), migrating `parser_for()` and grammar cache discovery from removed top-level `get_parser()`/`cache_dir()` helpers to `Pack.default().parser()` and `Pack.default().cache_dir()`.
+  - Added Python `3.15` classifier in `pyproject.toml` and added `3.15` to the `ci-python.yml` OS test matrix.
+  - Upgraded `windows-sys` in `executor/Cargo.toml` to `0.101`, updated `docker/executor.Dockerfile` and `docker/mcp-server.Dockerfile` to Debian `trixie` (`rust:1-slim-trixie`, `python:3.13-slim-trixie`), and enabled `py3-none-win_arm64` wheel building & verification on `windows-11-arm` in `.github/workflows/release.yml` (unblocked by `cryptography` `51.0.1` + `z3-solver` `5.5.0.0`).
+
 - **CI actions & tooling refresh (`codecalc/doctor.py`, `.github/workflows/*.yml`):**
   - Updated pinned GitHub Actions and CI security/lint/benchmark tools (`uv` `0.13.17`, `ruff` `0.17.7`, `typos` `v1.53.0`, `trufflehog` `v3.100.1`, `osv-scanner` `v2.8.0`, `opengrep` `v2.2.0`, `cargo-machete` `0.10.1`, `cargo-llvm-cov` `0.9.4`, `mutmut` `3.10.0`, `pytest` `9.2.0`, `pytest-codspeed` `5.1.0`, `syft` `v1.58.0`, `mcp-publisher` `v1.8.34`), and combined the nested `probe_error` guard in `codecalc/doctor.py` to satisfy `ruff` 0.17.7 (`SIM102`).
 

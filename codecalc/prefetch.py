@@ -57,12 +57,17 @@ ATTEMPTS = 3
 BACKOFF_SECONDS = 2
 
 
+def _resolve_cache_dir() -> str:
+    """Resolve the pack's grammar cache directory."""
+    from tree_sitter_language_pack import Pack
+
+    return str(Pack.default().cache_dir())
+
+
 def cache_dir() -> str | None:
     """Where the pack keeps downloaded grammars, or None if it cannot say."""
     try:
-        from tree_sitter_language_pack import cache_dir as _cache_dir
-
-        return str(_cache_dir())
+        return _resolve_cache_dir()
     except Exception:
         return None
 

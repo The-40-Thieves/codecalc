@@ -116,6 +116,7 @@ from . import (
     executor,
     landlock,
     optional,
+    prefetch,
     providers,
     registry,
     strict_runtime,
@@ -300,9 +301,7 @@ def _grammar_cache() -> dict:
                 "detail": "the 'parsing' extra is not installed; "
                           "analyze_complexity uses the regex fallback"}
     try:
-        from tree_sitter_language_pack import cache_dir as _cache_dir
-
-        path = str(_cache_dir())
+        path = prefetch._resolve_cache_dir()
     except Exception as exc:
         return {"extra_installed": True, "cached": False, "path": None,
                 "grammars": 0,
