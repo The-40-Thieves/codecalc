@@ -35,9 +35,9 @@ behind it.
 
 ### Changed
 
-- **CI coverage, Rust MSRV gate, language aliases & portability fixes (`codecalc/branch_reachability.py`, `codecalc/sessions.py`, `codecalc/registry.py`, `executor/src/main.rs`, `scripts/check_claims.py`, `.github/workflows/ci-python.yml`, `.github/workflows/ci-rust.yml`):**
+- **CI coverage, Rust MSRV gate, language aliases & portability fixes (`codecalc/branch_reachability.py`, `codecalc/sessions.py`, `codecalc/setup.py`, `codecalc/registry.py`, `executor/src/main.rs`, `scripts/check_claims.py`, `.github/workflows/ci-python.yml`, `.github/workflows/ci-rust.yml`):**
   - Wired all 11 previously unwired `tests/test_*.py` suites into `.github/workflows/ci-python.yml` and added a CI test-coverage gate in `scripts/check_claims.py`.
-  - Fixed Z3 `5.5` symbolic string witness extraction (`str.++` / `str.power`) in `codecalc/branch_reachability.py` and excluded worker `.tmp` internal directories from `session_snapshot` archiving on Windows in `codecalc/sessions.py`.
+  - Fixed Z3 `5.5` symbolic string witness extraction (`str.++` / `str.power`) in `codecalc/branch_reachability.py`, excluded worker `.tmp` internal directories from `session_snapshot` archiving on Windows in `codecalc/sessions.py`, and handled unencodable console glyphs cleanly in `codecalc/setup.py` on Windows `cp1252` terminals.
   - Added a Rust MSRV (`1.97`) `cargo check --locked` matrix job to `.github/workflows/ci-rust.yml`, added `python3.13` / `python3.15` aliases in `codecalc/registry.py` and `executor/src/main.rs`, and synced `CHANGELOG.md`, `SECURITY.md`, `README.md`, and `ci-python.yml` docs.
 
 - **Major stack upgrades (`codecalc/parsing.py`, `codecalc/prefetch.py`, `codecalc/doctor.py`, `executor/Cargo.toml`, `docker/*.Dockerfile`, `.github/workflows/ci-python.yml`, `.github/workflows/release.yml`):**

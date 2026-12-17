@@ -442,6 +442,19 @@ def compute_verdict(*, client: dict, canaries: dict, backend_kind: str,
 
 # ── the command itself ──────────────────────────────────────────────────
 
+def _safe_printer(out):
+    """Return a line-printing callable that degrades unencodable glyphs cleanly."""
+    def _write(*args: object) -> None:
+        text = " ".join(str(x) for x in args)
+        try:
+            print(text, file=out)
+        except UnicodeEncodeError:
+            enc = getattr(out, "encoding", None) or "ascii"
+            safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+            print(safe, file=out)
+    return _write
+
+
 def run_setup(client: str | None = None, do_write: bool = False, *,
              out=None, home: Path | None = None, cwd: Path | None = None,
              platform: str | None = None, appdata: str | None = None) -> int:
@@ -461,7 +474,8 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
     doctor` already uses.
     """
     out = out or sys.stdout
-    p = lambda *a: print(*a, file=out)  # noqa: E731 — single call site below
+    p = _safe_printer(out)
+
     platform = platform if platform is not None else sys.platform
 
     # Validated FIRST, before doctor.report() or anything else runs: an

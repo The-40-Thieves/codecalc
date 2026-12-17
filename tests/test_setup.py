@@ -28,6 +28,9 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from codecalc import doctor, executor, parsing, prefetch, server, setup
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 FAILS: list[str] = []
 
 
