@@ -1,8 +1,22 @@
 ---
 title: "The codecalc result contract"
 ---
-**Current version: `1.20.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/b5a9dbdb88b00ee69ce8cc44d35b1b2f1d072a71/docs/contract/result-v1.schema.json) ·
-Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/b5a9dbdb88b00ee69ce8cc44d35b1b2f1d072a71/codecalc/contract.py)
+**Current version: `1.21.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/53675874460aeb5d4b9bc6f5a0cca5637999f77c/docs/contract/result-v1.schema.json) ·
+Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/53675874460aeb5d4b9bc6f5a0cca5637999f77c/codecalc/contract.py)
+
+`1.21.0` is a MINOR bump over `1.20.0`, additively adding two disclosure
+surfaces across execution results:
+
+* **Optional `warnings` array** on `execution_envelope`, `session_result`, and
+  `compact_result` (also kept by `compact_result()` whenever non-empty).
+  Surfaced when `allow_implicit_dependencies=True` opts into installing a
+  Python PEP 723 `# /// script` block; omitted when empty. Also adds
+  `dependencies` to `compact_result`'s documented properties (already emitted by
+  `compact_result()`).
+* **`strict_profile_not_requested`** in `unenforced` whenever local execution
+  runs on the default rlimit sandbox without a strict isolation profile
+  (gVisor+Docker on Linux or AppContainer on Windows). Existing consumers that
+  ignore unknown fields or unknown `unenforced` entries are unaffected.
 
 `1.20.0` is a MINOR bump over `1.19.0`, on the **doctor** schema
 (`doctor-v1.schema.json`), additively. `codecalc doctor --deep` is now bounded
@@ -1502,8 +1516,8 @@ identity is a byte encoding plus a digest over it:
 
 | Artifact | Where |
 |---|---|
-| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/b5a9dbdb88b00ee69ce8cc44d35b1b2f1d072a71/docs/contract/computation-spec-v1.schema.json) |
-| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/b5a9dbdb88b00ee69ce8cc44d35b1b2f1d072a71/docs/contract/computation-spec-v1.vectors.json) |
+| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/53675874460aeb5d4b9bc6f5a0cca5637999f77c/docs/contract/computation-spec-v1.schema.json) |
+| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/53675874460aeb5d4b9bc6f5a0cca5637999f77c/docs/contract/computation-spec-v1.vectors.json) |
 | Implementation | `codecalc/spec_identity.py` |
 | Version | `COMPUTATION_SPEC_VERSION` — **1.0.0** |
 

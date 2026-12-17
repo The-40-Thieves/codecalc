@@ -443,5 +443,5 @@ the runtime's built-in default.
 
 ---
 
-Cross-referenced from the top-level [`README.md`](https://github.com/The-40-Thieves/codecalc/blob/b5a9dbdb88b00ee69ce8cc44d35b1b2f1d072a71/README.md#configuration)
+Cross-referenced from the top-level [`README.md`](https://github.com/The-40-Thieves/codecalc/blob/53675874460aeb5d4b9bc6f5a0cca5637999f77c/README.md#configuration)
 and from [`docs/contract/provider-v1.md`](/contract/provider-v1).
