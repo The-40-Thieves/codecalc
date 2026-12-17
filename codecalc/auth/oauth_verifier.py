@@ -26,6 +26,9 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import threading
+import time
+from collections.abc import Callable
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -113,14 +116,52 @@ def discover_jwks_uri(issuer: str, *, timeout: float = 5.0) -> str:
     return jwks_uri
 
 
+def _backoff_client(
+    jwks_url: str, *, cooldown_s: float, timeout_s: float,
+    failure_backoff_s: float, clock: Callable[[], float],
+) -> jwt.PyJWKClient:
+    """Build a `PyJWKClient` that backs off repeated fetches after an outage."""
+
+    class _BackoffPyJWKClient(jwt.PyJWKClient):
+        def __init__(self) -> None:
+            super().__init__(
+                jwks_url, cache_jwk_set=True, lifespan=300,
+                timeout=timeout_s, cooldown_duration=cooldown_s,
+            )
+            self._failure_backoff_s = max(0.0, failure_backoff_s)
+            self._clock = clock
+            self._fetch_lock = threading.Lock()
+            self._last_failure_at: float | None = None
+
+        def fetch_data(self):  # type: ignore[override]
+            with self._fetch_lock:
+                if (
+                    self._failure_backoff_s > 0
+                    and self._last_failure_at is not None
+                    and (self._clock() - self._last_failure_at) < self._failure_backoff_s
+                ):
+                    raise jwt.PyJWKClientConnectionError(
+                        "JWKS fetch backed off after recent failure",
+                    )
+                try:
+                    data = super().fetch_data()
+                except Exception:
+                    self._last_failure_at = self._clock()
+                    raise
+                self._last_failure_at = None
+                return data
+
+    return _BackoffPyJWKClient()
+
+
 class JWTTokenVerifier(TokenVerifier):
     """Verifies a bearer token as a JWT signed by `issuer`'s own JWKS.
 
     Checks, all via `jwt.decode`'s own options (nothing here re-implements
     them): signature (against a key `jwt.PyJWKClient` resolves by the
     token's `kid`, refreshing its cache on a `kid` it has not seen — the
-    key-rotation path — but not again until `jwks_refresh_cooldown_s` has
-    passed since the last SUCCESSFUL fetch),
+    key-rotation path — subject to `jwks_refresh_cooldown_s` after a
+    successful fetch and `jwks_failure_backoff_s` after a failed fetch),
     `iss`, `aud`, `exp`, and `nbf`/`iat` if present.
     Required-SCOPE enforcement is deliberately NOT here: `AuthSettings`'s
     `required_scopes` plus the SDK's `RequireAuthMiddleware` already do that,
@@ -143,6 +184,9 @@ class JWTTokenVerifier(TokenVerifier):
     def __init__(
         self, *, issuer: str, audience: str, jwks_url: str,
         jwks_refresh_cooldown_s: float = 30.0,
+        jwks_failure_backoff_s: float = 30.0,
+        jwks_timeout_s: float = 10.0,
+        _clock: Callable[[], float] | None = None,
     ) -> None:
         # Validated here too, not only for the issuer at discovery time: an
         # explicit `--oauth-jwks-url` never goes through `discover_jwks_uri`
@@ -151,21 +195,17 @@ class JWTTokenVerifier(TokenVerifier):
         require_https_or_loopback(jwks_url, what="the JWKS URL")
         self._issuer = issuer
         self._audience = audience
-        # cache_jwk_set=True (5 minute TTL) is PyJWKClient's own default; kept
-        # explicit here because it is the setting this whole class leans on.
-        # cooldown_duration is the same kind of case (pyjwt >= 2.14; 30 s is its
-        # default too). The cooldown is measured from the last SUCCESSFUL fetch:
-        # a failed fetch (issuer down, timeout) does not start it. So an unknown
-        # kid refetches the JWKS once the cooldown has passed, and a refetch that
-        # fails leaves the next unknown-kid request free to retry the outbound
-        # fetch immediately; PyJWKClient's lock serialises those attempts. This
-        # is NOT a hard one-fetch-per-30 s bound while the issuer is down. There
-        # is no circuit breaker here (a follow-up). A genuine rotation is picked
-        # up up to the cooldown late. Production keeps the default; a test may
-        # pass 0 to exercise the refetch without waiting.
-        self._jwks_client = jwt.PyJWKClient(
-            jwks_url, cache_jwk_set=True, lifespan=300,
-            cooldown_duration=jwks_refresh_cooldown_s,
+        # cache_jwk_set=True (5 minute TTL) + cooldown_duration=30 s guard
+        # healthy key rotations; `_backoff_client` adds an application-level
+        # failure backoff and shorter timeout (10 s vs PyJWT's 30 s default)
+        # so unknown-kid floods cannot hammer a failing JWKS endpoint while
+        # cached known-kid tokens continue verifying offline.
+        self._jwks_client = _backoff_client(
+            jwks_url,
+            cooldown_s=jwks_refresh_cooldown_s,
+            timeout_s=jwks_timeout_s,
+            failure_backoff_s=jwks_failure_backoff_s,
+            clock=_clock or time.monotonic,
         )
 
     async def verify_token(self, token: str) -> AccessToken | None:

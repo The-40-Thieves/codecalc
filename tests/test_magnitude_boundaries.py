@@ -280,15 +280,15 @@ check(
     "resolve 2+2*3 = log10 6 + log10 2 (Add over a Mul term)",
     value_is(resolve("2+2*3"), math.log10(6) + LOG10_2, 0.0, True),
 )
-# A sum whose terms are not all rational reaches the resolver's own Add branch:
-# the largest term plus log10(number of terms), with pi counting as 10**1.
+# A sum whose terms are not all rational reaches `_resolve_arg_magnitude`'s Add
+# branch: exact log-sum-exp over term magnitudes, with pi counting as 10**1.
 check(
-    "resolve pi + 2 = 1 + log10 2 (Add branch: largest term + log10 n)",
-    value_is(resolve("pi + 2"), 1.0 + LOG10_2, 0.0, True),
+    "resolve pi + 2 = log10(10 + 2) (Add branch: log-sum-exp)",
+    value_is(resolve("pi + 2"), math.log10(12.0), 0.0, True),
 )
 check(
-    "resolve pi + 10**5 = 5 + log10 2 (largest term dominates)",
-    value_is(resolve("pi + 10**5"), 5.0 + LOG10_2, 0.0, True),
+    "resolve pi + 10**5 = log10(10**5 + 10) (largest term dominates)",
+    value_is(resolve("pi + 10**5"), math.log10(100010.0), 0.0, True),
 )
 check("resolve x*2 is incomplete: resolved False, no reason", unresolved_quiet(resolve("x*2")))
 
@@ -1244,6 +1244,72 @@ for _expr in ("1000*(1+0.05/12)**360", "(1+I)**300", "(x+1)**(bell(7)*I)"):
         _r.get("ok") is True and _secs < 1.0,
         f"-> {_secs:.2f}s ok={_r.get('ok')} err={_r.get('error')}",
     )
+
+# ---------------------------------------------------------------- THE-1558..1562 regressions
+
+# THE-1559: negative integer and non-integer arguments to factorial() must stay unresolved
+# rather than returning bound 0.0 (which poisoned 2*factorial(-1/2) or pole checks).
+for _expr in ("factorial(-1/2)", "2*factorial(-1/2)", "factorial(-1999/1000)", "factorial(-1)"):
+    _got = resolve(_expr)
+    check(f"THE-1559: {_expr} stays unresolved (resolved=False)", _got[2] is False and _got[3] is None, repr(_got))
+check("THE-1559: bell(0) still resolves to (0, 0, True, None)", value_is(resolve("bell(0)"), 0.0, 0.0, True))
+check("THE-1559: factorial(0) still resolves to (0, 0, True, None)", value_is(resolve("factorial(0)"), 0.0, 0.0, True))
+
+# THE-1558: factorial / bell table numerator divided by an Add/rational denominator in a symbolic power.
+check(
+    "THE-1558: (x+1)**(factorial(6)/(2+1)) refused",
+    explode("(x+1)**(factorial(6)/(2+1))") is not None,
+)
+check(
+    "THE-1558: (x+1)**(bell(6)/(2-1)) refused",
+    explode("(x+1)**(bell(6)/(2-1))") is not None,
+)
+_, _sp_err = se.safe_parse("(x+1)**(factorial(12)/(10**100-(10**100-1)))")
+check(
+    "THE-1558: safe_parse refuses (x+1)**(factorial(12)/(10**100-(10**100-1)))",
+    isinstance(_sp_err, tuple) and _sp_err[0] == "ceiling" and "symbolic power" in _sp_err[1],
+    repr(_sp_err),
+)
+
+# THE-1560: non-explosive cases accepted; explosive negative exponent still refused.
+check("THE-1560: 10**(factorial(7)/factorial(3)) accepted (840 digits <= 4000)", explode("10**(factorial(7)/factorial(3))") is None)
+check("THE-1560: (x+1)**(factorial(5)+factorial(4)) accepted (exp 144 <= 1000)", explode("(x+1)**(factorial(5)+factorial(4))") is None)
+check(
+    "THE-1560: resolve 10**5000/2**5000 = 5000*log10(5) (~3495 digits after coprime cancellation)",
+    value_is(resolve("10**5000/2**5000"), 5000 * math.log10(5), 0.0, True),
+)
+check("THE-1560: (x+1)**(-factorial(5)/factorial(3)) accepted (exp -20)", explode("(x+1)**(-factorial(5)/factorial(3))") is None)
+check("THE-1560: (x+1)**(-factorial(7)/factorial(3)) refused", explode("(x+1)**(-factorial(7)/factorial(3))") is not None)
+
+# THE-1561: two-argument Hurwitz zeta(s, a) with 0 < a < 1 refused cleanly.
+check("THE-1561: zeta(2, 1/1000) refused", isinstance(explode("zeta(2, 1/1000)"), str))
+
+# THE-1562: symbolic power refusals report "symbolic power" (never "4000 digits" or "unbounded number of digits").
+for _expr in (
+    "(x+1)**(factorial(5)**2/factorial(3))",
+    "(x+1)**(bell(10)/2)",
+    "(x+1)**(10**5/2**5)",
+    "(x+1)**(factorial(100)/factorial(98))",
+):
+    _reason = explode(_expr)
+    check(
+        f"THE-1562: {_expr} names 'symbolic power' (not 4000 digits / unbounded)",
+        isinstance(_reason, str)
+        and "symbolic power" in _reason
+        and "4000 digits" not in _reason
+        and "unbounded number of digits" not in _reason,
+        repr(_reason),
+    )
+_, _sp_1562 = se.safe_parse("(x+1)**(10**5/3)")
+check(
+    "THE-1562: safe_parse((x+1)**(10**5/3)) names 'symbolic power' (not 4000 digits / unbounded)",
+    isinstance(_sp_1562, tuple)
+    and _sp_1562[0] == "ceiling"
+    and "symbolic power" in _sp_1562[1]
+    and "4000 digits" not in _sp_1562[1]
+    and "unbounded number of digits" not in _sp_1562[1],
+    repr(_sp_1562),
+)
 
 # ---------------------------------------------------------------- output and timing
 

@@ -960,6 +960,29 @@ else:
           f"-> verdict={_r.get('verdict')} phase={_r.get('phase')} elapsed={_elapsed:.2f}s")
 
 
+# ═══ THE-1012: PYTHONUTF8/PYTHONIOENCODING force UTF-8 stdout on both backends ═
+_UTF8_PROG = 'import sys; sys.stdout.write("A\\u2028B\\n")'
+if EXE:
+    _utf8_rust = executor.execute("python3", _UTF8_PROG)
+    check("rust: non-code-page Unicode stdout (U+2028) succeeds cleanly",
+          _utf8_rust.get("ok") is True
+          and (_utf8_rust.get("stdout") or "").replace("\r\n", "\n") == "A\u2028B\n",
+          f"-> {_utf8_rust}")
+else:
+    skip("rust: non-code-page Unicode stdout (U+2028)", "no native executor built")
+
+_saved_rust_utf8 = executor._rust
+executor._rust = None
+try:
+    _utf8_py = executor.execute("python3", _UTF8_PROG)
+finally:
+    executor._rust = _saved_rust_utf8
+check("python fallback: non-code-page Unicode stdout (U+2028) succeeds cleanly",
+      _utf8_py.get("ok") is True
+      and (_utf8_py.get("stdout") or "").replace("\r\n", "\n") == "A\u2028B\n",
+      f"-> {_utf8_py}")
+
+
 print(f"\n=== {len(FAILS)} FAILURE(S), {len(SKIPS)} skipped ===" if FAILS else
       f"\n=== EXECUTOR SWEEP REGRESSIONS FIXED ({len(SKIPS)} skipped) ===")
 sys.exit(1 if FAILS else 0)

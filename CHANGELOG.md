@@ -50,6 +50,10 @@ behind it.
 
 ### Security
 
+- **OAuth JWKS outage backoff & fresh strict executor image lock (`codecalc/auth/oauth_verifier.py`, `docker/executor-image.lock`, THE-1503):**
+  - Added application-level failure backoff (`jwks_failure_backoff_s = 30.0`) and shorter outbound fetch timeout (`jwks_timeout_s = 10.0`) in `JWTTokenVerifier` (`_backoff_client`) so unknown-`kid` floods cannot hammer an unreachable JWKS endpoint while cached known-`kid` tokens continue verifying offline.
+  - Pinned the rebuilt multi-arch `ghcr.io/the-40-thieves/codecalc-exec` digest (`sha256:57c02206385826ed99b5c8c940b34457f82287b06d8340c598f6c66c0e0fbbdb`) in `docker/executor-image.lock`.
+
 - **Explicit PEP 723 opt-in and non-strict local execution disclosure (`codecalc/dependencies.py`, `codecalc/execution_service.py`, `codecalc/executor.py`, `executor/src/main.rs`, `codecalc/doctor.py`, `codecalc/server.py`, `codecalc/contract.py`, GH #393, #394):**
   - Refused implicit PEP 723 `# /// script` installs by default (`permission_denied` / `implicit_dependencies_not_allowed`, audited as `dependency_install_implicit` with `decision="refused"`) before any broker or fetch step unless `allow_implicit_dependencies=True` or explicit `dependencies=[...]` is passed; opted-in implicit installs now surface a top-level `warnings` field (retained in `compact_result`) alongside audit `decision="allowed"` (`contract_version` bumped to `1.21.0`).
   - Emitted `strict_profile_not_requested` in `unenforced` whenever local execution runs on the default rlimit executor without a strict isolation profile (gVisor+Docker or Windows AppContainer), added a corresponding `codecalc doctor` remedy hint, and clarified default rlimit vs. strict containment boundaries and `docker/executor-image.lock` status in `README.md`.
@@ -109,6 +113,11 @@ behind it.
   longer verifies an `RS256` token. `ALLOWED_ALGORITHMS` still gates the set.
 
 ### Fixed
+
+- **Windows UTF-8 subprocess stdio, `safe_expr.py` magnitude/domain bounds & release verify assertion (`codecalc/executor.py`, `executor/src/main.rs`, `codecalc/safe_expr.py`, `.github/workflows/release.yml`, `docs/contract/README.md`, THE-1012, THE-1558, THE-1559, THE-1560, THE-1561, THE-1562):**
+  - Set `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8` on child Python subprocesses in both `codecalc/executor.py` and `executor/src/main.rs` (documented in `docs/contract/README.md`) to prevent Windows console code-page `UnicodeEncodeError`.
+  - Tightened `codecalc/safe_expr.py` with coprime multiset refinement (`_coprime_refine_multiset`) in `_log10_num_den`, symbolic-base compound-`Pow` guard, non-negative integer domain check for `factorial()` and Robbins lower bound for table-call denominators, Hurwitz `zeta(s, a)` `a >= 1` domain check, log-sum-exp `_log10_sum` in `_resolve_arg_magnitude`, and `_resolved_mul_table_magnitude` fallback in `reject_explosive`.
+  - Allowed `strict_profile_not_requested` in `.github/workflows/release.yml`'s Linux `verify install` `no_net=True` check.
 
 - **The model-driven tool-selection eval is re-baselined on Haiku 5.5.**
   `scripts/data/tool_select_llm_baseline.json` is regenerated from a 2026-10-29

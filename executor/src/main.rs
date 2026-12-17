@@ -1050,6 +1050,8 @@ fn run_step(
 
     cmd.env("PATH", runtime_path()) // always the sandbox PATH, not the host's
         .env("PYTHONUNBUFFERED", "1")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONPATH", pythonpath); // see this fn's doc comment
     for (key, val) in extra_env {
         cmd.env(key, val);

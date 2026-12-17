@@ -4636,6 +4636,7 @@ def _log10_num_den(node, memo: dict) -> tuple:
     multiset = _factor_multiset(node, memo.setdefault("__multiset__", {}))
     if _table_multiset_trusted(multiset):
         terms, _sign = multiset
+        terms = _coprime_refine_multiset(terms)
         log_num, log_den = _multiset_log_num_den(terms)
         result = (log_num, log_den, True)
     elif isinstance(node, Rational):
@@ -4740,7 +4741,13 @@ def _log10_num_den(node, memo: dict) -> tuple:
         # before ever multiplying). No Fraction, no `Mul.flatten`, no
         # materialized exponent value anywhere in this branch.
         b_num, b_den, b_res = _log10_num_den(node.base, memo)
-        if b_res and b_num == 0.0 and b_den == 0.0:
+        if node.base.free_symbols:
+            # Symbolic base with compound exponent: never scale a partial constant
+            # term (e.g. `+1` in `(x+1)**exp`) into a spurious printed-digit refusal;
+            # `_numeric_ceiling_scan` descends into both children, and `reject_explosive`'s
+            # symbolic-power loop owns the MAX_SYMBOLIC_EXPONENT check.
+            result = (0.0, 0.0, False)
+        elif b_res and b_num == 0.0 and b_den == 0.0:
             # base's magnitude is EXACTLY 1 either side (|base| == 1,
             # confirmed, not merely small) — `1 ** anything` (and
             # `(-1) ** anything`, for real-valued results) is `1` in
@@ -5406,7 +5413,28 @@ def _table_function_bound(node, memo: dict) -> tuple[float | None, str | None]:
             if k_resolved:
                 k_log = k_log_num - k_log_den
         return _growth_binomial_general(bounds.get(0), k_log), None
+    if (name == "factorial" and node.args and not node.args[0].free_symbols
+            and not _factorial_arg_nonneg_int(node.args[0], memo)):
+        return None, None
     return growth(bounds), None
+
+
+def _factorial_arg_nonneg_int(arg, memo: dict) -> bool:
+    """True unless `arg` is known outside the non-negative integer domain."""
+    if arg.is_negative is True or arg.is_integer is False:
+        return False
+    exact = _resolve_exact_rational(arg, memo)
+    if exact is not None:
+        return exact.q == 1 and exact >= 0
+    return True
+
+
+def _lower_log10_factorial(n: int) -> float:
+    """Robbins' strict lower bound for log10(n!) when n >= 0."""
+    if n < 2:
+        return 0.0
+    return (n * math.log10(n) - n * math.log10(math.e)
+            + 0.5 * math.log10(2 * math.pi * n))
 
 
 def _zeta_two_arg_domain_violation(node) -> str | None:
@@ -5455,6 +5483,10 @@ def _zeta_two_arg_domain_violation(node) -> str | None:
                 "must be >= 2 (a smaller integer order computes a Bernoulli "
                 "polynomial of the corresponding degree): this module has not "
                 "derived a safe bound for that domain")
+    a_val = _resolve_exact_rational(a, {})
+    if a_val is None or a_val < 1:
+        return ("the second argument to zeta() must be at least 1: this "
+                "module has not derived a safe bound for a < 1")
     return None
 
 
@@ -7710,8 +7742,17 @@ def _resolve_arg_magnitude(node, memo: dict) -> tuple[float, float, bool, str | 
             magnitudes.append(t_log_num - t_log_den)
         if not magnitudes:
             return log_num, log_den, False, None
-        return max(magnitudes) + math.log10(len(magnitudes)), 0.0, True, None
+        return _log10_sum(magnitudes), 0.0, True, None
     return log_num, log_den, False, None
+
+
+def _log10_sum(log_terms: list[float]) -> float:
+    """Return `log10(sum(10**t for t in log_terms))` without overflow."""
+    peak = max(log_terms)
+    if not math.isfinite(peak):
+        return peak
+    scaled = math.fsum(10.0 ** (t - peak) for t in log_terms)
+    return peak + math.log10(scaled)
 
 
 def _exact_literal_log10(node) -> float | None:
@@ -8037,15 +8078,48 @@ def _resolved_table_aware_magnitude(node, memo: dict) -> tuple[float, float, boo
     # is refused at its numerator's 158 digits, though its value (9900) is over
     # the cap anyway. A reciprocal of anything else stays unresolved here.
     if isinstance(node, Mul):
-        numerator = Mul(*(factor for factor in node.args if not _is_table_reciprocal(factor)), evaluate=False)
-        n_log_num, n_log_den, n_resolved, n_violation = _resolve_arg_magnitude(numerator, memo)
-        if n_resolved and n_violation is None:
-            return n_log_num, n_log_den, True
+        mul_bound = _resolved_mul_table_magnitude(node, memo)
+        if mul_bound is not None:
+            return mul_bound
     elif isinstance(node, Add) or (isinstance(node, Pow) and node.exp.is_nonnegative):
         a_log_num, a_log_den, a_resolved, a_violation = _resolve_arg_magnitude(node, memo)
         if a_resolved and a_violation is None:
             return a_log_num, a_log_den, True
     return log_num, log_den, False
+
+
+def _resolved_mul_table_magnitude(
+    node, memo: dict, *, allow_unresolvable_den_over: float | None = None,
+) -> tuple[float, float, bool] | None:
+    """Resolve a `Mul` containing table calls and exact/table denominators."""
+    from sympy import Integer, Mul, Pow
+
+    num_factors, den_factors = [], []
+    for factor in node.args:
+        if isinstance(factor, Pow) and isinstance(factor.exp, Integer) and factor.exp.is_negative:
+            den_factors.append(factor)
+        else:
+            num_factors.append(factor)
+    numerator = Mul(*num_factors, evaluate=False) if num_factors else Integer(1)
+    n_log_num, n_log_den, n_resolved, n_violation = _resolve_arg_magnitude(numerator, memo)
+    if not n_resolved or n_violation is not None:
+        return None
+    net = n_log_num - n_log_den
+    for den in den_factors:
+        power = -int(den.exp)
+        exact = _resolve_exact_rational(den.base, memo)
+        if exact is not None and exact != 0:
+            net -= power * (math.log10(abs(int(exact.p))) - math.log10(abs(int(exact.q))))
+        elif _is_positive_table_integer(den.base):
+            if type(den.base).__name__ == "factorial" and int(den.base.args[0]) <= MAX_HEAVY_ARG:
+                net -= power * _lower_log10_factorial(int(den.base.args[0]))
+        elif allow_unresolvable_den_over is not None and not den.base.free_symbols:
+            if (n_log_num - n_log_den) > allow_unresolvable_den_over:
+                return max(0.0, n_log_num - n_log_den), 0.0, True
+            return None
+        else:
+            return None
+    return max(0.0, net), max(0.0, -net), True
 
 
 def _is_positive_table_integer(node) -> bool:
@@ -8812,7 +8886,7 @@ def reject_explosive(tree) -> str | None:
     either alone as sufficient. See `tests/test_bug_sweep.py`'s block
     for the assertion that the backstop actually holds for this shape.
     """
-    from sympy import Function, Integer, Pow, Rational
+    from sympy import Function, Integer, Mul, Pow, Rational
 
     # #326 (THE-1091): a SEPARATE pass, before the Pow-only walk below,
     # covers a numeric-only Integer/Mul/Add/Pow that the Pow-loop's own
@@ -9169,6 +9243,13 @@ def reject_explosive(tree) -> str | None:
                 # OTHER `_log10_num_den` call site in this same loop (the
                 # `sqrt`/`cbrt` base check, above) already switched to it.
                 exp_log_num, exp_log_den, exp_res = _resolved_table_aware_magnitude(exponent, memo)
+                if not exp_res and isinstance(exponent, Mul):
+                    fallback = _resolved_mul_table_magnitude(
+                        exponent, memo,
+                        allow_unresolvable_den_over=math.log10(MAX_SYMBOLIC_EXPONENT),
+                    )
+                    if fallback is not None:
+                        exp_log_num, exp_log_den, exp_res = fallback
                 if not exp_res:
                     continue  # inconclusive -- deferred to post-eval check if it folds
                 exp_magnitude = exp_log_num - exp_log_den
