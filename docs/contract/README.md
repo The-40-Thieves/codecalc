@@ -1055,6 +1055,10 @@ contract exposes exactly where rather than papering over it:
   signals. Both backends agree with EACH OTHER on the same OS; neither
   backend invents a cross-platform encoding the OS itself does not use. See
   "A program killed by a signal" below.
+- **Python subprocesses force UTF-8 stdio (`PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8`).**
+  Both backends set these unconditionally alongside `PYTHONUNBUFFERED=1` so
+  Windows sandboxed Python programs do not fail with `UnicodeEncodeError` on
+  non-ASCII output under a console code page (e.g. `cp1252`).
 
 ---
 

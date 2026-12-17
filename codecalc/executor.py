@@ -204,6 +204,10 @@ def _env(pythonpath: str | None = None, extra: dict[str, str] | None = None) -> 
         env = {k: v for k, v in os.environ.items() if k in _ENV_ALLOWLIST}
     env["PATH"] = registry.runtime_path()
     env["PYTHONUNBUFFERED"] = "1"
+    # Force UTF-8 stdio on Python subprocesses (Windows console code pages
+    # otherwise crash on non-ASCII writes via UnicodeEncodeError; THE-1012).
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     if pythonpath is not None:
         env["PYTHONPATH"] = pythonpath
     if extra:

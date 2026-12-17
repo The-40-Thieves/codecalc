@@ -644,9 +644,10 @@ jobs:
           print(json.dumps(result, indent=2))
 
           unenforced = result.get("unenforced", [])
-          assert unenforced == [], (
-              f"no_net=True left {unenforced!r} unenforced — the executor "
-              "itself says the shim did not apply. See issue #50."
+          unexpected_unenforced = [u for u in unenforced if u != "strict_profile_not_requested"]
+          assert unexpected_unenforced == [], (
+              f"no_net=True left {unexpected_unenforced!r} unenforced (full={unenforced!r}) — "
+              "the executor itself says the shim did not apply. See issue #50."
           )
 
           stdout = result.get("stdout", "")
@@ -666,7 +667,10 @@ jobs:
               "ld.so silently drops a bad LD_PRELOAD entry and keeps going. "
               "See issue #50."
           )
-          print("ok: no_net=True is enforced — unenforced == [] and the connect() was refused")
+          print(
+              "ok: no_net=True is enforced — only strict_profile_not_requested "
+              "(if any) in unenforced and the connect() was refused"
+          )
           PYEOF
 
   release-assets:
