@@ -59,6 +59,8 @@ jobs:
     # `import resource` and that module does not exist on Windows.
     name: tests (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONPATH: ${{ github.workspace }}
     strategy:
       fail-fast: false
       matrix:
@@ -605,6 +607,8 @@ jobs:
     # against the real binary.
     name: sandbox + security (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONPATH: ${{ github.workspace }}
     strategy:
       fail-fast: false
       matrix:

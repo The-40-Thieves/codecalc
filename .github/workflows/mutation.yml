@@ -48,6 +48,8 @@ jobs:
   plan:
     name: plan (generate mutants, deal them into shards)
     runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: ${{ github.workspace }}
     timeout-minutes: 60
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -94,6 +96,8 @@ jobs:
     name: shard ${{ matrix.shard }}
     needs: plan
     runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: ${{ github.workspace }}
     timeout-minutes: 330
     strategy:
       fail-fast: false
@@ -130,7 +134,7 @@ jobs:
           sudo systemd-run --scope --quiet --collect \
             -p MemoryMax=13G -p MemorySwapMax=0 -p OOMPolicy=continue \
             --uid="$(id -u)" --gid="$(id -g)" \
-            env "PATH=${PATH}" "HOME=${HOME}" \
+            env "PATH=${PATH}" "HOME=${HOME}" "PYTHONPATH=${PYTHONPATH}" \
             uv run --no-sync --no-build --with "mutmut==${MUTMUT_PIN}" --with "pytest==${PYTEST_PIN}" \
             mutmut run --max-children 3 "${names[@]}"
       - name: summarize this shard
