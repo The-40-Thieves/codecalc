@@ -109,13 +109,13 @@ if _ins_events:
           _ie["decision"] == "denied" and bool(_ie.get("reason")))
 
 
-# ── redaction: a configured secret never appears in the record ─────────────
-_SECRET = "tok_live_abc123DEF"  # noqa: S105 -- a FAKE secret, the fixture the redaction test redacts  # gitleaks:allow -- fake fixture for the redaction test
-_red_log = audit_module.AuditLog(_tmp / "red.log", clock=lambda: 0.0, secrets=(_SECRET,))
-_red_log.emit(audit_module.CLEANUP, run_id="r2", reason=f"leaked {_SECRET} oops")
+# ── redaction: a configured canary value never appears in the record ───────
+_CANARY = "tok_live_abc123DEF"  # gitleaks:allow -- fake fixture for the redaction test
+_red_log = audit_module.AuditLog(_tmp / "red.log", clock=lambda: 0.0, secrets=(_CANARY,))
+_red_log.emit(audit_module.CLEANUP, run_id="r2", reason=f"leaked {_CANARY} oops")
 _raw_red = (_tmp / "red.log").read_text(encoding="utf-8")
 check("a configured secret is redacted from the serialized line",
-      _SECRET not in _raw_red and "[REDACTED]" in _raw_red)
+      _CANARY not in _raw_red and "[REDACTED]" in _raw_red)
 
 
 # ── a disabled (path=None) sink is a safe no-op ────────────────────────────
