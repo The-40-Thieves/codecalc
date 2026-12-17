@@ -10,9 +10,9 @@ This project versions **two** things, and they are not the same number.
 | What | Where | Current |
 |---|---|---|
 | The **package** — the tool surface, the CLI, the Python API | `pyproject.toml`, `executor/Cargo.toml`, this file | see `version` in [`pyproject.toml`](pyproject.toml) — this cell is not re-typed on every release |
-| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.14.0` |
+| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.21.0` |
 
-The contract is at `1.14.0` and the package is at `0.x` because those claims are
+The contract is at `1.21.0` and the package is at `0.x` because those claims are
 genuinely different. The result contract has a published JSON Schema, a
 documented MAJOR/MINOR/PATCH policy, a twelve-month deprecation window, and a
 gate that fails if the schema drifts from the code — it is stable and says so.
@@ -34,6 +34,11 @@ behind it.
 ## [Unreleased]
 
 ### Changed
+
+- **CI coverage, Rust MSRV gate, language aliases & portability fixes (`codecalc/branch_reachability.py`, `codecalc/sessions.py`, `codecalc/setup.py`, `codecalc/registry.py`, `executor/src/main.rs`, `scripts/check_claims.py`, `.github/workflows/ci-python.yml`, `.github/workflows/ci-rust.yml`):**
+  - Wired all 11 previously unwired `tests/test_*.py` suites into `.github/workflows/ci-python.yml` and added a CI test-coverage gate in `scripts/check_claims.py`.
+  - Fixed Z3 `5.5` symbolic string witness extraction (`str.++` / `str.power`) in `codecalc/branch_reachability.py`, excluded worker `.tmp` internal directories from `session_snapshot` archiving on Windows in `codecalc/sessions.py`, and handled unencodable console glyphs cleanly in `codecalc/setup.py` on Windows `cp1252` terminals.
+  - Added a Rust MSRV (`1.97`) `cargo check --locked` matrix job to `.github/workflows/ci-rust.yml`, added `python3.13` / `python3.15` aliases in `codecalc/registry.py` and `executor/src/main.rs`, and synced `CHANGELOG.md`, `SECURITY.md`, `README.md`, and `ci-python.yml` docs.
 
 - **Major stack upgrades (`codecalc/parsing.py`, `codecalc/prefetch.py`, `codecalc/doctor.py`, `executor/Cargo.toml`, `docker/*.Dockerfile`, `.github/workflows/ci-python.yml`, `.github/workflows/release.yml`):**
   - Upgraded `tree-sitter-language-pack` to `>=2.2,<3` (`2.2.0` + `tree-sitter` `0.27.0`), migrating `parser_for()` and grammar cache discovery from removed top-level `get_parser()`/`cache_dir()` helpers to `Pack.default().parser()` and `Pack.default().cache_dir()`.

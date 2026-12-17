@@ -336,6 +336,33 @@ else:
         print(f"ok   CI-invoked scripts: README and the workflows agree on "
               f"{len(ci_scripts)} ({sorted(ci_scripts)})")
 
+# ── 4c. every test_*.py file is wired into CI or explicitly excluded ────────
+_workflow_no_comments = "\n".join(
+    line for line in _workflow_text.splitlines()
+    if not line.lstrip().startswith("#")
+)
+_ci_tests = set(re.findall(r"\btests/(test_[a-z0-9_]+\.py)\b", _workflow_no_comments))
+_CI_EXCLUDED_TESTS = {"test_smoke.py", "test_hybrid.py"}
+_all_test_names = {f.name for f in test_files}
+
+if len(_ci_tests) < 10:
+    fail(f"found only {len(_ci_tests)} test files in .github/workflows/*.yml — "
+         "the CI test extractor is broken")
+else:
+    _missing_excl = sorted(_CI_EXCLUDED_TESTS - _all_test_names)
+    _stale_excl = sorted(_CI_EXCLUDED_TESTS & _ci_tests)
+    _unwired = sorted(_all_test_names - _ci_tests - _CI_EXCLUDED_TESTS)
+    if _missing_excl:
+        fail(f"CI exclusion list names missing test file(s): {_missing_excl}")
+    if _stale_excl:
+        fail(f"CI exclusion list names test file(s) already wired in CI: {_stale_excl}")
+    if _unwired:
+        fail(f"{len(_unwired)} test file(s) are never invoked by CI and not in "
+             f"_CI_EXCLUDED_TESTS: {_unwired}")
+    if not (_missing_excl or _stale_excl or _unwired):
+        print(f"ok   CI test coverage: all {len(_all_test_names)} test files accounted "
+              f"for ({len(_ci_tests)} wired, {len(_CI_EXCLUDED_TESTS)} excluded)")
+
 # ── 5. env allowlist size ───────────────────────────────────────────────────
 AUDIT = (REPO / "AUDIT.md").read_text(encoding="utf-8")
 allow = executor_mod._ENV_ALLOWLIST

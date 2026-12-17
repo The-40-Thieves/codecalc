@@ -412,7 +412,7 @@ LANGUAGES: dict[str, dict] = {
 
 #: canonical name -> aliases
 ALIASES: dict[str, list[str]] = {
-    "python3": ["python", "py", "python3.14", "python3.12"],
+    "python3": ["python", "py", "python3.12", "python3.13", "python3.14", "python3.15"],
     "node": ["js", "javascript", "nodejs"],
     "typescript": ["ts"],
     "c++": ["cpp", "cxx"],

@@ -410,7 +410,7 @@ fn canonical(name: &str) -> Option<&'static Lang> {
         .iter()
         .find(|l| l.name == n)
         .or_else(|| match n.as_str() {
-            "python" | "py" | "python3.14" | "python3.12" => {
+            "python" | "py" | "python3.12" | "python3.13" | "python3.14" | "python3.15" => {
                 LANGS.iter().find(|l| l.name == "python3")
             }
             "js" | "javascript" | "nodejs" => LANGS.iter().find(|l| l.name == "node"),

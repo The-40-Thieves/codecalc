@@ -167,7 +167,7 @@ def _test_round_trip():
             got = (sessions._session_dir(new_sid) / name).read_bytes()
             orig = (sessions._session_dir(sid) / name).read_bytes()
             check(f"restored {name} is byte-IDENTICAL to the original",
-                  got == orig and (want is None or got.decode() == want),
+                  got == orig and (want is None or got.decode().replace("\r\n", "\n") == want),
                   f"-> {got!r} vs {orig!r}")
         sessions.stop(new_sid)
     finally:

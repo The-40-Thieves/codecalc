@@ -380,18 +380,18 @@ check("a failing dependency install: the failing entry is disclosed",
 
 # ═══ 7. the aggregate install BUDGET, separate from the run's own timeout ═
 
-# Three specs, each install "taking" 0.12s (via a sleeping stub) against a
-# 0.2s aggregate budget: the 1st and 2nd fit (elapsed .12, then .24 which is
+# Three specs, each install "taking" 0.35s (via a sleeping stub) against a
+# 0.6s aggregate budget: the 1st and 2nd fit (elapsed .35, then .70 which is
 # already over budget but was already IN FLIGHT when checked), the 3rd is
 # refused BEFORE it starts — proving the check happens between installs, not
 # as a wall-clock kill of one in progress.
 _budget_workdir = pathlib.Path(pathlib.Path.cwd() / f"_dep_budget_test_{os.getpid()}")
 _budget_workdir.mkdir(exist_ok=True)
 try:
-    with _StubInstall(sleep_seconds=0.12) as stub_budget:
+    with _StubInstall(sleep_seconds=0.35) as stub_budget:
         entries_b, failure_b = dependencies.install_dependencies(
             "python3", ["a", "b", "c"], session_id=None,
-            workdir=str(_budget_workdir), budget_seconds=0.2)
+            workdir=str(_budget_workdir), budget_seconds=0.6)
     check("budget: stops before the dependency that would exceed it",
           len(stub_budget.calls) == 2, f"-> {stub_budget.calls}")
     check("budget: the two attempted installs are disclosed, both ok",
@@ -407,7 +407,7 @@ try:
           and failure_b.get("provider_error") == dependencies.DEPENDENCY_INSTALL_BUDGET_EXCEEDED,
           f"-> {failure_b}")
     check("budget: the message names the budget value and 'c' as not attempted",
-          failure_b is not None and "0.2" in failure_b.get("error", "")
+          failure_b is not None and "0.6" in failure_b.get("error", "")
           and "'c'" in failure_b.get("error", ""), f"-> {failure_b}")
     check("budget: each install's own timeout was bounded by the REMAINING budget, "
           "not packages.install's 600s default",

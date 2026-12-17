@@ -106,6 +106,49 @@ jobs:
             exit 1
           }
 
+  msrv:
+    # Verify the rust-version MSRV declared in executor/Cargo.toml still compiles cleanly.
+    name: msrv (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: read declared MSRV
+        id: msrv
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^[[:space:]]*rust-version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' executor/Cargo.toml | head -n1)
+          [ -n "$v" ] || { echo "::error::no rust-version found in executor/Cargo.toml"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "declared MSRV: $v"
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
+        with:
+          workspaces: executor
+          key: msrv-${{ matrix.os }}-${{ steps.msrv.outputs.version }}
+      - name: cargo check at MSRV
+        working-directory: executor
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
+        run: |
+          set -euo pipefail
+          ver=$(rustc --version)
+          echo "$ver"
+          case "$ver" in
+            "rustc ${{ steps.msrv.outputs.version }}."*) ;;
+            *) echo "::error::expected rustc ${{ steps.msrv.outputs.version }}.x, got '$ver'"; exit 1 ;;
+          esac
+          cargo check --all-targets --all-features --locked
+
   contract:
     # The claim is that codecalc works on Linux, macOS and Windows. That claim is
     # only worth what it is tested against, so the contract runs on all three.

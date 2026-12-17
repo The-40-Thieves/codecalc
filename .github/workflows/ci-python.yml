@@ -129,7 +129,7 @@ jobs:
       #   the prefetch  makes a cold-cache fetch failure a named step failure with the real
       #                 exception, instead of assertions failing later for an unrelated-looking reason
       #
-      # Keyed on uv.lock: the cache path is version-scoped (.../v1.14.3/libs), so a pack bump both
+      # Keyed on uv.lock: the cache path is version-scoped (.../v2.2.0/libs), so a pack bump both
       # changes the key and writes to a new directory. Nothing to invalidate by hand.
       - name: resolve the grammar cache directory
         id: grammar-cache
@@ -502,6 +502,29 @@ jobs:
       # than in the sandbox job.
       - name: absent-input regressions
         run: uv run --no-sync --no-build python tests/test_absent_input_sweep.py
+      - name: wired unit & regression suites (bits/symbolic, reachability, confirmation, deps, matrix, mcpb, snapshot, setup, trace)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for suite in \
+            tests/test_bits_symbolic.py \
+            tests/test_branch_reachability.py \
+            tests/test_branch_reachability_differential.py \
+            tests/test_confirmation_gate.py \
+            tests/test_dependencies.py \
+            tests/test_matrix.py \
+            tests/test_mcpb_manifest.py \
+            tests/test_session_snapshot.py \
+            tests/test_setup.py \
+            tests/test_trace_execution.py
+          do
+            echo "=== $suite ==="
+            uv run --no-sync --no-build python "$suite"
+          done
+      # Spawns #!/bin/sh fake capability binaries and tests POSIX process-group reaping.
+      - name: no_net capability probe hardening (POSIX)
+        if: runner.os != 'Windows'
+        run: uv run --no-sync --no-build python tests/test_no_net_capability_probe.py
 
       # ── the BASE install, without the extras (#88) ───────────────────────
       #
