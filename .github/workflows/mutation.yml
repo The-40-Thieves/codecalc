@@ -55,9 +55,9 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: '0.12.1'
+          version: '0.13.17'
       - name: install the project (the mutated tests import codecalc)
         run: uv sync --locked --no-build --no-install-project --all-extras
       # `mutmut run` generates every mutant before it filters by name. A name that matches nothing
@@ -65,8 +65,8 @@ jobs:
       # the plan step's existence floor (shard.py plan refuses zero mutants) is the real check.
       - name: generate mutants
         env:
-          MUTMUT_PIN: '3.8.0'
-          PYTEST_PIN: '9.1.1'
+          MUTMUT_PIN: '3.10.0'
+          PYTEST_PIN: '9.2.0'
         run: |
           set -uo pipefail
           uv run --no-sync --no-build --with "mutmut==${MUTMUT_PIN}" --with "pytest==${PYTEST_PIN}" \
@@ -86,7 +86,7 @@ jobs:
             exit 1
           fi
           echo "matrix=$(python3 mutation/shard.py plan --results names.txt --shards "$SHARDS" --out shards)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutation-plan
           path: shards/
@@ -105,20 +105,20 @@ jobs:
         shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: '0.12.1'
+          version: '0.13.17'
       - name: install the project (the mutated tests import codecalc)
         run: uv sync --locked --no-build --no-install-project --all-extras
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mutation-plan
           path: shards/
       - name: run this shard's mutants
         env:
           SHARD: ${{ matrix.shard }}
-          MUTMUT_PIN: '3.8.0'
-          PYTEST_PIN: '9.1.1'
+          MUTMUT_PIN: '3.10.0'
+          PYTEST_PIN: '9.2.0'
         # Run 39733746346 lost 6 of 8 runners mid-shard (no failed step, empty logs, exit 143): a
         # mutant exhausted the 16 GB runner and took the runner agent down with it. The whole
         # mutmut tree now runs in a cgroup scope capped at 13 GiB, leaving ~3 GiB for the runner.
@@ -142,13 +142,13 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          uv run --no-sync --no-build --with "mutmut==3.8.0" mutmut results --all true > results.txt
+          uv run --no-sync --no-build --with "mutmut==3.10.0" mutmut results --all true > results.txt
           mkdir -p "shard-result/shard-${SHARD}"
           python3 mutation/shard.py summarize --shard "$SHARD" --names "shards/shard-${SHARD}.txt" \
             --results results.txt --out "shard-result/shard-${SHARD}/summary-${SHARD}.json"
           # mutmut's own per-file results (the *.meta files) travel with the summary.
           (cd mutants && find . -name '*.meta' -print0 | xargs -0 -r cp --parents -t "../shard-result/shard-${SHARD}/")
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutation-shard-${{ matrix.shard }}
           path: shard-result/
@@ -162,17 +162,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mutation-plan
           path: plan/
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: mutation-shard-*
           path: shards/
       - name: merge the shard results
         run: python3 mutation/shard.py report --plan plan --summaries shards --markdown "$GITHUB_STEP_SUMMARY" --merged mutation-merged.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: mutation-report
