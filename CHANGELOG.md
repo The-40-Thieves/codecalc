@@ -35,6 +35,10 @@ behind it.
 
 ### Security
 
+- **Bounded Windows symbolic evaluation and hardened complexity fallback (`codecalc/guarded.py`, `codecalc/_guarded_worker.py`, `codecalc/complexity.py`, GH #392, #395):**
+  - Added a persistent, allowlisted spawn worker (`codecalc._guarded_worker`) with Windows Job Object memory/kill-on-close limits and per-call CPU/wall-clock termination in `codecalc/guarded.py` so symbolic tools are killable on Windows too instead of running unbounded in-process.
+  - Hardened `codecalc/complexity.py` regex fallback (used only when tree-sitter cannot parse) to strip string literals and comments, ignore loop-named variables (`loop = 5`), collapse chained `.map/.filter/.reduce` pipelines, track brace nesting and nested comprehensions, detect mutual/lambda recursion, and disclose heuristic/unmeasured semantics in `analyze_complexity`.
+
 - **Resolved remaining CodeQL security & code-quality findings across runtime, scripts, and tests:**
   - `AuditLog._redact` (`codecalc/audit.py`) slices untainted text via `finditer` spans instead of regex `.sub()` so redaction no longer triggers clear-text storage taint propagation, and `serve-http` (`codecalc/server.py`) omits issuer strings from OAuth startup failure logs.
   - Resolved codebase-wide CodeQL Code Quality findings (removed dead globals/protocol ellipses/redundant imports, replaced `BaseException` catches with explicit `(Exception, SystemExit, KeyboardInterrupt)`, switched NaN/finiteness checks to `math.isnan`/`math.isfinite`, closed fuzzer directory fds cleanly, and documented intentional best-effort `except` handlers).

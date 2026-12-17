@@ -2252,7 +2252,7 @@ def matrix(rows: Annotated[list[list[int | float | str]], Field(description="Row
 @mcp.tool(group="analysis")
 def analyze_complexity(code: Annotated[str, Field(description="Source code snippet to analyze structurally for its asymptotic time complexity")],
                        language: Annotated[str, Field(description="Language `code` is written in; default 'python3'")] = "python3") -> dict[str, Any]:
-    """Estimate the asymptotic (Big-O) time complexity of a code snippet via structural analysis."""
+    """Estimate the asymptotic (Big-O) time complexity of a code snippet via static heuristic structural analysis (unmeasured; use benchmark for empirical runtime measurement)."""
     return complexity.analyze(code, language)
 
 

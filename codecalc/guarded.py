@@ -39,11 +39,19 @@ would be the failure this repository keeps correcting.
 
 from __future__ import annotations
 
+import atexit
+import contextlib
+import ctypes
+import ctypes.wintypes
 import json
 import os
+import queue
 import select
 import signal
+import subprocess  # nosec B404 -- spawns fixed internal codecalc._guarded_worker only
+import sys
 import threading
+from pathlib import Path
 from time import monotonic as _monotonic
 from time import sleep as _sleep
 
@@ -65,6 +73,262 @@ DEFAULT_WALL_SECONDS = 15
 #: A result is a small dict of strings. The cap is here so a child that decides
 #: to emit something enormous cannot make the parent hold it.
 _MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
+
+#: Allowlisted modules whose top-level worker helpers may execute in the
+#: persistent spawn worker when fork() is unavailable (e.g. Windows).
+_SPAWN_ALLOWED_MODULES = frozenset({"codecalc.logic", "codecalc.exact", "codecalc.linalg"})
+_SPAWN_LOCK = threading.Lock()
+_SPAWN_WORKER: _SpawnWorker | None = None
+_REPO_PARENT = str(Path(__file__).resolve().parents[1])
+
+_JOB_KILL_ON_CLOSE = 0x00002000
+_JOB_PROCESS_MEMORY = 0x00000100
+_JOB_EXTENDED_LIMIT_INFO = 9
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64), ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64), ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64), ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JobBasicLimit(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", ctypes.wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.wintypes.DWORD),
+        ("SchedulingClass", ctypes.wintypes.DWORD),
+    ]
+
+
+class _JobExtendedLimit(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobBasicLimit), ("IoInfo", _IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+def _win_kernel32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    k32.CreateJobObjectW.restype = ctypes.wintypes.HANDLE
+    k32.SetInformationJobObject.argtypes = [
+        ctypes.wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.wintypes.DWORD,
+    ]
+    k32.SetInformationJobObject.restype = ctypes.wintypes.BOOL
+    k32.AssignProcessToJobObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.HANDLE]
+    k32.AssignProcessToJobObject.restype = ctypes.wintypes.BOOL
+    k32.TerminateJobObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.UINT]
+    k32.TerminateJobObject.restype = ctypes.wintypes.BOOL
+    k32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+    k32.CloseHandle.restype = ctypes.wintypes.BOOL
+    k32.GetProcessTimes.argtypes = [
+        ctypes.wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    k32.GetProcessTimes.restype = ctypes.wintypes.BOOL
+    return k32
+
+
+def _create_windows_job(memory_mb: int) -> int | None:
+    if os.name != "nt":
+        return None
+    k32 = _win_kernel32()
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    info = _JobExtendedLimit()
+    flags = _JOB_KILL_ON_CLOSE
+    if memory_mb > 0:
+        flags |= _JOB_PROCESS_MEMORY
+        info.ProcessMemoryLimit = memory_mb * 1024 * 1024
+    info.BasicLimitInformation.LimitFlags = flags
+    if not k32.SetInformationJobObject(
+        job, _JOB_EXTENDED_LIMIT_INFO, ctypes.byref(info), ctypes.sizeof(info)
+    ):
+        k32.CloseHandle(job)
+        return None
+    return int(job)
+
+
+def _assign_windows_job(job: int | None, proc: subprocess.Popen) -> bool:
+    if os.name != "nt" or not job:
+        return False
+    return bool(_win_kernel32().AssignProcessToJobObject(job, int(proc._handle)))
+
+
+def _terminate_windows_job(job: int | None) -> None:
+    if os.name != "nt" or not job:
+        return
+    k32 = _win_kernel32()
+    k32.TerminateJobObject(job, 1)
+    k32.CloseHandle(job)
+
+
+def _windows_proc_cpu_seconds(proc: subprocess.Popen) -> float | None:
+    if os.name != "nt" or proc.poll() is not None:
+        return None
+    ct, et, kt, ut = (
+        ctypes.wintypes.FILETIME(), ctypes.wintypes.FILETIME(),
+        ctypes.wintypes.FILETIME(), ctypes.wintypes.FILETIME(),
+    )
+    if not _win_kernel32().GetProcessTimes(
+        int(proc._handle), ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)
+    ):
+        return None
+    k_ticks = (kt.dwHighDateTime << 32) | kt.dwLowDateTime
+    u_ticks = (ut.dwHighDateTime << 32) | ut.dwLowDateTime
+    return (k_ticks + u_ticks) / 10_000_000.0
+
+
+def _is_spawnable(fn) -> bool:
+    mod = getattr(fn, "__module__", "")
+    name = getattr(fn, "__name__", "")
+    if mod not in _SPAWN_ALLOWED_MODULES or not name or name.startswith("__"):
+        return False
+    return getattr(sys.modules.get(mod), name, None) is fn
+
+
+def _spawn_env() -> dict[str, str]:
+    env = dict(os.environ)
+    cur = env.get("PYTHONPATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p] if cur else []
+    if _REPO_PARENT not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([_REPO_PARENT, *parts])
+    return env
+
+
+class _SpawnWorker:
+    """Single warm subprocess worker with Job Object / process-group kill bounds."""
+
+    def __init__(self, memory_mb: int) -> None:
+        self.memory_mb = memory_mb
+        worker_env = _spawn_env()
+        argv = [sys.executable, "-m", "codecalc._guarded_worker"]
+        if os.name == "nt":
+            self.proc = subprocess.Popen(  # nosec B603  # nosemgrep
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                shell=False, env=worker_env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+        else:
+            self.proc = subprocess.Popen(  # nosec B603  # nosemgrep
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                shell=False, env=worker_env, start_new_session=True,
+            )
+        self.job = _create_windows_job(memory_mb)
+        _assign_windows_job(self.job, self.proc)
+        self._lines: queue.Queue[bytes] = queue.Queue()
+        self._reader = threading.Thread(target=self._drain_stdout, daemon=True)
+        self._reader.start()
+
+    def _drain_stdout(self) -> None:
+        if self.proc.stdout is None:
+            return
+        try:
+            with contextlib.suppress(Exception):
+                for line in self.proc.stdout:
+                    self._lines.put(line)
+        finally:
+            self._lines.put(b"")
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None and self.proc.stdin is not None
+
+    def kill(self) -> None:
+        _terminate_windows_job(self.job)
+        self.job = None
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+        for stream in (self.proc.stdin, self.proc.stdout):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+
+
+def _shutdown_spawn_worker() -> None:
+    global _SPAWN_WORKER
+    if _SPAWN_WORKER is not None:
+        _SPAWN_WORKER.kill()
+        _SPAWN_WORKER = None
+
+
+atexit.register(_shutdown_spawn_worker)
+
+
+def _get_spawn_worker(memory_mb: int) -> _SpawnWorker:
+    global _SPAWN_WORKER
+    if _SPAWN_WORKER is not None:
+        if _SPAWN_WORKER.alive() and _SPAWN_WORKER.memory_mb == memory_mb:
+            return _SPAWN_WORKER
+        _SPAWN_WORKER.kill()
+    _SPAWN_WORKER = _SpawnWorker(memory_mb)
+    return _SPAWN_WORKER
+
+
+def _run_spawned(fn, args: tuple, kwargs: dict, cpu_seconds: int,
+                 memory_mb: int, wall_seconds: int) -> dict:
+    """Run an allowlisted callable in the killable warm spawn worker."""
+    req = json.dumps({
+        "module": fn.__module__, "name": fn.__name__,
+        "args": list(args), "kwargs": kwargs,
+    }).encode("utf-8") + b"\n"
+    with _SPAWN_LOCK:
+        worker = _get_spawn_worker(memory_mb)
+        cpu_start = _windows_proc_cpu_seconds(worker.proc)
+        deadline = _monotonic() + wall_seconds
+        try:
+            if worker.proc.stdin is None:
+                raise OSError("worker stdin closed")
+            worker.proc.stdin.write(req)
+            worker.proc.stdin.flush()
+        except OSError:
+            _shutdown_spawn_worker()
+            return errors.error_result(errors.INTERNAL, "symbolic worker pipe closed unexpectedly")
+        return _await_spawn_reply(worker, cpu_start, deadline, cpu_seconds, memory_mb, wall_seconds)
+
+
+def _await_spawn_reply(worker: _SpawnWorker, cpu_start: float | None, deadline: float,
+                       cpu_seconds: int, memory_mb: int, wall_seconds: int) -> dict:
+    while True:
+        rem = deadline - _monotonic()
+        if rem <= 0:
+            _shutdown_spawn_worker()
+            return errors.error_result(
+                errors.TIMEOUT,
+                f"expression exceeded the {wall_seconds}s evaluation limit and was killed",
+            )
+        try:
+            line = worker._lines.get(timeout=min(0.05, rem))
+        except queue.Empty:
+            if cpu_start is not None and cpu_seconds > 0:
+                cur_cpu = _windows_proc_cpu_seconds(worker.proc)
+                if cur_cpu is not None and (cur_cpu - cpu_start) >= cpu_seconds:
+                    _shutdown_spawn_worker()
+                    return errors.error_result(
+                        errors.RESOURCE_EXHAUSTED,
+                        f"expression exceeded the {cpu_seconds}s CPU limit "
+                        f"(memory {memory_mb}MB) and was terminated",
+                    )
+            continue
+        if not line:
+            _shutdown_spawn_worker()
+            return errors.error_result(
+                errors.RESOURCE_EXHAUSTED,
+                "expression was terminated by a resource limit "
+                f"(CPU {cpu_seconds}s / memory {memory_mb}MB) before producing a result",
+            )
+        try:
+            return json.loads(line.decode("utf-8", "replace"))
+        except ValueError:
+            _shutdown_spawn_worker()
+            return errors.error_result(errors.INTERNAL, "the guarded evaluation returned no usable result")
 
 #: Reported when the platform cannot provide the bound, in the executor's own
 #: style: a caller reading this knows the guarantee was not applied.
@@ -152,8 +416,10 @@ def run_guarded(fn, *args, cpu_seconds: int = DEFAULT_CPU_SECONDS,
     something JSON-serialisable, which every tool result in this project is.
     """
     if not CAN_FORK:
-        # In-process, and SAYING SO. The screen in safe_expr still applies; what
-        # is missing is the ability to stop something it did not anticipate.
+        if _is_spawnable(fn):
+            return _run_spawned(fn, args, kwargs, cpu_seconds, memory_mb, wall_seconds)
+        # Non-spawnable callable on a platform without fork: run in-process
+        # and report it honestly in `unenforced`.
         try:
             return {"ok": True, "value": fn(*args, **kwargs),
                     "unenforced": [UNENFORCED_NO_FORK]}
