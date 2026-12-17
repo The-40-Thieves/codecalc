@@ -562,8 +562,10 @@ class SessionService:
         if max_bytes < 0:
             return {"ok": False, "error": "max_bytes must be non-negative"}
         try:
-            if not sessions._session_dir(session_id).is_dir():
+            workdir = sessions._session_dir(session_id)
+            if not workdir.is_dir():
                 return {"ok": False, "error": f"unknown session '{session_id}'"}
+            sessions._jail(workdir, path)
             resource = sessions.resource_read(session_id, path)
         except ValueError as exc:
             # #212: `_session_dir`/`_jail` (inside resource_read) REFUSE a
@@ -613,6 +615,7 @@ class SessionService:
             quota_refusal = sessions.quota_precheck(session_id, scan=scan_pre_install)
             if quota_refusal is not None:
                 return quota_refusal
+            sessions._jail(workdir, entry_file)
             resource = sessions.resource_read(session_id, entry_file)
         except ValueError as exc:
             return sessions._guard_error(exc)  # #212, see read_file's comment above
