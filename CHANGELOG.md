@@ -35,6 +35,14 @@ behind it.
 
 ### Security
 
+- **Hardened session workspace quotas, symlink error handling, and locking (`codecalc/sessions.py`, GH #396–#401):**
+  - `_prune_spill` now uses `Path.lstat()` inside a `try/except OSError` guard so dangling symlinks or raced-away entries in `.codecalc-spill/` no longer crash `execute()`.
+  - `write_file` catches `OSError` around `mkdir` / `_write_nofollow` and returns a coded `permission_denied` result on `ELOOP` (refusing symlinks) or `internal` otherwise instead of leaking raw exceptions.
+  - `resource_read` catches `ValueError` from `_session_dir` / `_jail` and returns `None` cleanly on malformed session IDs or traversal paths.
+  - `_snapshot_restore_new` evaluates per-session quota against a 0-byte new-session baseline rather than the origin session's usage, and `_snapshot_restore_replace` checks the replacement size and net global delta rather than double-counting the replaced workspace.
+  - `snapshot_save` and both `snapshot_restore` paths now hold `_disk_lock` across quota check and archive write/swap without nesting `_lock`.
+  - `_global_disk_usage` and `list_sessions` check `lstat()`/`stat.S_ISLNK` so symlinks directly under `SESSION_ROOT` are skipped rather than followed.
+
 - **Symbolic exponent cap (200) now runs on the evaluated `safe_parse` value as well as the deferred screen.**
   SymPy folds hidden constants (`(x+1)**(3125+0*x)`, `(x+1)**(3125+x**2/x**2-x**0)`,
   `3125+sqrt(x)**2-x`), constant calls (`re(3125)`, `3125*cos(0)`, `exp(0)*3125`),

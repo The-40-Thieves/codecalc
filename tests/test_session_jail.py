@@ -847,6 +847,114 @@ else:
          "`cargo build --release --manifest-path executor/Cargo.toml` or set "
          "CODECALC_EXEC_BIN before this module is imported")
 
+
+def _test_gh398_resource_read_value_error(root_path: pathlib.Path) -> None:
+    check("GH #398: resource_read bad session_id returns None",
+          sessions.resource_read("not valid !!", "x.txt") is None)
+    sid = sessions.start("bash")["session_id"]
+    try:
+        check("GH #398: resource_read escape path returns None",
+              sessions.resource_read(sid, "../escape.txt") is None)
+    finally:
+        sessions.SESSION_ROOT = root_path
+        sessions.stop(sid)
+
+
+def _test_gh397_write_file_oserror() -> None:
+    import errno
+    import unittest.mock as mock
+
+    sid = sessions.start("bash")["session_id"]
+    try:
+        with mock.patch.object(
+            sessions, "_write_nofollow",
+            side_effect=OSError(errno.ELOOP, "Too many levels of symbolic links"),
+        ):
+            r_eloop = sessions.write_file(sid, "link.txt", "abc")
+        check("GH #397: write_file ELOOP returns PERMISSION_DENIED error_result",
+              r_eloop.get("ok") is False
+              and r_eloop.get("code") == errors.PERMISSION_DENIED
+              and "symlink" in (r_eloop.get("error") or ""),
+              f"-> {r_eloop}")
+        with mock.patch.object(
+            sessions, "_write_nofollow",
+            side_effect=OSError(errno.EIO, "disk i/o error"),
+        ):
+            r_io = sessions.write_file(sid, "io.txt", "abc")
+        check("GH #397: write_file generic OSError returns INTERNAL error_result",
+              r_io.get("ok") is False and r_io.get("code") == errors.INTERNAL,
+              f"-> {r_io}")
+    finally:
+        sessions.stop(sid)
+
+
+def _test_gh396_prune_spill_dangling() -> None:
+    import unittest.mock as mock
+
+    sid = sessions.start("bash")["session_id"]
+    try:
+        d = sessions._session_dir(sid)
+        spill = sessions._spill_dir(d)
+        for idx in range(sessions._SPILL_RETENTION + 2):
+            (spill / f"good-{idx:02d}.bin").write_bytes(b"x")
+        bad_entry = spill / "dangling.bin"
+        if _can_symlink(d):
+            bad_entry.symlink_to(d / "does-not-exist")
+            sessions._prune_spill(d)
+            check("GH #396: _prune_spill survives dangling symlink", True)
+            return
+        bad_entry.write_bytes(b"ghost")
+        orig_lstat = pathlib.Path.lstat
+
+        def _flaky_lstat(self_path, *args, **kwargs):
+            if self_path.name == "dangling.bin":
+                raise FileNotFoundError("vanished")
+            return orig_lstat(self_path, *args, **kwargs)
+
+        with mock.patch.object(pathlib.Path, "lstat", _flaky_lstat):
+            sessions._prune_spill(d)
+        check("GH #396: _prune_spill survives vanished entry", True)
+    finally:
+        sessions.stop(sid)
+
+
+def _test_gh401_session_root_symlink_ignored(root_path: pathlib.Path) -> None:
+    outside = root_path / "_outside-tmp-check"
+    outside.mkdir()
+    (outside / "big.bin").write_bytes(b"x" * 4096)
+    inner = root_path / "inner-root"
+    inner.mkdir()
+    sessions.SESSION_ROOT = inner
+    sid2 = sessions.start("bash")["session_id"]
+    try:
+        if not _can_symlink(inner):
+            skip("GH #401: SESSION_ROOT symlink dir ignored",
+                 "this account lacks symlink privilege")
+            return
+        (inner / "symlinked-session").symlink_to(outside)
+        check("GH #401: _global_disk_usage ignores SESSION_ROOT symlink dir",
+              sessions._global_disk_usage() == 0,
+              f"-> {sessions._global_disk_usage()}")
+        listed_ids = {s["session_id"] for s in sessions.list_sessions()["sessions"]}
+        check("GH #401: list_sessions ignores SESSION_ROOT symlink dir",
+              "symlinked-session" not in listed_ids, f"-> {listed_ids}")
+    finally:
+        sessions.stop(sid2)
+        sessions.SESSION_ROOT = root_path
+
+
+with tempfile.TemporaryDirectory(prefix="codecalc-audit-reg-") as _audit_root:
+    _old_audit_root = sessions.SESSION_ROOT
+    _resolved_audit_root = pathlib.Path(_audit_root).resolve()
+    sessions.SESSION_ROOT = _resolved_audit_root
+    try:
+        _test_gh398_resource_read_value_error(_resolved_audit_root)
+        _test_gh397_write_file_oserror()
+        _test_gh396_prune_spill_dangling()
+        _test_gh401_session_root_symlink_ignored(_resolved_audit_root)
+    finally:
+        sessions.SESSION_ROOT = _old_audit_root
+
 print(f"\n=== {len(FAILS)} FAILURES, {len(SKIPS)} skipped ===" if FAILS else
       f"\n=== ALL SESSION-JAIL TESTS PASS ({len(SKIPS)} skipped) ===")
 sys.exit(1 if FAILS else 0)
