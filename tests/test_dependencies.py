@@ -151,12 +151,12 @@ check("resolve(): a block with NO opt-in is refused by default",
       and block_only_implicit is True,
       f"-> specs={block_only_specs} err={block_only_err} implicit={block_only_implicit}")
 
-optin_specs, optin_err, optin_implicit = dependencies.resolve(
+opt_in_specs, opt_in_err, opt_in_implicit = dependencies.resolve(
     "python3", VALID_BLOCK, None, allow_implicit_dependencies=True)
 check("resolve(): a block with allow_implicit_dependencies=True IS accepted and marked implicit",
-      optin_specs == ["requests==2.31.0", "rich"] and optin_err is None
-      and optin_implicit is True,
-      f"-> specs={optin_specs} err={optin_err} implicit={optin_implicit}")
+      opt_in_specs == ["requests==2.31.0", "rich"] and opt_in_err is None
+      and opt_in_implicit is True,
+      f"-> specs={opt_in_specs} err={opt_in_err} implicit={opt_in_implicit}")
 
 block_and_explicit_specs, _, block_and_explicit_implicit = dependencies.resolve(
     "python3", VALID_BLOCK, ["numpy"])
