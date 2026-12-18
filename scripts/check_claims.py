@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import re
 import sys
 import tomllib
@@ -108,6 +109,14 @@ else:
              f"{actual_langs} (excluding alias entries {sorted(ALIAS_ENTRIES)})")
     else:
         print(f"ok   languages: README and registry agree on {actual_langs}")
+
+# The website consumes hub.json from the same revision as the README.
+hub = json.loads((REPO / "hub.json").read_text(encoding="utf-8"))
+for field, text in (("tagline", hub["tagline"]), ("claim", hub["claim"]["text"])):
+    tools = re.findall(r"(\d+) MCP tools", text)
+    languages = re.findall(r"(\d+) (?:languages|language runtimes)", text)
+    if tools != [str(actual_tools)] or languages != [str(actual_langs)]:
+        fail(f"hub.json {field} must reflect {actual_tools} MCP tools and {actual_langs} languages")
 
 # ── 2b. server.py's OWN instructions string (GH #213) ──────────────
 # The MCP `instructions=` field is metadata every client sees on connect,
