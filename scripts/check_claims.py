@@ -111,12 +111,20 @@ else:
         print(f"ok   languages: README and registry agree on {actual_langs}")
 
 # The website consumes hub.json from the same revision as the README.
-hub = json.loads((REPO / "hub.json").read_text(encoding="utf-8"))
-for field, text in (("tagline", hub["tagline"]), ("claim", hub["claim"]["text"])):
-    tools = re.findall(r"(\d+) MCP tools", text)
-    languages = re.findall(r"(\d+) (?:languages|language runtimes)", text)
-    if tools != [str(actual_tools)] or languages != [str(actual_langs)]:
-        fail(f"hub.json {field} must reflect {actual_tools} MCP tools and {actual_langs} languages")
+try:
+    hub = json.loads((REPO / "hub.json").read_text(encoding="utf-8"))
+    catalog_fields = {"tagline": hub["tagline"], "claim": hub["claim"]["text"]}
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    fail(f"cannot read hub.json tagline and claim.text: {exc}")
+else:
+    for field, text in catalog_fields.items():
+        if not isinstance(text, str):
+            fail(f"hub.json {field} must be a string")
+            continue
+        tools = set(re.findall(r"(\d+)\s+MCP tools\b", text))
+        languages = set(re.findall(r"(\d+)\s+(?:languages|language runtimes)\b", text))
+        if tools != {str(actual_tools)} or languages != {str(actual_langs)}:
+            fail(f"hub.json {field} must reflect {actual_tools} MCP tools and {actual_langs} languages")
 
 # ── 2b. server.py's OWN instructions string (GH #213) ──────────────
 # The MCP `instructions=` field is metadata every client sees on connect,
