@@ -53,6 +53,7 @@ if [[ "$tip" == "$main" ]]; then
   query='mutation($input: CreateCommitOnBranchInput!) {
     createCommitOnBranch(input: $input) { commit { oid } }
   }'
+  # FileAddition.contents is a Base64String. GitHub decodes it before storage.
   tip=$(base64 -w 0 "$file" |
     jq -Rs --arg query "$query" --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" \
       --arg main "$main" --arg file "$file" --arg title "$title" --arg body "$body" '
@@ -69,14 +70,14 @@ fi
 # maintainer's edits or link to an unverified or unrelated branch.
 blob=$(git hash-object --no-filters "$file")
 gh api "$api/compare/$main...$tip" |
-  jq -e --arg tip "$tip" --arg file "$file" --arg blob "$blob" --arg trailer "$trailer" '
+  jq -e --arg main "$main" --arg tip "$tip" --arg file "$file" --arg blob "$blob" --arg trailer "$trailer" '
     .ahead_by == 1 and (.commits | length) == 1 and
-    (.commits[0] | .sha == $tip and (.parents | length) == 1 and
+    (.commits[0] | .sha == $tip and (.parents | length) == 1 and .parents[0].sha == $main and
       .author.login == "github-actions[bot]" and .commit.verification.verified == true and
       (.commit.message | split("\n") | map(select(length > 0)) | last) == $trailer) and
     (.files | length) == 1 and
     (.files[0] | .filename == $file and .status == "modified" and .sha == $blob)
-  ' >/dev/null || { echo "::error::Review branch differs or is unsigned. Inspect $branch."; exit 1; }
+  ' >/dev/null || { echo "::error::Review branch is stale, differs or is unsigned. Inspect $branch."; exit 1; }
 [[ $(gh api "$api/git/ref/heads/$branch" --jq .object.sha) == "$tip" ]]
 [[ $(gh api "$api/git/ref/heads/main" --jq .object.sha) == "$main" ]]
 url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch?expand=1"

@@ -813,7 +813,8 @@ pinned by `@sha256:` digest on the execution path. That image is published to
 GHCR (`ghcr.io/the-40-thieves/codecalc-exec`, multi-arch amd64+arm64) by the
 `publish-executor-image` workflow, which an operator dispatches
 on `main`. Use the run summary to open a PR for the signed digest update.
-Check the image digest, DCO and CLA results before merging. After merge,
+A retry only reuses a signed branch based on the current main with the
+expected digest change. Check the image digest, DCO and CLA results before merging. After merge,
 `published_strict_image()` reads the new pin from `docker/executor-image.lock`. If the
 lock file is ever absent or unpinned, the execution path **fails closed** — it
 never falls back to the mutable local diagnostic tag (`codecalc-exec:strict`),
