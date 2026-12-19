@@ -13,15 +13,9 @@ name: publish-executor-image
 #      buildx), so the same image runs on x86_64 and ARM64 strict hosts;
 #   2. pushes it to ghcr.io/the-40-thieves/codecalc-exec (lowercase org, GHCR)
 #      authenticated with the built-in GITHUB_TOKEN — NO external secret;
-#   3. captures the IMMUTABLE index digest build-push-action reports, and commits
-#      ghcr.io/the-40-thieves/codecalc-exec@sha256:<digest> into the committed
-#      lock file docker/executor-image.lock, pushing it back to the branch.
-#
-# After the first dispatch the repo HOLDS the real published digest, and
-# published_strict_image() resolves it for the execution path. Committing the
-# digest from CI (rather than opening a PR) is the simpler robust option: the
-# digest is a machine fact with one correct value, there is nothing to review in
-# it, and the DCO sign-off + a named commit keep it auditable.
+#   3. prepares a signed, digest-specific review branch for docker/executor-image.lock.
+#      A maintainer opens the pull request from the run summary. Only a reviewed
+#      merge changes the default digest read by published_strict_image().
 #
 # The REAL multi-arch push only ever happens on an operator workflow_dispatch —
 # there is no push/PR trigger, so it cannot fire from ordinary CI.
@@ -38,7 +32,7 @@ on:
         default: strict
 
 permissions:
-  contents: write   # commit the pinned digest back to the branch
+  contents: write   # create the signed digest review branch
   packages: write   # push the image to GHCR
 
 concurrency:
@@ -49,7 +43,8 @@ concurrency:
 
 jobs:
   publish:
-    name: build+push multi-arch, then pin the digest
+    if: github.ref == 'refs/heads/main'
+    name: build and publish multi-arch, then prepare digest review
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,50 +79,8 @@ jobs:
           provenance: true
           sbom: true
 
-      # The whole point of the workflow: turn the ephemeral push into a durable,
-      # committed digest the execution path can pin. build-push-action's `digest`
-      # output is the IMMUTABLE index digest of the multi-arch manifest.
-      - name: pin the published digest into the committed lock
+      - name: Prepare the signed executor lock review
         env:
+          GH_TOKEN: ${{ github.token }}
           DIGEST: ${{ steps.build.outputs.digest }}
-          # Via env, never interpolated into the shell — an operator-supplied tag
-          # must not be able to break out of the commit-message string.
-          TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          # FLOOR: a build that pushed nothing (or an action change that stopped
-          # emitting `digest`) must fail here, not commit an empty ref.
-          if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "::error::build-push-action returned no sha256 digest (got '$DIGEST')"
-            exit 1
-          fi
-          ref="ghcr.io/the-40-thieves/codecalc-exec@${DIGEST}"
-          echo "pinning $ref"
-          lock=docker/executor-image.lock
-          # Keep the committed comment header; replace whatever content line
-          # (placeholder or a previous digest) followed it. Same file the code's
-          # published_strict_image() reads.
-          {
-            grep '^#' "$lock" || true
-            echo ""
-            echo "$ref"
-          } > "$lock.new"
-          mv "$lock.new" "$lock"
-          echo "--- $lock ---"
-          cat "$lock"
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$lock"
-          if git diff --cached --quiet; then
-            echo "digest unchanged — nothing to commit"
-            exit 0
-          fi
-          # -s: DCO sign-off, required by the dco workflow on every non-merge commit.
-          git commit -s -m "ci: pin published strict executor image digest
-
-          ${ref}
-
-          Published to GHCR by the publish-executor-image workflow
-          (run ${GITHUB_RUN_ID}, tag '${TAG}')."
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+        run: bash scripts/prepare-executor-review.sh
