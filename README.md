@@ -812,9 +812,10 @@ and an explicitly registered gVisor `runsc` runtime. Its executor image must be
 pinned by `@sha256:` digest on the execution path. That image is published to
 GHCR (`ghcr.io/the-40-thieves/codecalc-exec`, multi-arch amd64+arm64) by the
 `publish-executor-image` workflow, which an operator dispatches
-(`workflow_dispatch`); the workflow commits the immutable digest into
-`docker/executor-image.lock`, which is pinned and committed in this repository,
-and `published_strict_image()` resolves it as the production default. If the
+on `main`. Use the run summary to open a PR for the signed digest update.
+A retry only reuses a signed branch based on the current main with the
+expected digest change. Check the image digest, DCO and CLA results before merging. After merge,
+`published_strict_image()` reads the new pin from `docker/executor-image.lock`. If the
 lock file is ever absent or unpinned, the execution path **fails closed** — it
 never falls back to the mutable local diagnostic tag (`codecalc-exec:strict`),
 which `doctor` and the conformance suite keep using. The default `systrap` platform works without KVM, so the same
