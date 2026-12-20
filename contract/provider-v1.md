@@ -286,7 +286,14 @@ by the `publish-executor-image` workflow. One operator `workflow_dispatch`:
    (lowercase org, GHCR), authenticated with the built-in `GITHUB_TOKEN` and
    `packages: write` — no external secret; and
 2. commits the immutable index digest into `docker/executor-image.lock` as
-   `ghcr.io/the-40-thieves/codecalc-exec@sha256:<digest>`, pushed back to the branch.
+   `ghcr.io/the-40-thieves/codecalc-exec@sha256:<digest>` on a review branch.
+   GitHub signs the bot commit. The workflow checks the signature, the bot's
+   DCO trailer and the one-file diff before linking to the branch.
+
+Dispatch on `main`. Open the PR from the run summary, compare the digest to
+the build output and wait for all required checks. The default pin changes
+only after merge. An unchanged digest needs no PR. A retry for the same
+digest reuses a matching branch. Inspect conflicting edits before retrying.
 
 `published_strict_image()` reads that lock as the production default;
 `strict_execution_config()` builds the `GVisorConfig` from it. When the lock holds
@@ -297,9 +304,7 @@ mutable local tag. `GVisorConfig` still refuses a mutable reference outright.
 `strict_image()` keeps the local `codecalc-exec:strict` tag for DIAGNOSTICS
 (`doctor`, `check_prerequisites`, the startup canary), which do not require a digest.
 
-What still requires the operator: the **first `workflow_dispatch`** — the real
-multi-arch push and the first committed digest happen only then (there is no
-push/PR trigger), and until it runs the production execution path is fail-closed.
+Publication requires a manual dispatch. A pull request or push cannot publish an image.
 
 RESIDUALS, stated plainly:
 
