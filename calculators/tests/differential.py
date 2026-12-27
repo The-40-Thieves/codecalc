@@ -1,0 +1,932 @@
+#!/usr/bin/env python3
+"""Runs the same inputs through the Python calculators and the Rust ones.
+
+    python3 calculators/tests/differential.py                # native build
+    python3 calculators/tests/differential.py --wasm FILE    # browser build
+
+Needs cargo and Python 3.13, and none of codecalc's dependencies: the Python
+calculators import SymPy only for tools this crate does not have.
+
+The whole result is compared, field by field: values, `exact`, `approximated`,
+`note`, `rounding`, `code`, `remedy` and `code_inferred`. Three kinds of
+difference are counted and allowed, and nothing else is:
+
+* wording that CPython owns and changes between versions (its syntax errors);
+* the last digits of a function that has no exact answer (sin, exp, gamma);
+* the entries of KNOWN below, each with examples that pin BOTH sides, so that a
+  fix on the Python side fails here too and the entry has to go.
+
+This file is not under the repository's `tests/`, because it needs a Rust build
+and that suite does not.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import collections
+import json
+import math
+import multiprocessing
+import random
+import re
+import signal
+import string
+import struct
+import subprocess
+import sys
+import warnings
+from fractions import Fraction
+from pathlib import Path
+
+CRATE = Path(__file__).resolve().parents[1]
+REPO = CRATE.parent
+sys.path.insert(0, str(REPO))
+sys.dont_write_bytecode = True
+
+from codecalc import errors, exact, logic, safe_expr  # noqa: E402
+
+DIGIT_LIMIT = "Exceeds the limit (4300 digits)"
+
+# ───────────────────────────── the Python side ─────────────────────────────
+
+
+def _load_bits():
+    """`bits` lives in server.py, which imports the MCP SDK. Its three
+    definitions are taken out of the file and run as they are."""
+    tree = ast.parse((REPO / "codecalc" / "server.py").read_text(encoding="utf-8"))
+    names = {"_mode_dispatch_error", "_BITS_MODE_PARAMS", "bits"}
+    picked = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in names:
+            node.decorator_list = []
+            for arg in node.args.args:
+                arg.annotation = None
+            node.returns = None
+            picked.append(node)
+        elif isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in names:
+            picked.append(node)
+    if len(picked) != len(names):
+        sys.exit("server.py no longer has the shape this expects")
+    scope = {"errors": errors, "exact": exact}
+    exec(compile(ast.Module(picked, []), "server.py", "exec"), scope)
+    return scope["bits"]
+
+
+PYTHON = {
+    "bits": _load_bits(),
+    # Below the guard: the guard forks a child per call. `--guarded` goes
+    # through it for a sample.
+    "calc_exact": exact._eval_exact,
+    "calc_stats": exact.stats,
+    "collision_probability": exact.collision_prob,
+    "compare_threshold": None,  # set below
+    "data_sizes": exact.data_sizes,
+    "epoch_time": exact.epoch_time,
+    "float_repr": exact.float_repr,
+    "human_duration": exact.human_duration,
+    "percent_change": exact.percent_change,
+    "percentage": exact.percentage,
+    "percentiles": exact.percentiles,
+    "radix_convert": exact.radix_convert,
+    "truth_table": logic.truth_table,
+}
+
+
+def _compare_threshold(a, op, b):
+    guarded, exact.eval_exact = exact.eval_exact, exact._eval_exact
+    try:
+        return exact.compare_threshold(a, op, b)
+    finally:
+        exact.eval_exact = guarded
+
+
+PYTHON["compare_threshold"] = _compare_threshold
+
+
+class Hang(BaseException):
+    pass
+
+
+def _on_alarm(*_):
+    raise Hang
+
+
+def finite(value):
+    """Whether every float in a result has a JSON spelling."""
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        return all(map(finite, value.values()))
+    if isinstance(value, list):
+        return all(map(finite, value))
+    return True
+
+
+def astronomical(text):
+    found = re.search(r"[eE][+-]?(\d{6,})\s*$", text)
+    return found is not None and Fraction(text[: found.start()] or "0") != 0
+
+
+def run_python(case):
+    """The result, or `{"raised": ...}` for a call that has none."""
+    tool, args = case
+    if tool == "percentage" and any(map(astronomical, args.values())):
+        # Building 10**999999999 is one C call that no signal interrupts.
+        return {"raised": "Hang", "text": "not run"}
+    signal.signal(signal.SIGALRM, _on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, 1)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = errors.ensure_code(PYTHON[tool](**args))
+        json.dumps(result)  # an int over 4300 digits fails here
+        return result
+    except Hang:
+        return {"raised": "Hang"}
+    except Exception as exc:  # what the server would leak to the caller
+        return {"raised": type(exc).__name__, "text": str(exc)}
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+# ────────────────────────────── the Rust side ──────────────────────────────
+
+
+def wire(value):
+    """An argument as the crate takes it: strings for what JSON cannot say."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return repr(value)
+    if isinstance(value, list):
+        return [wire(v) for v in value]
+    return value
+
+
+def run_rust(command, cases):
+    lines = [
+        json.dumps({"tool": t, "args": {k: wire(v) for k, v in a.items()}}) for t, a in cases
+    ]
+    done = subprocess.run(
+        command, input="\n".join(lines) + "\n", capture_output=True, text=True, encoding="utf-8"
+    )
+    out = done.stdout.split("\n")[:-1]
+    if done.returncode or len(out) != len(cases):
+        at = cases[len(out)] if len(out) < len(cases) else None
+        sys.exit(f"the Rust side stopped after {len(out)} answers, at {at!r}\n{done.stderr[-2000:]}")
+    limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0)  # Rust prints integers that Python would not
+    try:
+        return [json.loads(line) for line in out]
+    finally:
+        sys.set_int_max_str_digits(limit)
+
+
+# ───────────────────────────────── comparing ────────────────────────────────
+
+
+def same(a, b):
+    """Equality that tells 1 from 1.0 and true, and -0.0 from 0.0."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(same, a, b))
+    if isinstance(a, float):
+        return struct.pack(">d", a) == struct.pack(">d", b)
+    return a == b
+
+
+#: Messages written by CPython. Both sides must still agree on every other
+#: field, and on codecalc's own words in front.
+CPYTHON_TEXT = ("parse error: ", "expression could not be tokenised: ", "left: ")
+
+
+def cpython_wording(tool, py, rs):
+    if tool not in ("calc_exact", "compare_threshold") or py.get("ok") is not False:
+        return False
+    if rs.get("ok") is not False:
+        return False
+    a, b = dict(py), dict(rs)
+    ma, mb = a.pop("error", ""), b.pop("error", "")
+    prefix = next((p for p in CPYTHON_TEXT if ma.startswith(p) and mb.startswith(p)), None)
+    if prefix == "left: ":
+        # A failed side is quoted inside compare_threshold's own message, and
+        # its code is inferred from the text.
+        return any(p in ma and p in mb for p in CPYTHON_TEXT[:2])
+    return prefix is not None and same(a, b)
+
+
+def number(text):
+    try:
+        return Fraction(text)
+    except (ValueError, ZeroDivisionError, TypeError):
+        return None
+
+
+def ulps(x, y):
+    return abs(x - y) / math.ulp(max(abs(x), abs(y), 5e-324))
+
+
+#: Functions that Python takes from the platform's libm and this crate from
+#: pxfm. Everything else has to match to the last digit.
+LIBM = {
+    "**", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "cos", "cosh",
+    "erf", "erfc", "exp", "exp2", "expm1", "gamma", "lgamma", "log", "log10", "log1p", "log2",
+    "pow", "sin", "sinh", "tan", "tanh",
+}  # fmt: skip
+
+
+#: For one function of literals. The most seen is 16, next to a zero of lgamma.
+MAX_ULPS = 64
+ONE_CALL = re.compile(r"[-\s]*\w+\([^()]*\)\s*")
+
+FRACTION = re.compile(r"-?\d+(?:/\d+)?")
+
+
+def quoted_digits(args, py, rs):
+    """Two refusals that differ only in a rounded number they quote."""
+    a, b = py["error"], rs["error"]
+    if not any(f in text for f in LIBM for text in args.values()):
+        return None
+    if FRACTION.sub("#", a) != FRACTION.sub("#", b) or py["code"] != rs["code"]:
+        return None
+    pairs = zip(FRACTION.findall(a), FRACTION.findall(b), strict=True)
+    return max(ulps(float(Fraction(x)), float(Fraction(y))) for x, y in pairs)
+
+
+def last_digits(tool, args, py, rs):
+    """The size of a rounding difference in ulps, or None if it is not one."""
+    if py.keys() != rs.keys() or py["ok"] != rs["ok"]:
+        return None
+    if not py["ok"]:
+        return quoted_digits(args, py, rs)
+    if tool == "collision_probability":
+        rest = [k for k in py if k not in ("probability", "percent")]
+        if not all(same(py[k], rs[k]) for k in rest):
+            return None
+        return ulps(py["probability"], rs["probability"])
+    if tool == "calc_exact" and LIBM.intersection(py.get("approximated", ())):
+        rest = [k for k in py if k not in ("value", "approx", "differs_from_decimal")]
+    elif tool == "compare_threshold" and any(f in args["a"] + args["b"] for f in LIBM):
+        rest = ["op"]
+    else:
+        return None
+    if not all(same(py[k], rs[k]) for k in rest):
+        return None
+    worst = 0
+    for key in ("value", "a", "b"):
+        if key in py:
+            x, y = number(py[key]), number(rs[key])
+            if x is None or y is None:
+                return None
+            worst = max(worst, ulps(float(x), float(y)))
+    return worst
+
+
+def agree(tool, args, py, rs):
+    """The kind of agreement between two results, or None."""
+    if "raised" in py:
+        return None
+    if same(py, rs):
+        return "identical"
+    if cpython_wording(tool, py, rs):
+        return "CPython wording"
+    size = last_digits(tool, args, py, rs)
+    if size is None:
+        return None
+    # Around one, `%` or a subtraction can turn a last digit into any digit.
+    around = tool == "compare_threshold" or not ONE_CALL.fullmatch(args.get("expr", "f()"))
+    return "last digits" if around or size <= MAX_ULPS else None
+
+
+# ───────────────────────────── known differences ───────────────────────────
+
+
+def raised(py, *kinds):
+    return py.get("raised") in kinds
+
+
+def refused(result, code):
+    return result.get("ok") is False and result.get("code") == code
+
+
+def floor_division_broke(py):
+    said = str(py.get("error", py.get("text")))
+    return "got int" in said or "'int'" in said or "must be numeric" in said or py.get("type") == "int"
+
+
+def repaired(tool, args):
+    """The same call with `//` giving a rational, like every other operator."""
+    broken = exact._BIN[ast.FloorDiv]
+    exact._BIN[ast.FloorDiv] = lambda a, b: Fraction(broken(a, b))
+    try:
+        return run_python((tool, args))
+    finally:
+        exact._BIN[ast.FloorDiv] = broken
+
+
+def matches_repaired(tool, args, rs):
+    fixed = repaired(tool, args)
+    others = (known for known in KNOWN[1:] if known.test(tool, args, fixed, rs))
+    return agree(tool, args, fixed, rs) or next(others, None)
+
+
+def nulled(value):
+    """A result with null for every float JSON cannot write."""
+    if isinstance(value, dict):
+        return {k: nulled(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [nulled(v) for v in value]
+    return value if not isinstance(value, float) or math.isfinite(value) else None
+
+
+Known = collections.namedtuple("Known", "name test examples")
+
+#: name, a test for `(tool, args, python, rust)`, and examples that must differ
+#: in exactly that way.
+KNOWN = [
+    Known(
+        "Python's // breaks the next operator; Rust gives what a repaired // gives",
+        lambda t, a, py, rs: t in ("calc_exact", "compare_threshold")
+        and "//" in "".join(a.values())
+        and floor_division_broke(py)
+        and matches_repaired(t, a, rs),
+        [
+            ("calc_exact", {"expr": "7//2"}),
+            ("calc_exact", {"expr": "7//2 + 1"}),
+            ("calc_exact", {"expr": "-(7//2)"}),
+        ],
+    ),
+    Known(
+        "Python raises on a number too long to print; Rust refuses it",
+        lambda t, a, py, rs: t in ("percentage", "compare_threshold")
+        and raised(py, "ValueError")
+        and DIGIT_LIMIT in py["text"]
+        and refused(rs, "resource_exhausted"),
+        [
+            ("percentage", {"part": "1e5000", "total": "1"}),
+            ("compare_threshold", {"a": "1/25", "op": ">", "b": "-10**4299"}),
+        ],
+    ),
+    Known(
+        "Rust's work limit stops a calculation that Python may finish in its ten seconds",
+        lambda t, a, py, rs: t in ("calc_exact", "compare_threshold")
+        and "exceeded the work limit" in str(rs.get("error")),
+        [("calc_exact", {"expr": "factorial(2**20) % 7"})],
+    ),
+    Known(
+        "Python takes over a second, or never ends; Rust refuses, or answers at once",
+        lambda t, a, py, rs: raised(py, "Hang"),
+        [
+            ("percentage", {"part": "1e999999999", "total": "1"}),
+            ("calc_exact", {"expr": "round(0, 10**9)"}),
+        ],
+    ),
+    Known(
+        "Python returns inf, which is not JSON; Rust returns null",
+        lambda t, a, py, rs: t in ("percentage", "percentiles", "calc_stats", "float_repr")
+        and not finite(py)
+        and same(nulled(py), {k: v for k, v in rs.items() if k in py}),
+        [
+            ("percentage", {"part": "1e310", "total": "1"}),
+            ("percentiles", {"nums": [1e308, -1e308]}),
+            ("calc_stats", {"nums": [1e300, -1e300, 1e-10]}),
+            ("float_repr", {"x": 1.7976931348623157e308}),
+        ],
+    ),
+    Known(
+        "Python raises OverflowError; Rust refuses, or answers if the answer fits",
+        lambda t, a, py, rs: t in ("calc_stats", "data_sizes", "collision_probability")
+        and raised(py, "OverflowError")
+        and (refused(rs, "resource_exhausted") or rs.get("ok")),
+        [
+            ("calc_stats", {"nums": [1e308, 1e308]}),
+            ("calc_stats", {"nums": [1e308, 1e308, -1e308]}),
+            ("data_sizes", {"n": 10**320}),
+            ("collision_probability", {"items": 2, "bits": 1024}),
+        ],
+    ),
+    Known(
+        "Python rounds a 1023-bit collision chance down to 0; Rust gives it",
+        lambda t, a, py, rs: t == "collision_probability"
+        and a["bits"] == 1023
+        and py.get("probability") == 0.0
+        and 0 < rs["probability"] < 1,
+        [("collision_probability", {"items": 2, "bits": 1023})],
+    ),
+    Known(
+        "Python runs out of stack on deep nesting; Rust answers",
+        lambda t, a, py, rs: "recursion depth" in str(py.get("error", py.get("text"))) and rs.get("ok"),
+        [("calc_exact", {"expr": "-" * 985 + "1"})],
+    ),
+    Known(
+        "Python reads digits and letters outside ASCII; Rust does not",
+        lambda t, a, py, rs: not all(str(v).isascii() for v in a.values()) and rs.get("ok") is False,
+        [("percentage", {"part": "\u0663", "total": "1"}), ("calc_exact", {"expr": "\uff50\uff49"})],
+    ),
+    Known(
+        "both refuse a broken f-string, with different codes",
+        lambda t, a, py, rs: t == "calc_exact"
+        and "f-string" in str(py.get("error"))
+        and refused(rs, "permission_denied"),
+        [("calc_exact", {"expr": "f'{'"})],
+    ),
+]
+
+
+def explain(tool, args, py, rs):
+    return next((k.name for k in KNOWN if k.test(tool, args, py, rs)), None)
+
+
+# ─────────────────────────────────── inputs ─────────────────────────────────
+
+BIG = 10**4299
+SPECIAL = [
+    0.0, -0.0, 1.0, -1.0, 0.1, 0.5, 0.25, 1 / 3, 1e-6, 5e-7, 1e15, 1e16, 2.0**53, 2.0**53 + 2,
+    2.0**53 - 1, 1e22, 1e23, 1e-41, 1e-50, 1e100, 1e-300, 1e300, 5e-324, -5e-324, 2.2250738585072014e-308,
+    2.225073858507201e-308, 1.7976931348623157e308, -1.7976931348623157e308, math.inf, -math.inf, math.nan,
+]  # fmt: skip
+INTS = [
+    0, 1, -1, 2, 3, 5, 7, 8, 9, 10, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 1000, 1023, 1024, 1025,
+    -127, -128, -129, -200, -256, 2**15, 2**16 - 1, 2**31 - 1, 2**31, 2**32 - 1, 2**32, 2**53 - 1, 2**53,
+    2**53 + 1, 2**63 - 1, 2**63, 2**64 - 1, 2**64, 2**64 + 1, -(2**63), -(2**63) - 1, -(2**70), 2**80, 10**21,
+    10**21 + 1, 10**100, 3**500, BIG, -BIG,
+]  # fmt: skip
+
+EXPRESSIONS = r"""
+1+1|0.1+0.2|0.1+0.2==0.3|1/3|2**64-1|0xff & 0x0f|0b101 | 0o17|1<<10|-1>>5|~5|~0.5|5&0.5|0.5|5
+7//2|7//2+1|-7//2|7//-2|7.5//0.5|7//0|0//5|-(7//2)|7//2//2|(1/3)//(1/7)|7//2==3|sqrt(16//3)|2**(9//2)|~(9//2)|7//2*2+7%2|7%3|-7%3|7%-3|0.7%0.2|7/0|7%0|0**0|0**-1|0.0/0|1/0.0|2**-3|(-2)**3|-2**2|2**3**2|(2/3)**5
+4**0.5|2**0.5|(1/4)**0.5|(-4)**0.5|(-8)**(1/3)|8**(1/3)|4**-0.5|0**0.5|0**-0.5|9**1.5|2**1.5
+2**10000|2**10001|2**-10001|10**5000|3**10000|1.5**10000|10**10000|(1/7)**9999|2**50000|1**10000
+1<<49999|1<<50000|0<<10**9|1<<-1|1>>10**30|-1>>10**30|1>>-1|1<<0.5
+sqrt(4)|sqrt(2)|sqrt(1/4)|sqrt(-1)|sqrt(0)|sqrt(10**400)|sqrt(2*10**700)|cbrt(27)|cbrt(-8)|cbrt(2)
+sin(0)|sin(1)|cos(0)|tan(1)|sin(pi)|cos(pi)|pi|e|tau|pi==pi|pi>3|e**pi|-pi|pi*1.0
+log(0)|log(-1)|log(1)|log(e)|log(8,2)|log(2,1)|log(8,0)|log(10**400)|log2(2**2000)|log10(10**500)
+log(10**400,10)|log(1e-400)|log(1/10**400)|log((10**400+1)/3)|log2(8)|log10(1000)|log1p(0)|log1p(-1)|log1p(1e-20)
+exp(0)|exp(1)|exp(710)|exp(-800)|exp2(10)|exp2(1024)|expm1(1e-20)|expm1(1000)|sinh(711)|cosh(711)|tanh(1)
+asin(1)|asin(2)|acos(1)|acos(-1)|atan(1)|atan2(1,1)|atan2(0,-1)|atanh(1)|atanh(0.5)|acosh(1)|acosh(0.5)|asinh(1)
+erf(1)|erfc(1)|erfc(30)|gamma(5)|gamma(0.5)|gamma(171)|gamma(172)|gamma(0)|gamma(-1)|gamma(-0.5)|lgamma(100)|lgamma(-2)|lgamma(1e300)
+factorial(0)|factorial(20)|factorial(1463)|factorial(1464)|factorial(-1)|factorial(2.5)|factorial(5.0)
+comb(52,5)|comb(5,7)|comb(5,-1)|comb(-5,1)|comb(10**20,10**20-2)|comb(10**40,10**39)|comb(5)|comb(1,2,3)|comb(5.5,2)
+perm(5)|perm(5,2)|perm(5,7)|perm(-1)|perm(5,-1)|perm(10**30,3)|perm()|perm(1,2,3)|perm(10**30,10**20)
+gcd()|gcd(12,18)|gcd(-12,18,30)|gcd(0,0)|gcd(1.5,2)|lcm()|lcm(4,6)|lcm(0,5)|lcm(-4,6)|lcm(2,3,0,5)
+isqrt(17)|isqrt(0)|isqrt(-1)|isqrt(10**400)|isqrt(2.5)
+floor(2.7)|floor(-2.7)|ceil(2.1)|ceil(-2.1)|trunc(-2.7)|int(2.9)|int(-2.9)|int()|int(1,2)|int(1,2,3)|floor()|ceil(1,2)
+round(2.5)|round(3.5)|round(-2.5)|round(2.675,2)|round(1234,-2)|round(1250,-2)|round(1350,-2)|round(1.5,0)|round(1,0.5)|round()|round(1,2,3)
+round(1/3,50)|round(10**50,-49)|round(5,-1)|round(15,-1)|round(-5,-1)|round(0,10**9)|round(7,-10**9)|round(1/3,-3)
+abs(-5)|abs(-1/2)|abs()|abs(1,2)|min(3,1,2)|max(3,1,2)|min(1)|max()|min()|max(1,1.0)|float(1/3)|float()|float(1,2)|float(10**400)|float(1/10**400)
+fmod(7,3)|fmod(-7,3)|fmod(1,0)|fmod(5.5,1.1)|remainder(5,2)|remainder(7,2)|remainder(1,0)|remainder(-5,2)
+copysign(3,-1)|copysign(0,-1)|fabs(-2.5)|fma(2,3,4)|fma(1e200,1e200,0)|fma(0.1,10,-1)|fma(1,2)|hypot()|hypot(3)|hypot(3,4)|hypot(1,1,1)|hypot(1e308,1e308,1e308)
+degrees(pi)|degrees(1e308)|radians(180)|radians(1)|ldexp(1,10)|ldexp(0.5,-1080)|ldexp(1,5000)|ldexp(1,-5000)|ldexp(1,0.5)|ldexp(1,10**30)|ldexp(1,-10**30)|ldexp(3,-1076)
+nextafter(1,2)|nextafter(1,0)|nextafter(1,1)|nextafter(1)|nextafter(1,2,3)|nextafter(1,2,3,4)|ulp(1)|ulp(0)|ulp(-3)|ulp(1.7976931348623157e308)
+isclose(1,1)|isclose(1,1.0000000001)|isclose(1,1.1)|isclose(0,1e-20)|isclose(1)|isclose()|isclose(1,2,3)|isfinite(1)|isinf(1)|isnan(1)|isfinite(10**400)
+modf(1.5)|frexp(8)|fsum(1)|fsum(1.5)|prod(2)|prod(1,2)|prod(0.5)|prod(1,2,3)|prod()|dist(1,2)|dist(0.5,2)|sumprod(1,2)|dist(1)|pow(2,10)|pow(2,0.5)|pow(0,-1)|pow(-1,0.5)|pow(10,400)|pow(1)
+sin(10**400)|sin((10**400+1)/3)|sin()|sin(1,2)|atan2(1)|hypot(10**400)|sin(1e-400)
+(1<2)+1|(1<2)==1|1<2|1<=1|1!=1|1<2<3|1==1.0|-(1<2)|sqrt(1<2)|(1<2)|max(1<2,0)
+1 and 2|not 1|1 or 2|True|None|False+1|foo|foo(1)|foo(1/0)|1/0+foo|(1)(2)|sin(1)(2)|sin|abs|__import__(1)|_x|x.y|1 if 1 else 2|lambda: 1
+[1]|{1}|'a'|"a|f'{1}'|1;2|1,2|()|(1,)|(1,2)|*1|max(*1)|abs(-1,**2)|abs(-1,)|abs(,)|max(1 2)|1 2|a=1|a:=1|1@2|1->2|...|1:2|print
+1+|+|1**|)|(|(1|1)|((1)|1++1|1--1|+-+1|~~5|1 $ 2|1 ? 2|1!|`1`|1 <> 2|1!=2
+09|00|0777|1_|1__0|0x|0xg|1abc|1or 2|1.e|1e|1e+|1..2|1_000.5_0|1_000e1_0|1e1__0|.5|5.|._5|.|1.5.2|0_0|0_7|00.5|09.5|0e0|1j|1e5j|1_j|0b12|0o8|0b|0XFF|0B11|0O17|1E5|1e-5|1e05
+1e4000|1e4001|1e-4000|1e-4001|1e5000|1e999999999999|1.5e3999|0x1p3|1if 1 else 2|0xfor 1|1in 2|1n|1i
+fibonacci(5)|fibonacci(99999)|binomial(1464,2)|binomial(5,2)|gamma(1464)|gamma(1463)|sqrt(1e1201)|isprime(10**26)|N(1,5000)|zeta(2)|nextprime(1,1001)|factorial(1000+1000)|factorial(factorial(7))|factorial(2**20)
+2**2**2**2**2|9**9**9|(10**400)**100|10**4299|10**4300|10**4301|1/10**4300|10**4299*9.99|10**4300==10**4300|10**4300>1
+1/3+1/7-10/21|1e22+1|1e23|123456789.987654321|0.1**20|1/998001|355/113|-0.0|-1/3|-1e-13|1e-12|1.0000000000005|2/3
+"""
+
+EXPR_LINES = [
+    " 1+1", "1+1 ", "\n1+1", "1+1\n2", "1+1\n", "1\\\n+1", "1\\ +1", "\\", "(1+\n 1)", "1 # hi", "# hi", "",
+    "   ", "\n", "1\t+1", "\t1", "1\r\n", "1\r2", "1\x0c+1", "\x0c1+1", "1\x01", "1\x7f", "1 \x00", "\x00",
+    "1|2", "5|3^1&7", "1 | 2 | 4", "0.5|1", "'''a", "f'{'", 'f"{x"', "π", "1×2", "1\u00a02", "\ufeff1+1", "é+1",
+    "-" * 985 + "1", "+".join(["1"] * 900), "(" * 199 + "1" + ")" * 199, "(" * 201 + "1" + ")" * 201, "2**" * 600 + "1",
+    "1+" * 999 + "1", "1+" * 1000 + "1", "9" * 2000, "9" * 2001, "sqrt(" * 60 + "2" + ")" * 60,
+    "*".join(["1.1"] * 480), "+".join(f"1/{i}" for i in range(3, 330)), "1 if", "if", "a\u0301",
+]  # fmt: skip
+
+NUMBER_TEXT = [
+    "0", "1", "-1", "50", "100", "-100", "-50", "3/4", "-3/4", "+3/4", "1/0", "0/5", "0.5", ".5", "5.", ".", "1e3",
+    "1E3", "1e-3", "1e+3", "1.5e2", " 5 ", "\t5\n", "5 /6", "5/ 6", "5/-6", "1_000", "1__0", "_1", "1_", "1/2/3", "abc",
+    "", " ", "-", "+", "--1", "nan", "inf", "0x10", "1,000", "50%", "1e", "e5", "1e5.5", "2*3", "1/3", "2/3", "1e300", "1e308",
+    "1e309", "1e310", "1e400", "1e-400", "1e3999", "1e4000", "1e4001", "1e-3999", "1e-4000", "1e5000", "1e-5000", "1e999999999",
+    "1e-999999999", "1e99999999999999999999", "0e5000", "0e999999999", "9" * 4000, "9" * 4001, "9" * 4300, "9" * 4301, "9" * 4032,
+    "9" * 4033, "0." + "0" * 3998 + "1", "0." + "0" * 4200 + "1", "1/" + "9" * 3990, "-0", "-0.0", "0.000001e4000", "1e5e6", "٣",
+    "1e1_0", "0.1", "0.2", "0.3", "1e-7", "99.9999995",
+]  # fmt: skip
+
+BOOLEANS = [
+    "a", "a and b", "a or b", "not a", "a xor b", "a implies b", "a iff b", "a and b or not c", "p xor q", "true", "false",
+    "true and false", "A and a", "a implies b implies a", "(a implies b) implies a", "a iff b iff c", "not not a", "(a)", "((a))",
+    "", " ", "(", ")", "(a", "a)", "a b", "and", "a and", "and a", "not", "a not b", "()", "a & b", "a and 1", "_x or _y", "a1 and a2",
+    "result", "result and a", "result iff z", "a xor a", "a or not a", "é and b", "a\tand\nb", "a.b", "'a'", "true or x", "TRUE",
+    "(" * 100 + "a" + ")" * 100, "(" * 101 + "a" + ")" * 101, "(" * 100 + "a", " and ".join(f"v{i}" for i in range(10)),
+    " or ".join(f"v{i}" for i in range(17)), "a" * 2000, "a" * 2001, "not " * 499 + "a", " implies ".join(["a", "b"] * 50),
+    "a and b xor c implies d iff e or not f", "e iff d implies c xor b or a", "x\x1cand\x1fy", "None", "a==b",
+    " xor ".join(["p", "q", "r"] * 40),
+]  # fmt: skip
+
+RADIX = [
+    ("zz", 36, 7), ("0.1", 10, 2), ("0.1", 10, 3), ("ff", 16, 2), ("-ff", 16, 10), ("FF", 16, 10), ("0.5", 10, 2), ("0.125", 10, 2),
+    ("", 10, 2), (" ", 10, 2), (".", 10, 2), ("-", 10, 2), ("-.", 10, 2), (".5", 10, 2), ("5.", 10, 2), ("1.2.3", 10, 2), ("+5", 10, 2),
+    ("--5", 10, 2), ("9", 8, 10), ("g", 16, 10), ("1_0", 10, 2), ("é", 36, 10), ("1", 1, 10), ("1", 37, 10), ("1", 10, 0), ("1", 10, -2),
+    ("0.3333", 10, 3), ("0.1", 3, 10), ("0.0000001", 2, 10), ("0." + "0" * 120 + "1", 2, 10), ("0." + "1" * 150, 2, 4), ("0." + "1" * 99, 2, 2),
+    ("9" * 5000, 10, 16), ("z" * 3000 + "." + "z" * 50, 36, 10), ("0.000", 10, 7), ("00012", 10, 10), ("1 2", 10, 2), ("0.0625", 10, 6),
+    ("-0", 10, 2), ("'", 10, 2), ("٣", 10, 2), ("1e5", 10, 2), ("1e5", 16, 2),
+]  # fmt: skip
+
+
+class Gen:
+    """Random inputs from one seed."""
+
+    def __init__(self, seed):
+        self.r = random.Random(seed)  # noqa: S311 -- repeatable test inputs, not secrets
+
+    def integer(self, most=300):
+        r = self.r
+        if r.random() < 0.3:
+            return r.choice(INTS)
+        n = r.getrandbits(r.randint(1, most))
+        return n if r.random() < 0.7 else -n
+
+    def double(self):
+        r = self.r
+        kind = r.random()
+        if kind < 0.12:
+            return r.choice(SPECIAL)
+        if kind < 0.35:
+            return struct.unpack(">d", r.randbytes(8))[0]
+        if kind < 0.6:
+            return round(r.uniform(-1000, 1000), r.randint(0, 9))
+        if kind < 0.8:
+            return float(r.randint(-(10**6), 10**6))
+        return r.uniform(-1, 1) * 10.0 ** r.randint(-20, 20)
+
+    def sample(self):
+        r = self.r
+        n = r.choice([0, 1, 2, 3, 4, 5, 10, 50, 99, 100, 101, 250])
+        kind = r.random()
+        if kind < 0.2:
+            return [self.double() for _ in range(n)]
+        if kind < 0.6:
+            mid = r.uniform(-100, 100)
+            return [round(r.gauss(mid, r.choice([0, 0.1, 10, 1000])), r.randint(0, 12)) for _ in range(n)]
+        if kind < 0.8:
+            return [float(r.randint(-5, 5)) for _ in range(n)]
+        scale = 10.0 ** r.randint(-300, 300)
+        return [r.gauss(0, 1) * scale for _ in range(n)]
+
+    def literal(self):
+        r = self.r
+        kind = r.random()
+        if kind < 0.4:
+            return str(r.randint(0, 20))
+        if kind < 0.55:
+            return str(r.getrandbits(r.randint(1, 200)))
+        if kind < 0.8:
+            return f"{r.randint(0, 999)}.{r.randint(0, 9999)}"
+        if kind < 0.9:
+            return f"{r.randint(0, 99)}{r.choice(['', '.5', '.'])}{r.choice('eE')}{r.choice(['', '-', '+'])}{r.randint(0, 40)}"
+        return r.choice([hex, oct, bin])(r.getrandbits(20))
+
+    def expression(self, depth, functions, bitwise=True):
+        r = self.r
+        if depth == 0 or r.random() < 0.15:
+            return self.literal() if r.random() < 0.97 else r.choice(["pi", "e", "tau"])
+        sub = lambda: self.expression(depth - 1, functions, bitwise)  # noqa: E731
+        kind = r.random()
+        if kind < 0.6:
+            op = r.choice(["+", "-", "*", "/", "%", "//"] * 3 + ["**"] + (["&", "|", "^", "<<", ">>"] if bitwise else []))
+            right = r.choice(["2", "3", "-1", "0.5", "-2", "7"]) if op == "**" else sub()
+            text = f"{sub()} {op} {right}"
+            return f"({text})" if r.random() < 0.6 else text
+        if kind < 0.7:
+            return f"{r.choice('+-~' if bitwise else '+-')}{sub()}"
+        if kind < 0.75:
+            return f"({sub()} {r.choice(['<', '<=', '>', '>=', '==', '!='])} {sub()})"
+        name = r.choice(functions)
+        count = r.choices([0, 1, 2, 3], [1, 40, 30, 5])[0] if r.random() < 0.15 else self.natural(name)
+        return f"{name}({', '.join(sub() for _ in range(count))})"
+
+    def natural(self, name):
+        if name in ("min", "max", "gcd", "lcm", "hypot"):
+            return self.r.randint(1, 4)
+        if name in ("atan2", "comb", "copysign", "fmod", "ldexp", "pow", "remainder", "isclose", "nextafter", "dist", "sumprod"):
+            return 2
+        if name == "fma":
+            return 3
+        return self.r.choice([1, 1, 2]) if name in ("log", "round", "perm") else 1
+
+    def one_call(self, name):
+        """A function of literals, for the size of its rounding difference."""
+        r = self.r
+        args = []
+        for _ in range(self.natural(name)):
+            x = r.choice([
+                lambda: r.uniform(-1, 1), lambda: r.uniform(-20, 20), lambda: r.uniform(0, 700), lambda: r.uniform(-1, 1) * 10.0 ** r.randint(-300, 300),
+                lambda: float(r.randint(-50, 200)), lambda: float(2 ** r.randint(0, 60)), lambda: 10.0 ** r.randint(-20, 30),
+            ])()  # fmt: skip
+            args.append(repr(x) if r.random() < 0.8 else str(int(x) if abs(x) < 1e30 else 7))
+        return f"{name}({', '.join(args)})"
+
+    def mutate(self, text):
+        r = self.r
+        chars = list(text)
+        for _ in range(r.randint(1, 3)):
+            i = r.randint(0, len(chars))
+            kind = r.random()
+            if kind < 0.35 and chars:
+                del chars[min(i, len(chars) - 1)]
+            elif kind < 0.8:
+                chars.insert(i, r.choice("0123456789.eEjxob_+-*/%()<>=!&|^~, \n\tpiqrtsa#'\"\\[]:$"))
+            elif len(chars) > 1:
+                i = r.randrange(len(chars) - 1)
+                chars[i], chars[i + 1] = chars[i + 1], chars[i]
+        return "".join(chars)
+
+    def soup(self):
+        r = self.r
+        words = ["1", "2", "0.5", "+", "-", "*", "/", "//", "%", "**", "(", ")", ",", "sin", "max", "pi", "x", "and", "or", "not",
+                 "<", "==", "~", "&", "|", "<<", "1e5", "if", "else", "\n", "="]  # fmt: skip
+        return r.choice(["", " "]).join(r.choice(words) for _ in range(r.randint(1, 9)))
+
+    def number_text(self):
+        r = self.r
+        kind = r.random()
+        if kind < 0.3:
+            return r.choice(NUMBER_TEXT)
+        sign = r.choice(["", "", "-", "+"])
+        if kind < 0.55:
+            return f"{sign}{r.randint(0, 10**6)}"
+        if kind < 0.75:
+            return f"{sign}{r.randint(0, 9999)}.{r.randint(0, 10**6)}"
+        if kind < 0.85:
+            return f"{sign}{r.randint(0, 9999)}/{r.randint(0, 9999)}"
+        if kind < 0.95:
+            return f"{sign}{r.randint(0, 999)}.{r.randint(0, 999)}e{r.randint(-330, 330)}"
+        return self.mutate(f"{sign}{r.randint(0, 99)}.{r.randint(0, 99)}e{r.randint(-9, 9)}")
+
+    def boolean(self, depth):
+        r = self.r
+        if depth == 0 or r.random() < 0.15:
+            return r.choice(["a", "b", "c", "d", "E", "x1", "_y", "true", "false"])
+        kind = r.random()
+        if kind < 0.2:
+            return f"not {self.boolean(depth - 1)}"
+        text = f"{self.boolean(depth - 1)} {r.choice(['and', 'or', 'xor', 'implies', 'iff'])} {self.boolean(depth - 1)}"
+        return f"({text})" if r.random() < 0.4 else text
+
+    def radix(self):
+        r = self.r
+        base, to = r.randint(2, 36), r.randint(2, 36)
+        digits = (string.digits + string.ascii_lowercase)[:base]
+        run = lambda most: "".join(r.choice(digits) for _ in range(r.randint(0, most)))  # noqa: E731
+        text = r.choice(["", "", "-"]) + run(r.choice([3, 12, 60]))
+        if r.random() < 0.6:
+            text += "." + run(r.choice([2, 6, 40]))
+        if r.random() < 0.05:
+            text = self.mutate(text)
+        return text, base, to
+
+    def bits(self):
+        r = self.r
+        mode = r.choice(["analysis", "op", "op", "op", "widths", "repr"])
+        args = {"mode": mode}
+        if mode == "op":
+            args["a"] = self.integer(80)
+            args["op"] = r.choice(["and", "or", "xor", "nand", "nor", "xnor", "not", "shl", "shr", "sar", "rol", "ror", "AND", "foo"])
+            if r.random() < 0.97:
+                args["b"] = r.randint(-2, 70) if r.random() < 0.6 else self.integer(80)
+            if r.random() < 0.9:
+                args["width"] = r.choice([8, 16, 32, 64, 64, 7])
+        else:
+            args["n"] = self.integer(90)
+            if mode == "analysis" and r.random() < 0.6:
+                args["align"] = r.choice([0, -8, 1, 3, 8, 4096, 2**70])
+            if mode == "repr" and r.random() < 0.8:
+                args["width"] = r.choice([0, -1, 1, 2, 7, 8, 16, 32, 64, 65, 128])
+        if r.random() < 0.04:
+            args[r.choice(["n", "align", "a", "b", "width"])] = r.choice([0, 1])
+        return args
+
+
+def edge_cases():
+    texts = EXPRESSIONS.strip().split("\n")
+    texts = [t for line in texts for t in line.split("|")] + EXPR_LINES
+    for text in texts:
+        yield "calc_exact", {"expr": text}
+    sides = ["1/25", "0.05", "0.3", "0.1+0.2", "1/3", "-5", "1/0", "1<2", "foo", "2 +", "1e4001", "10**4300", "1/10**4300",
+             "10**4299", "-10**4299", "sqrt(4)", "", "pi", "7//2"]  # fmt: skip
+    for op in [">", ">=", "<", "<=", "==", "=", "!=", " > ", "<>", "", "=>", "'"]:
+        for a in sides:
+            for b in ["0.05", "1/3", "-10**4299", "1<2", "foo"]:
+                yield "compare_threshold", {"a": a, "op": op, "b": b}
+    for a in NUMBER_TEXT:
+        for b in ["1", "-3", "0", "1/3", "1e-300", "1e3999", "x", *([a] if a else [])]:
+            yield "percentage", {"part": a, "total": b}
+            yield "percentage", {"part": b, "total": a}
+            yield "percent_change", {"from_value": a, "to_value": b}
+            yield "percent_change", {"from_value": b, "to_value": a}
+    samples = [[], [1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 0.0], [-0.0, -0.0], [-0.0, 0.0], [1.0, -1.0], [-1.0, -30.0], [1e308, 1e308], [1e308, -1e308],
+               [1.7e308, -1.7e308], [5e-324, 1e-323], [1e16, 1.0, -1e16], [0.1] * 10, [1e-300, 2e-300], [1.0, 1e-16], [3.0, 1.0, 2.0],
+               [1.0, math.nan], [math.inf, 1.0], [1.0, 2.0, -math.inf], [float(i) for i in range(99)], [float(i) for i in range(100)],
+               [float(i) for i in range(1000)], [1e308, 1e308, -1e308], [2.0**-1074] * 3, [1e-200, 1e200], [1.0, 1.34], [1.0, 1.32]]  # fmt: skip
+    for nums in samples:
+        yield "calc_stats", {"nums": nums}
+        yield "percentiles", {"nums": nums}
+    for items in INTS:
+        for width in [0, -1, 1, 2, 8, 32, 64, 128, 256, 512, 1000, 1022, 1023, 1024, 10**6]:
+            yield "collision_probability", {"items": items, "bits": width}
+    yield "collision_probability", {"items": 2, "bits": 10**30}
+    for n in INTS:
+        yield "data_sizes", {"n": n}
+        yield "epoch_time", {"n": str(n)}
+        yield "bits", {"mode": "widths", "n": n}
+        for align in (None, 0, -1, 1, 3, 8, 4096):
+            yield "bits", {"mode": "analysis", "n": n, **({} if align is None else {"align": align})}
+        for width in (None, 0, -8, 1, 2, 8, 16, 32, 64, 128, 1000, 13999, 14000):
+            yield "bits", {"mode": "repr", "n": n, **({} if width is None else {"width": width})}
+        for op in ["and", "or", "xor", "nand", "nor", "xnor", "not", "shl", "shr", "sar", "rol", "ror", "XOR", "", "add"]:
+            for b in (None, 0, 1, 7, 8, 9, 63, 64, 65, 256, -1, 2**70):
+                for width in (None, 8, 64, 12):
+                    yield "bits", {"mode": "op", "a": n, "op": op, **({} if b is None else {"b": b}), **({} if width is None else {"width": width})}
+    for mode in ("", "nope", "Op", "it's"):
+        yield "bits", {"mode": mode, "n": 1}
+    for args in [{"mode": "op"}, {"mode": "op", "a": 1}, {"mode": "analysis"}, {"mode": "widths", "n": 1, "a": 1, "width": 8}, {"mode": "repr", "n": 0, "align": 0}]:
+        yield "bits", args
+    for x in SPECIAL:
+        yield "float_repr", {"x": x}
+        yield "human_duration", {"seconds": x}
+    for x in [961672348537286.25, 674859749287499.25, -590330961893730.25]:  # ties between two shortest forms
+        yield "float_repr", {"x": x}
+    for s in [59, 60, 61, 3599, 3600, 3661, 86399, 86400, 90061, 0.0005, 0.001, 0.9999, 0.9999994, 0.9999996, 1.9999999, 1e-7, 4.9e-7, 5e-7, 1.5e-6, 2.5e-6, 0.0009995, 1.0015, 2**53 - 0.5]:
+        yield "human_duration", {"seconds": float(s)}
+    for t in ["0", "99999999", "100000000", "10000000000", "10000000001", "1700000000", "1700000000123", "1700000000123456", "1700000000123456789",
+              "951782400", "4107542400", " 1700000000 ", "1_700_000_000", "+1700000000", "-5", "1.5", "", "abc", "1e9", "0x10", "9" * 4301, "0" * 4301,
+              "0" * 4291 + "1700000000", "1735689599999999999", "1735689599999999", "1582934400500", "٣", "1__0"]:  # fmt: skip
+        yield "epoch_time", {"n": t}
+    for value, a, b in RADIX:
+        yield "radix_convert", {"value": value, "from_base": a, "to_base": b}
+    yield "radix_convert", {"value": "12.5"}
+    for text in BOOLEANS:
+        yield "truth_table", {"expression": text}
+
+
+def random_cases(seed, count):
+    """About `count` cases for each tool."""
+    g = Gen(seed)
+    r = g.r
+    names = sorted(set(exact._FUNCS))
+    steady = [n for n in names if n not in LIBM and n != "ulp"]
+    for i in range(count):
+        kind = i % 10
+        if kind < 5:
+            text = g.expression(r.randint(1, 4), steady)
+        elif kind < 7:
+            text = g.one_call(r.choice(names))
+        elif kind < 9:
+            text = g.mutate(g.expression(r.randint(1, 3), names))
+        else:
+            text = g.soup()
+        yield "calc_exact", {"expr": text}
+        a, b = (g.expression(r.randint(0, 2), steady, bitwise=False) for _ in "ab")
+        yield "compare_threshold", {"a": a, "op": r.choice(["==", "!=", ">", ">=", "<", "<=", "="]), "b": r.choice([a, b, b])}
+        yield "percentage", {"part": g.number_text(), "total": g.number_text()}
+        yield "percent_change", {"from_value": g.number_text(), "to_value": g.number_text()}
+        if i % 4 == 0:
+            nums = g.sample()
+            yield "calc_stats", {"nums": nums}
+            yield "percentiles", {"nums": nums}
+        n = g.integer()
+        yield "collision_probability", {"items": abs(n) if r.random() < 0.9 else n, "bits": r.choice([8, 16, 32, 64, 128, r.randint(1, 1100)])}
+        yield "data_sizes", {"n": abs(n) if r.random() < 0.9 else n}
+        yield "epoch_time", {"n": str(r.randint(0, 10 ** r.choice([9, 10, 11, 13, 16, 19, 20])))}
+        yield "float_repr", {"x": g.double()}
+        yield "human_duration", {"seconds": abs(g.double()) if r.random() < 0.95 else g.double()}
+        value, a, b = g.radix()
+        yield "radix_convert", {"value": value, "from_base": a, "to_base": b}
+        yield "bits", g.bits()
+        if i % 4 == 0:
+            text = g.boolean(r.randint(1, 5))
+            yield "truth_table", {"expression": g.mutate(text) if r.random() < 0.15 else text}
+
+
+# ──────────────────────────────────── main ──────────────────────────────────
+
+
+def check_tables(command):
+    """The tables the crate copies from Python, entry by entry."""
+    text = subprocess.run([*command, "--tables"], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    rust = json.loads(text)
+    caps = {name: {"0": list(cap)} for name, cap in safe_expr._FUNCTION_ARG_CAPS.items()}
+    for name, extra in safe_expr._EXTRA_BOUNDED_POSITIONS.items():
+        caps.setdefault(name, {}).update({str(i): list(cap) for i, cap in extra.items()})
+    python = {
+        "remedies": dict(errors.REMEDIES),
+        "hints": [list(pair) for pair in errors._MESSAGE_HINTS],
+        "caps": caps,
+        "heavy": sorted(safe_expr._HEAVY_FUNCTIONS),
+        "denied_keywords": sorted(safe_expr._DENIED_KEYWORDS),
+        "denied_ops": sorted(safe_expr._DENIED_OPS),
+        "functions": sorted(exact._FUNCS),
+    }
+    bad = [name for name in python if python[name] != rust.get(name)]
+    for name in bad:
+        print(f"TABLE {name} differs\n  python {python[name]}\n  rust   {rust.get(name)}")
+    print(f"tables: {len(python) - len(bad)} of {len(python)} match")
+    return not bad
+
+
+def show(value, most=400):
+    text = json.dumps(value, ensure_ascii=False, default=str)
+    return text if len(text) <= most else f"{text[:most]}… ({len(text)} chars)"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--cases", type=int, default=5000, help="random rounds (about 12 inputs each)")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--binary", help="an already built examples/jsonl to run instead of building one")
+    parser.add_argument("--wasm", help="compare the browser build: a .wasm file, run in Node")
+    parser.add_argument("--guarded", type=int, default=0, help="also send this many expressions through the forking guard")
+    parser.add_argument("--show", type=int, default=20, help="how many unexplained differences to print")
+    args = parser.parse_args()
+
+    if args.wasm:
+        command = ["node", str(CRATE / "tests" / "run_wasm.mjs"), args.wasm]
+    elif args.binary:
+        command = [args.binary]
+    else:
+        manifest = str(CRATE / "Cargo.toml")
+        build = ["cargo", "build", "--release", "--locked", "--example", "jsonl", "--manifest-path", manifest]
+        subprocess.run(build, check=True)
+        command = [str(CRATE / "target" / "release" / "examples" / "jsonl")]
+
+    good = args.wasm is not None or check_tables(command)
+    pinned = [(known.name, case) for known in KNOWN for case in known.examples]
+    cases = [case for _, case in pinned] + list(edge_cases()) + list(random_cases(args.seed, args.cases))
+    with multiprocessing.get_context("fork").Pool() as pool:
+        python = pool.map(run_python, cases, chunksize=200)
+    rust = run_rust(command, cases)
+
+    counts = collections.defaultdict(collections.Counter)
+    known, digits, unexplained = collections.Counter(), {}, []
+    for case, py, rs in zip(cases, python, rust, strict=True):
+        tool, given = case
+        verdict = agree(tool, given, py, rs)
+        if verdict == "last digits":
+            for f in py.get("approximated", [tool]):
+                if tool != "calc_exact" or ONE_CALL.fullmatch(given["expr"]):
+                    digits.setdefault(f, []).append((last_digits(tool, given, py, rs), case))
+        elif verdict is None and (name := explain(tool, given, py, rs)):
+            verdict = "known"
+            known[name] += 1
+        elif verdict is None:
+            verdict = "UNEXPLAINED"
+            unexplained.append((case, py, rs))
+        counts[tool][verdict] += 1
+
+    # An entry whose examples stopped differing describes a bug that is gone.
+    for (name, case), py, rs in zip(pinned, python, rust, strict=False):
+        if explain(*case, py, rs) != name:
+            good = False
+            print(f"STALE known difference {name!r}: {show(case)}\n  python {show(py)}\n  rust   {show(rs)}")
+
+    total = collections.Counter()
+    print(f"\n{'tool':<22}{'inputs':>9}{'identical':>11}{'wording':>9}{'digits':>8}{'known':>7}{'unexplained':>13}")
+    for tool in sorted(counts):
+        c = counts[tool]
+        total.update(c)
+        row = [sum(c.values()), c["identical"], c["CPython wording"], c["last digits"], c["known"], c["UNEXPLAINED"]]
+        print("{:<22}{:>9}{:>11}{:>9}{:>8}{:>7}{:>13}".format(tool, *row))
+    row = [sum(total.values()), *(total[k] for k in ("identical", "CPython wording", "last digits", "known", "UNEXPLAINED"))]
+    print("{:<22}{:>9}{:>11}{:>9}{:>8}{:>7}{:>13}".format("total", *row))
+    print("\nknown differences seen:")
+    for name, seen in known.most_common():
+        print(f"  {seen:>7}  {name}")
+    print("\nlast-digit differences of single calls (how many, largest in units of the last place):")
+    for f, sizes in sorted(digits.items()):
+        worst = max(sizes, key=lambda s: s[0])
+        print(f"  {f:<22}{len(sizes):>7}{worst[0]:>10.1f}  {show(worst[1], 90)}")
+    for case, py, rs in unexplained[: args.show]:
+        print(f"\nUNEXPLAINED {show(case)}\n  python {show(py)}\n  rust   {show(rs)}")
+
+    if args.guarded:
+        good &= check_guarded(command, args.guarded, args.seed)
+    print("\nFAILED" if unexplained or not good else "\nPASSED")
+    return 1 if unexplained or not good else 0
+
+
+def check_guarded(command, count, seed):
+    """`calc_exact` as the server calls it, in a child process, on a sample."""
+    cases = [c for c in random_cases(seed + 1, count) if c[0] == "calc_exact"][:count]
+    bad = 0
+    for (tool, given), rs in zip(cases, run_rust(command, cases), strict=True):
+        py = errors.ensure_code(exact.eval_exact(given["expr"]))
+        if not agree(tool, given, py, rs) and not explain(tool, given, py, rs):
+            bad += 1
+            print(f"GUARDED {show(given)}\n  python {show(py)}\n  rust   {show(rs)}")
+    print(f"\nthrough the guard: {len(cases)} expressions, {bad} unexplained")
+    return not bad
+
+
+if __name__ == "__main__":
+    sys.exit(main())

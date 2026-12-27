@@ -1,0 +1,48 @@
+[package]
+name = "codecalc-calculators"
+version = "0.1.0"
+edition = "2024"
+# Same floor as executor/Cargo.toml, for the same reason.
+rust-version = "1.97"
+description = "codecalc's plain calculators (exact arithmetic, percentages, stats, bases, bits, dates, truth tables) in pure Rust"
+license = "Apache-2.0"
+repository = "https://github.com/The-40-Thieves/codecalc"
+# Nothing here is released yet. Removing this line is a decision, not a detail:
+# a version number uploaded to crates.io cannot be taken back.
+publish = false
+
+[lib]
+# rlib for a Rust caller (a future Python binding), cdylib for the browser build.
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+# Arbitrary-precision integers. Everything exact in this crate is a ratio of two.
+num-bigint = { version = "0.5.1", default-features = false }
+num-integer = { version = "0.1.47", default-features = false }
+num-traits = { version = "0.2.19", default-features = false }
+# sin, exp, log and friends. NOT std's: std calls the platform's libm natively
+# and a different one on wasm32, so the browser and the server would disagree in
+# the last digit of the same call. pxfm is pure Rust and gives one answer on both.
+pxfm = { version = "0.2.4", features = ["erf", "gamma"] }
+# `arbitrary_precision` keeps an integer argument such as 2**80 as digits
+# instead of rounding it to a double on the way in.
+serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
+
+# The browser downloads this, so size is what the release profile optimizes,
+# with the same settings as executor/Cargo.toml bar one: overflow checks stay ON.
+# A calculator that wraps silently is worse than one that stops.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = true
+
+# Large numbers are where the time goes: twice as fast for 8 KB more to download.
+[profile.release.package.num-bigint]
+opt-level = 3
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
