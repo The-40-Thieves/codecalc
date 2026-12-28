@@ -192,7 +192,7 @@ _BIN = {
     ast.Sub: lambda a, b: a - b,
     ast.Mult: lambda a, b: a * b,
     ast.Div: lambda a, b: a / b,
-    ast.FloorDiv: lambda a, b: a // b,
+    ast.FloorDiv: lambda a, b: Fraction(a // b),  # Fraction // Fraction is an int
     ast.Mod: lambda a, b: a % b,
     ast.Pow: _pow_exact,
     ast.BitAnd: lambda a, b: _int_op(a, b, "&"),
