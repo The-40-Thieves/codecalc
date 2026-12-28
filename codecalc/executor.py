@@ -2209,9 +2209,12 @@ def probe() -> dict:
             out[name] = (shutil.which(tool, path=sandbox_path) is not None
                          and shutil.which("bash", path=sandbox_path) is not None)
             continue
-        cmd = entry["run"][0] if entry["run"] else ""
+        # The compile tool when there is a compile step, otherwise what `run`
+        # launches; `secondary_command` below is the second check.
+        template = entry["compile"] or entry["run"]
+        cmd = template[0] if template else "bash"
         if cmd.startswith("{"):
-            cmd = (entry["compile"] or ["bash"])[0] if entry["compile"] else "bash"
+            cmd = "bash"
         if cmd.startswith(("bash", "sh")):
             cmd = "bash"
         resolved = shutil.which(cmd) is not None

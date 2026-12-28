@@ -29,7 +29,7 @@ PROGRAMS = {
     "java": 'class Main {\n  public static void main(String[] a) { System.out.println("hello from java " + 6*7); }\n}',
     "kotlin": 'fun main() { println("hello from kotlin ${6*7}") }',
     "swift": 'print("hello from swift", 6*7)',
-    "mojo": 'fn main():\n    print("hello from mojo", 6*7)',
+    "mojo": 'def main():\n    print("hello from mojo", 6*7)',
     "sqlite": 'SELECT "hello from sqlite", 6*7;',
     "jq": '"hello from jq", 1+1',
     "awk": 'BEGIN { print "hello from awk", 6*7 }',
