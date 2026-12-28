@@ -232,7 +232,8 @@ judged("a default in a class body",
 judged("a rebound __name__ turns the guard on",
        "__name__ = '__main__'\nK = 1\nif __name__ == '__main__': K = 2\ndef f(): return K",
        False, "input 1")
-judged("the module's annotations", "K: int = 2\nJ: int = 3\ndef f(): return J, 'K' in __annotations__",
+# From 3.14 a module has no such name of its own without the future import.
+judged("the module's annotations", "from __future__ import annotations\nK: int = 2\nJ: int = 3\ndef f(): return J, 'K' in __annotations__",
        True, printed="(3, True)")
 r = extract_function("x: MissingType = 1" + F, "python3", "f", test_inputs=[""])
 whole = executor.execute("python3", "x: MissingType = 1")  # deferred from 3.14
@@ -287,9 +288,11 @@ for label, head in (("a long string sum", "S = " + " + ".join(["'a'"] * 500)),
                     ("a longer number sum", "S = " + " + ".join(["1"] * 3000)),
                     ("a long sum in a block", "if True:\n    S = " + " + ".join(["'a'"] * 3000))):
     r = attempt(head + F)
+    # Python 3.11 cannot compile the longest ones, so there is no original to match.
+    expected = True if executor.execute("python3", head).get("ok") else None
     check(f"{label} that nothing needs: a result",
           # how deep a sum can be analysed depends on the Python version
-          (r.get("ok") is True and r.get("passed") is True and out(r) == "1")
+          (r.get("ok") is True and r.get("passed") is expected and out(r) == "1")
           or (r.get("ok") is False and "nested too deeply" in r.get("error", "")),
           f"-> {r.get('raised') or r.get('passed')}")
 r = attempt("S = " + " + ".join(["'a'"] * 3000) + "\ndef f(): return S")
