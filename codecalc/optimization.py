@@ -1243,12 +1243,14 @@ def _is_main_guard(stmt: ast.stmt) -> bool:
             and any(isinstance(x, ast.Constant) and x.value == "__main__" for x in sides))
 
 
-def _sets_recursion_limit(stmt: ast.stmt) -> bool:
-    """A `setrecursionlimit` call: kept, since a deep function needs it."""
+def _sets_process_state(stmt: ast.stmt) -> bool:
+    """A `setrecursionlimit` or `seed` call: kept, since a deep function needs
+    the one and a seeded result the other."""
     if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
         return False
     func = stmt.value.func
-    return "setrecursionlimit" in (getattr(func, "attr", None), getattr(func, "id", None))
+    called = (getattr(func, "attr", None), getattr(func, "id", None))
+    return "setrecursionlimit" in called or "seed" in called
 
 
 def _global_names(source: str, mode: str = "exec") -> tuple[set[str], set[str]]:
@@ -1302,7 +1304,7 @@ def _py_extract(code: str, name: str, call: str | None = None) -> dict | None:
 
     keep = {i for i, stmt in enumerate(tree.body)
             if stmt is target or isinstance(stmt, (ast.Import, ast.ImportFrom))
-            or _sets_recursion_limit(stmt)}
+            or _sets_process_state(stmt)}
 
     def names_used(stmt: ast.stmt) -> set[str]:
         try:
@@ -1381,21 +1383,31 @@ def _standalone(code: str, closure: str, name: str, call: str | None,
 #: and watches for the requested function's own code to start during the call.
 _HARNESS = '''\
 def harness(source, name, line, call, call_reads, token):
-    import builtins, json, os, sys, threading, types
+    import builtins, json, os, random, sys, threading, types
     # str hashing is random per process, which would reorder sets between runs
-    if os.name == "posix" and os.environ.get("PYTHONHASHSEED") != "0":
+    if os.environ.get("PYTHONHASHSEED") != "0":
         os.environ["PYTHONHASHSEED"] = "0"
-        os.execv(sys.executable, [sys.executable, *sys.argv])
+        command = [sys.executable, *sys.argv]
+        if os.name == "posix":
+            os.execv(sys.executable, command)
+        # elsewhere exec would not keep the process: wait for a child that has
+        # this one's streams, inside the same job, and leave with its code
+        import subprocess
+        sys.exit(subprocess.call(command, stdin=0, stdout=1, stderr=2))
     path = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "__cc_module__.py")
     with open(path, "w", encoding="utf-8", newline="") as handle:
         handle.write(source)
     write, stream = os.write, sys.stdout
     repr_, str_, int_, float_, bad = repr, str, int, float, ValueError
+    type_, seed, anything, failed = type, random.seed, BaseException, Exception
     dumps = json.dumps
 
     def emit(text):
         for out in (sys.stdout, stream):
-            out.flush()
+            try:
+                out.flush()
+            except failed:  # detached or closed by the program
+                pass
         data = text.encode("utf-8", "backslashreplace")
         while data:
             data = data[write(1, data):]
@@ -1411,17 +1423,10 @@ def harness(source, name, line, call, call_reads, token):
     module = types.ModuleType("__cc_module__")
     module.__file__ = path
     sys.argv = [path]
-    # `__main__` is this module, as it is for the script a caller would run
+    # also `__main__`, so what the program looks up there is found. Its
+    # `__name__` stays "__cc_module__": an `if __name__` block does not run.
     sys.modules["__cc_module__"] = sys.modules["__main__"] = module
     space = module.__dict__
-    exec(compile(source, path, "exec", dont_inherit=True), space)
-    if "sys" in call_reads:
-        space.setdefault("sys", sys)
-    args = None
-    if call is None or "__cc_args" in call_reads:
-        args = [convert(t) for t in sys.stdin.read().split()]
-        space["__cc_args"] = args
-    code = None if call is None else compile(call, "<call>", "eval", dont_inherit=True)
     ran = []
 
     def watch(frame, event, arg):
@@ -1432,22 +1437,47 @@ def harness(source, name, line, call, call_reads, token):
             threading.setprofile(None)
             sys.setprofile(None)  # seen once is enough: no further overhead
 
-    emit("<<" + token + ":begin>>")
-    threading.setprofile(watch)
-    sys.setprofile(watch)
-    result = space[name](*args) if code is None else eval(code, space)
-    sys.setprofile(None)
-    threading.setprofile(None)
+    try:
+        seed(0)  # the same chance in every run, at import and at the call
+        exec(compile(source, path, "exec", dont_inherit=True), space)
+        if "sys" in call_reads:
+            space.setdefault("sys", sys)
+        args = None
+        if call is None or "__cc_args" in call_reads:
+            args = [convert(t) for t in sys.stdin.read().split()]
+            space["__cc_args"] = args
+        code = None if call is None else compile(call, "<call>", "eval", dont_inherit=True)
+        emit("<<" + token + ":begin>>")
+        seed(0)
+        threading.setprofile(watch)
+        sys.setprofile(watch)
+        result = space[name](*args) if code is None else eval(code, space)
+        sys.setprofile(None)
+        threading.setprofile(None)
+    except anything as error:
+        sys.setprofile(None)
+        threading.setprofile(None)
+        try:
+            message = str_(error)
+        except anything:
+            message = "<unprintable>"
+        # each run has a directory of its own
+        message = message.replace(os.path.dirname(path), "<dir>")
+        kind = type_(error)
+        emit("<<" + token + ":raised>>"
+             + dumps([kind.__module__ + "." + kind.__qualname__, message])
+             + "<<" + token + ":done>>")
+        raise
     emit("<<" + token + ":end>>" + dumps([bool(ran), repr_(result), str_(result)])
          + "<<" + token + ":done>>")
-
 
 '''
 
 
 def _run_source(source: str, name: str, ex: dict, stdin: str, timeout: int) -> dict:
     """Run `source` under the harness. `done` says the call was reached and
-    came back; `ran` that the function's own body started during it."""
+    came back; `ran` that the function's own body started during it; `raised`
+    is the (type, message) of an exception that ended the run instead."""
     target = [n for n in ast.parse(source).body
               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name][-1]
     line = min([target.lineno, *(d.lineno for d in target.decorator_list)])
@@ -1460,7 +1490,12 @@ def _run_source(source: str, name: str, ex: dict, stdin: str, timeout: int) -> d
     record, finished, _ = rest.partition(f"<<{token}:done>>")
     run = {"ok": r.get("ok"), "stderr": r.get("stderr") or "", "verdict": r.get("verdict"),
            "cut": bool(r.get("output_truncated")), "ran": False, "value": None,
-           "done": False, "stdout": before + during}
+           "done": False, "stdout": before + during, "raised": None}
+    failure, finished_failing, _ = (r.get("stdout") or "").partition(
+        f"<<{token}:raised>>")[2].partition(f"<<{token}:done>>")
+    if finished_failing:
+        run.update(raised=tuple(json.loads(failure)),
+                   stdout=run["stdout"].partition(f"<<{token}:raised>>")[0])
     if r.get("ok") and begun and ended and finished:
         ran, shown, printed = json.loads(record)
         run.update(done=True, ran=ran, value=(during, shown, printed),
@@ -1468,12 +1503,22 @@ def _run_source(source: str, name: str, ex: dict, stdin: str, timeout: int) -> d
     return run
 
 
-#: An object's default repr carries where it happens to be, not what it holds.
-_ADDRESS = re.compile(r"(?<= at )0x[0-9a-fA-F]+")
+#: The address in an object's default repr, `<... at 0x...>`: where it happens
+#: to be, not what it holds.
+_ADDRESS = re.compile(r'(?<= at )0x[0-9a-fA-F]+(?=>|, file ")')
 
 
-def _comparable(run: dict) -> tuple:
-    return tuple(_ADDRESS.sub("0x?", part) for part in run["value"])
+def _comparable(run: dict) -> tuple | None:
+    """How a run ended, to compare: its result, or else its exception."""
+    ended = run["value"] if run["done"] else run["raised"]
+    if ended is None:
+        return None
+    return (run["done"], *(_ADDRESS.sub("0x?", part) for part in ended))
+
+
+def _raised(run: dict) -> str:
+    kind, message = run["raised"]
+    return f"{kind.removeprefix('builtins.')}({_ADDRESS.sub('0x?', message)[:80]!r})"
 
 
 def _judge(original: dict, extracted: dict) -> tuple[bool | None, str]:
@@ -1481,9 +1526,13 @@ def _judge(original: dict, extracted: dict) -> tuple[bool | None, str]:
     if original["cut"] or extracted["cut"]:
         return None, "output was cut, so it was not all compared"
     if not original["done"]:
-        return None, ("the extracted program completes a call the original does not"
-                      if extracted["done"] else
-                      "the original does not complete this call, so there is nothing to compare")
+        if extracted["done"]:
+            return None, "the extracted program completes a call the original does not"
+        if (original["raised"] and extracted["raised"]
+                and _comparable(original) != _comparable(extracted)):
+            return False, ("the two fail differently: the original raises "
+                           f"{_raised(original)}, the extracted program {_raised(extracted)}")
+        return None, "the original does not complete this call, so there is nothing to compare"
     if not extracted["done"]:
         return False, "the extracted program fails where the original works"
     if _comparable(original) != _comparable(extracted):
@@ -1501,15 +1550,16 @@ def _compare_runs(code: str, name: str, ex: dict, inputs: list[str], timeout: in
 
     With `set_aside_failures` (the inputs are the default ones, not the
     caller's), an input on which neither completes the call is left out of the
-    verdict, and the reason returned with a pass says how many were.
+    verdict unless they fail differently, and the reason returned with a pass
+    says how many were.
 
-    A difference is only held against the extraction when a second run of the
-    original repeats the first. Where everything agrees, the original is also
-    run twice on the first input compared, so one that varies (random, time) is
+    A difference is only held against the extraction when two further runs of
+    the original both repeat the first. Where everything agrees, the original is
+    also run twice on the first input compared, so one that varies (time) is
     noticed.
     """
     runs, judged, aside = [], [], []
-    unrepeatable, repeated = None, False
+    unrepeatable, repeated, confirmed = None, False, False
     for index, stdin in enumerate(inputs):
         original = _run_source(code, name, ex, stdin, timeout)
         extracted = _run_source(ex["closure"], name, ex, stdin, timeout)
@@ -1518,16 +1568,23 @@ def _compare_runs(code: str, name: str, ex: dict, inputs: list[str], timeout: in
                      "stderr": extracted["stderr"][-200:],
                      "verdict": extracted["verdict"]})
         label = f"input {index + 1} ({stdin[:60]!r})"
-        if set_aside_failures and not any(
+        verdict, why = _judge(original, extracted)
+        if set_aside_failures and verdict is None and not any(
                 run["cut"] or run["done"] for run in (original, extracted)):
             aside.append(label)
             continue
-        verdict, why = _judge(original, extracted)
-        if unrepeatable is None and (verdict is False or (verdict is True and not repeated)):
+        further = 0
+        if verdict is False and not confirmed:
+            further = 2
+        elif verdict is True and not repeated:
+            further = 1
+        while further and unrepeatable is None:
+            further -= 1
             repeated = True
             again = _run_source(code, name, ex, stdin, timeout)
-            if not again["done"] or again["cut"] or _comparable(again) != _comparable(original):
+            if again["cut"] or _comparable(again) != _comparable(original):
                 unrepeatable = f"{label}: the original does not repeat its own result"
+        confirmed = confirmed or (verdict is False and unrepeatable is None)
         judged.append((verdict, f"{label}: {why}"))
     if unrepeatable:
         return runs, None, unrepeatable
@@ -1589,14 +1646,26 @@ def extract_function(code: str, language: str, function_name: str,
     `passed` is true only if, for every input, both runs finish the call, the
     function's own body starts during it in both, and they print and return the
     same. It is false, with a `reason`, when the extracted program fails or
-    differs where the original works. It is null, with a `warning`, when there
-    is nothing sound to compare: the original fails or does not repeat itself,
-    output was cut, the function never ran, or the result shows only an
-    address. A pass speaks for the inputs tried and no others, and a random
-    result can agree by chance.
+    differs where the original works, or both fail with a different exception
+    type or message. It is null, with a `warning`, when there is nothing sound
+    to compare: both fail the same way, the original alone fails or does not
+    repeat itself, output was cut, the function never ran, or the result shows
+    only an address.
+
+    `random` is seeded with 0 before the import and again before the call, in
+    every run, so a seed the program sets at import is replaced before the call.
+    A pass speaks for the inputs tried and no others. Other sources of chance
+    (`secrets`, the time) can agree by chance, and can also, rarely, give a
+    false. Not compared: stderr, anything written after the call returns
+    (atexit, threads still running), what a custom `repr` or `str` leaves out,
+    and what the call changes without printing or returning it.
+
+    Both were run as imported modules. `extracted_program` run as a script has
+    `__name__ == "__main__"`, which is not what was verified.
 
     Without `test_inputs`, the default inputs are used, and one on which neither
-    the original nor the extraction completes the call is set aside: `passed`
+    the original nor the extraction completes the call is set aside (unless they
+    fail differently): `passed`
     can then be true if at least one input was compared and all compared ones
     match, with a `warning` saying which were set aside. Inputs the caller gives
     are all required.

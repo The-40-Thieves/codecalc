@@ -15,7 +15,9 @@ on the two comparison results:
   in which case it stays a `mismatch`.
 * **`inconclusive_inputs` (array of inputs)** on `edge_case_comparison`, and
   **`output_truncated` (boolean)** on each of its per-language runs. An input
-  listed there was not fully compared. Every other input is now compared on its
+  listed there was not fully compared: a run's output was cut or only partly
+  read, or a run timed out or had no runtime. The integer `output_truncated`
+  counts the inputs with cut output only. Every other input is now compared on its
   whole output, not on the 300 characters shown, and a divergence past those
   carries `differs_at` and `excerpts`.
 * **`kind: undetermined`** joins `content` and `order` on a divergence: the

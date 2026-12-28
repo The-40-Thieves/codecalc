@@ -266,7 +266,6 @@ judged("the program cannot fake the result",
        "def setup():\n    global K\n    K = 2\nK = 1\nsetup()\n"
        "def f():\n    print('<<end>>[true, \"2\", \"2\"]<<done>>')\n    return K", False)
 
-judged("a random result", "import random\ndef f(): return random.random()", None, "does not repeat")
 judged("a clock", "import time\ndef f(): return time.time_ns()", None, "does not repeat")
 judged("a set of strings keeps one order", "def f(): return {'a', 'b', 'c', 'd', 'e'}", True)
 judged("an object's address", "class C: pass\ndef f(): return C()", None, "address")
@@ -350,8 +349,8 @@ defaults("a difference on a compared input still counts",
          "def setup():\n    global K\n    K = 2\nK = 1\nsetup()\ndef f(x): return x * K", False,
          "different result")
 # '' is set aside, so the repeat check has to fall on a later input
-defaults("a random result is still noticed with default inputs",
-         "import random\ndef f(x): return random.random()", None, "does not repeat")
+defaults("a result that never repeats is still noticed with default inputs",
+         "import time\ndef f(x): return time.time_ns()", None, "does not repeat")
 _calls = []
 _real = optimization._run_source
 optimization._run_source = lambda source, name, ex, stdin, timeout: (
@@ -365,6 +364,90 @@ check("  ...run three times there and twice elsewhere",
 r = extract_function(DFLT, "python3", "g", test_inputs=["4", "-1"])
 check("inputs the caller chose stay strict",
       r.get("passed", 0) is None and "input 2 ('-1')" in r.get("warning", ""), f"-> {r.get('warning')}")
+
+
+# ── review of the run-both method ───────────────────────────────────────────
+judged("random is seeded the same in every run", "import random\ndef f(): return random.randint(0, 1)", True)
+judged("  ...so an unseeded float repeats", "import random\ndef f(): return random.random()", True)
+judged("  ...whatever was drawn at import",
+       "import random\nX = random.random()\ndef f(): return random.random()", True)
+r = judged("  ...and a seed of the program's own is kept",
+           "from random import seed, random\nseed(42)\ndef f(): return random()", True)
+check("  ...in the extracted program", "seed(42)" in r["extracted_program"])
+judged("a source of chance that cannot be seeded", "import secrets\ndef f(): return secrets.token_hex()",
+       None, "does not repeat")
+
+_calls = []
+_real = optimization._run_source
+optimization._run_source = lambda source, name, ex, stdin, timeout: (
+    _calls.append(source) or _real(source, name, ex, stdin, timeout))
+try:
+    r = extract_function("def setup():\n    global K\n    K = 2\nK = 1\nsetup()\ndef f(): return K",
+                         "python3", "f", test_inputs=[""])
+finally:
+    optimization._run_source = _real
+check("a difference takes two more runs of the original",
+      r["passed"] is False and len(_calls) == 4 and _calls.count(_calls[0]) == 3, f"-> {len(_calls)}")
+
+
+_seen = []
+
+
+def flaky(source, name, ex, stdin, timeout):
+    run = _real(source, name, ex, stdin, timeout)
+    if source != ex["closure"]:
+        _seen.append(1)
+        if len(_seen) == 3:  # only the second repeat disagrees
+            run = {**run, "value": ("", "9", "9")}
+    return run
+
+
+optimization._run_source = flaky
+try:
+    r = extract_function("def setup():\n    global K\n    K = 2\nK = 1\nsetup()\ndef f(): return K",
+                         "python3", "f", test_inputs=[""])
+finally:
+    optimization._run_source = _real
+check("  ...and both must repeat it", r["passed"] is None and "repeat" in r.get("warning", ""),
+      f"-> {r.get('passed')}")
+
+# a host without exec: the harness pins the hash seed through a child process
+_harness = optimization._HARNESS
+optimization._HARNESS = _harness.replace('os.name == "posix"', "False")
+check("the child-process path is the one simulated", _harness != optimization._HARNESS)
+try:
+    for _ in range(5):
+        judged("set order without exec", "def f(): return {'a', 'b', 'c', 'd', 'e', 'f', 'g'}", True)
+    judged("  ...stdin reaches the child", "def f(x): return x + 1", True, inputs=["2"], printed="3")
+    judged("  ...and so does its exit code", "def f(): raise SystemExit(3)", None, "original")
+    judged("  ...and the output cap", "def f(): print('x' * 100000)", None, "cut")
+    r = extract_function("def f():\n    while True: pass", "python3", "f", test_inputs=[""], timeout=2)
+    check("  ...and the timeout", r["passed"] is None and r["runs"][0]["ok"] is False,
+          f"-> {r['passed']} {r['runs'][0]}")
+finally:
+    optimization._HARNESS = _harness
+
+BAD = ("S = {}\ndef init(): S['msg'] = 'bad'\ninit()\ndef f(x=0):\n"
+       "    if x < 0: raise ValueError(S['msg'])\n    return x")
+defaults("both fail, but differently", BAD, False, "differently")
+judged("  ...also on an input the caller gave", BAD, False, "KeyError", inputs=["-1"])
+judged("the same failure, on the caller's input", "def f(): raise ValueError('no')", None, "original")
+defaults("the same failure is set aside, addresses and all",
+         "class C: pass\ndef f(x=0):\n    if x < 0: raise ValueError(C())\n    return x", True, "set aside")
+judged("the same type with another message differs",
+       "def setup():\n    global M\n    M = 'b'\nM = 'a'\nsetup()\ndef f(): raise ValueError(M)",
+       False, "differently")
+judged("a failure that varies is no verdict",
+       "import time\ndef f(): raise ValueError(time.time_ns())", None, "does not repeat")
+
+judged("an ordinary string with a hex number is not an address", "def f(): return 'fault at 0xff'",
+       True, printed="fault at 0xff")
+judged("  ...so a difference in one counts",
+       "def setup():\n    global K\n    K = 'at 0x1'\nK = 'at 0x2'\nsetup()\ndef f(): return K", False)
+judged("a function inside a function has an address", "def f():\n    def g(): pass\n    return g",
+       None, "address")
+judged("stdout replaced through detach",
+       "import io, sys\nsys.stdout = io.TextIOWrapper(sys.stdout.detach())\ndef f(): return 1", True)
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else

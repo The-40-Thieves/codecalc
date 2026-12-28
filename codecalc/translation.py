@@ -413,11 +413,13 @@ def compare_edge_cases(snippets: dict[str, str],
     restore the old order-insensitive comparison (only "content" divergences
     are then reported).
 
-    An input on which any language's output was cut is listed in
-    `inconclusive_inputs` and counted in `output_truncated`: it was not fully
-    compared, so its absence from `divergences` is not agreement. Outputs that
-    are whole are still compared whole there, and a cut one up to where it was
-    cut.
+    An input on which any language's run did not finish cleanly for a reason
+    outside its program (output cut or only partly read, a timeout, no runtime)
+    is listed in `inconclusive_inputs`: it was not fully compared, so its
+    absence from `divergences` is not agreement. `output_truncated` counts those
+    with cut output. Outputs that are whole are still compared whole there, and
+    a cut one up to where it was cut. An ordinary failure of a program is
+    compared like any other result.
 
     Offline-capable: no LLM needed, snippets must be provided per language.
 
@@ -437,12 +439,16 @@ def compare_edge_cases(snippets: dict[str, str],
     results = []
     divergences = []
     inconclusive = []
+    truncated = 0
     for stdin in inputs:
         row = {"input": stdin[:60], "runs": {}}
         full_stdout = {}
+        unfinished = False
         seen = {}  # language -> (ran, kept stdout, whether it was cut)
         for lang, code in snippets.items():
             r = _run(lang, code, stdin, timeout)
+            unfinished = unfinished or any(
+                r.get(key) for key in ("error", "timed_out", "output_error"))
             full_stdout[lang] = _normalize(r.get("stdout", ""))
             seen[lang] = (_ran(r), *_kept_stdout(r))
             # "stdout" is normalized (NORMALIZE_TOLERANCE); "stdout_raw" is
@@ -463,7 +469,9 @@ def compare_edge_cases(snippets: dict[str, str],
                 timeout_message=f"{lang} timed out after {timeout}s (wall-clock)",
             )
             row["runs"][lang] = run_entry
-        if any(r["output_truncated"] for r in row["runs"].values()):
+        cut = any(r["output_truncated"] for r in row["runs"].values())
+        truncated += cut
+        if cut or unfinished:
             inconclusive.append(stdin)
         kinds = {pair: _pair_difference(seen[pair[0]], seen[pair[1]])
                  for pair in itertools.combinations(row["runs"], 2)}
@@ -487,6 +495,6 @@ def compare_edge_cases(snippets: dict[str, str],
         "divergence_count": len(divergences),
         "results": results,
         "divergences": divergences,
-        "output_truncated": len(inconclusive),
+        "output_truncated": truncated,
         "inconclusive_inputs": inconclusive,
     }

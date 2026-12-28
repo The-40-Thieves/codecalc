@@ -2304,6 +2304,19 @@ check("an input that was not fully compared is named in full", _e["inconclusive_
       f"-> {_e['inconclusive_inputs']}")
 
 
+# a run that did not finish for a reason outside the program is not compared
+for _label, _run_result in (
+        ("partly read", {**ok("1"), "output_error": "stdout: read failed"}),
+        ("timed out", rte(timed_out=True, verdict="TLE")),
+        ("with no runtime", {"ok": False, "stdout": "", "stderr": "", "error": "node is not installed"})):
+    _e = _rows({"a": _run_result, "b": _run_result})
+    check(f"an input {_label} on every side is listed",
+          _e["inconclusive_inputs"] == ["i"] and _e["output_truncated"] == 0,
+          f"-> {_e['inconclusive_inputs']} {_e['output_truncated']}")
+_e = _rows({"a": rte(), "b": rte()})
+check("an ordinary failure on both sides stays comparable", _e["inconclusive_inputs"] == [])
+
+
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else
       "\n=== ALL TRANSLATION-VERIFICATION TESTS PASS ===")
 sys.exit(1 if FAILS else 0)
