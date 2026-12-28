@@ -1243,14 +1243,29 @@ def _is_main_guard(stmt: ast.stmt) -> bool:
             and any(isinstance(x, ast.Constant) and x.value == "__main__" for x in sides))
 
 
-def _sets_process_state(stmt: ast.stmt) -> bool:
-    """A `setrecursionlimit` or `seed` call: kept, since a deep function needs
-    the one and a seeded result the other."""
+def _chance_setters(tree: ast.Module) -> set[str]:
+    """How `tree` spells `random.seed` and `random.setstate`."""
+    found: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            found.update(f"{a.asname or a.name}.{setter}" for a in stmt.names
+                         if a.name == "random" for setter in ("seed", "setstate"))
+        elif isinstance(stmt, ast.ImportFrom) and stmt.module == "random" and not stmt.level:
+            found.update(a.asname or a.name for a in stmt.names
+                         if a.name in ("seed", "setstate"))
+    return found
+
+
+def _sets_process_state(stmt: ast.stmt, setters: set[str]) -> bool:
+    """A `setrecursionlimit` call or one of `random`'s `setters`: kept, since a
+    deep function needs the one and a seeded result the other."""
     if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
         return False
     func = stmt.value.func
     called = (getattr(func, "attr", None), getattr(func, "id", None))
-    return "setrecursionlimit" in called or "seed" in called
+    if "setrecursionlimit" in called:
+        return True
+    return isinstance(func, (ast.Name, ast.Attribute)) and ast.unparse(func) in setters
 
 
 def _global_names(source: str, mode: str = "exec") -> tuple[set[str], set[str]]:
@@ -1302,9 +1317,10 @@ def _py_extract(code: str, name: str, call: str | None = None) -> dict | None:
         except SyntaxError as exc:
             return {"ok": False, "error": f"parse error in call: {exc}"}
 
+    setters = _chance_setters(tree)
     keep = {i for i, stmt in enumerate(tree.body)
             if stmt is target or isinstance(stmt, (ast.Import, ast.ImportFrom))
-            or _sets_process_state(stmt)}
+            or _sets_process_state(stmt, setters)}
 
     def names_used(stmt: ast.stmt) -> set[str]:
         try:
@@ -1399,7 +1415,16 @@ def harness(source, name, line, call, call_reads, token):
         handle.write(source)
     write, stream = os.write, sys.stdout
     repr_, str_, int_, float_, bad = repr, str, int, float, ValueError
-    type_, seed, anything, failed = type, random.seed, BaseException, Exception
+    type_, anything, failed = type, BaseException, Exception
+    seed, setstate, seeded = random.seed, random.setstate, []
+    # not a value a program is likely to seed with itself
+    chance = 0x636F646563616C63
+
+    def noting(real):
+        def noted(*args, **kwargs):
+            seeded.append(True)
+            return real(*args, **kwargs)
+        return noted
     dumps = json.dumps
 
     def emit(text):
@@ -1438,7 +1463,8 @@ def harness(source, name, line, call, call_reads, token):
             sys.setprofile(None)  # seen once is enough: no further overhead
 
     try:
-        seed(0)  # the same chance in every run, at import and at the call
+        seed(chance)  # the same chance in every run
+        random.seed, random.setstate = noting(seed), noting(setstate)
         exec(compile(source, path, "exec", dont_inherit=True), space)
         if "sys" in call_reads:
             space.setdefault("sys", sys)
@@ -1448,7 +1474,9 @@ def harness(source, name, line, call, call_reads, token):
             space["__cc_args"] = args
         code = None if call is None else compile(call, "<call>", "eval", dont_inherit=True)
         emit("<<" + token + ":begin>>")
-        seed(0)
+        random.seed, random.setstate = seed, setstate
+        if not seeded:  # a program's own seeding stands, so that losing it shows
+            seed(chance)
         threading.setprofile(watch)
         sys.setprofile(watch)
         result = space[name](*args) if code is None else eval(code, space)
@@ -1553,7 +1581,7 @@ def _compare_runs(code: str, name: str, ex: dict, inputs: list[str], timeout: in
     verdict unless they fail differently, and the reason returned with a pass
     says how many were.
 
-    A difference is only held against the extraction when two further runs of
+    A difference is only held against the extraction when four further runs of
     the original both repeat the first. Where everything agrees, the original is
     also run twice on the first input compared, so one that varies (time) is
     noticed.
@@ -1575,7 +1603,7 @@ def _compare_runs(code: str, name: str, ex: dict, inputs: list[str], timeout: in
             continue
         further = 0
         if verdict is False and not confirmed:
-            further = 2
+            further = 4
         elif verdict is True and not repeated:
             further = 1
         while further and unrepeatable is None:
@@ -1652,11 +1680,12 @@ def extract_function(code: str, language: str, function_name: str,
     repeat itself, output was cut, the function never ran, or the result shows
     only an address.
 
-    `random` is seeded with 0 before the import and again before the call, in
-    every run, so a seed the program sets at import is replaced before the call.
-    A pass speaks for the inputs tried and no others. Other sources of chance
-    (`secrets`, the time) can agree by chance, and can also, rarely, give a
-    false. Not compared: stderr, anything written after the call returns
+    `random` is seeded alike in every run before the import, and again before
+    the call unless the program called `random.seed` or `random.setstate`
+    during the import. A pass speaks for the inputs tried and no others. Chance
+    from outside `random`'s own state (your own `Random()` instances, numpy,
+    `secrets`, the time) can agree by chance, and can also give a false. Line
+    numbers in exception messages are compared as they are. Not compared: stderr, anything written after the call returns
     (atexit, threads still running), what a custom `repr` or `str` leaves out,
     and what the call changes without printing or returning it.
 

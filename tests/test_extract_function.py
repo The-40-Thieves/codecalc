@@ -386,8 +386,8 @@ try:
                          "python3", "f", test_inputs=[""])
 finally:
     optimization._run_source = _real
-check("a difference takes two more runs of the original",
-      r["passed"] is False and len(_calls) == 4 and _calls.count(_calls[0]) == 3, f"-> {len(_calls)}")
+check("a difference takes four more runs of the original",
+      r["passed"] is False and len(_calls) == 6 and _calls.count(_calls[0]) == 5, f"-> {len(_calls)}")
 
 
 _seen = []
@@ -397,7 +397,7 @@ def flaky(source, name, ex, stdin, timeout):
     run = _real(source, name, ex, stdin, timeout)
     if source != ex["closure"]:
         _seen.append(1)
-        if len(_seen) == 3:  # only the second repeat disagrees
+        if len(_seen) == 5:  # only the fourth repeat disagrees
             run = {**run, "value": ("", "9", "9")}
     return run
 
@@ -408,8 +408,25 @@ try:
                          "python3", "f", test_inputs=[""])
 finally:
     optimization._run_source = _real
-check("  ...and both must repeat it", r["passed"] is None and "repeat" in r.get("warning", ""),
+check("  ...and all must repeat it", r["passed"] is None and "repeat" in r.get("warning", ""),
       f"-> {r.get('passed')}")
+
+# a seed the extraction left out shows, however the program set it
+for _label, _setup in (
+        ("through a helper", "def set_seed(s=42): random.seed(s)\nset_seed()"),
+        ("...with the value the harness might use", "def set_seed(s=0): random.seed(s)\nset_seed()"),
+        ("through setstate", "def restore(): random.setstate(random.Random(5).getstate())\nrestore()"),
+        ("by a from-import", "from random import seed\ndef set_seed(): seed(7)\nset_seed()")):
+    judged(f"a seed set {_label}", f"import random\n{_setup}\ndef f(): return random.random()",
+           False, "different")
+
+r = judged("only random's own seed is kept",
+           "class DB:\n    def seed(self): pass\ndb = DB()\ndb.seed()\ndef f(): return 1", True)
+check("  ...not another object's", "db.seed()" not in r["extracted_program"])
+for _setup, _kept in (("import random as r\nr.seed(1)\ndef f(): return r.random()", "r.seed(1)"),
+                      ("from random import seed as s, random\ns(1)\ndef f(): return random()", "s(1)")):
+    r = judged(f"a seed spelled {_kept}", _setup, True)
+    check("  ...is in the extracted program", _kept in r["extracted_program"])
 
 # a host without exec: the harness pins the hash seed through a child process
 _harness = optimization._HARNESS
