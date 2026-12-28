@@ -29,6 +29,10 @@ COUNT = [0]
 TIMEOUT = 120
 
 
+# Names below hold characters a Windows code page cannot print.
+sys.stdout.reconfigure(errors="backslashreplace")
+
+
 def check(name, cond, detail=""):
     COUNT[0] += 1
     print(f"{'PASS' if cond else 'FAIL':4} {name} {detail}")
