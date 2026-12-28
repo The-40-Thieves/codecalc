@@ -376,6 +376,11 @@ jobs:
       - name: doctor diagnostics (degraded environments)
         shell: bash
         run: uv run --no-sync --no-build python tests/test_doctor.py
+      # No native binary in this job, so this checks the Python probe and prints
+      # SKIP for the Rust one; the sandbox job checks both.
+      - name: runtime probe needs the compile tool (fallback probe)
+        shell: bash
+        run: uv run --no-sync --no-build python tests/test_runtime_probe.py
       # `tier` (resolution vs reliability) on list_languages/runtimes_status,
       # plus the fail-first proof that scripts/check_runtime_tiers.py actually goes
       # red on a seeded wrong tier — run here, not just as its own CI job, so the
@@ -719,6 +724,11 @@ jobs:
           backend=$(uv run --no-sync --no-build python -c 'from codecalc import executor; print(executor.backend())')
           echo "backend: $backend"
           [ "$backend" = "rust" ] || { echo "::error::backend is '$backend', expected 'rust' — the suite would be testing the fallback."; exit 1; }
+      - name: runtime probe needs the compile tool (native and fallback probes)
+        shell: bash
+        env:
+          CODECALC_REQUIRE_NATIVE: '1'
+        run: uv run --no-sync --no-build python tests/test_runtime_probe.py
       # The MCP surface is how every consumer reaches this code. A tool that raises on import, or a
       # schema the SDK rejects, is invisible to every test above — they all call the functions
       # directly. This spawns the real server over stdio and round-trips it.

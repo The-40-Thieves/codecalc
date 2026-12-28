@@ -146,6 +146,20 @@ with tempfile.TemporaryDirectory(prefix="codecalc-capprobe-") as _td_a:
 # testability `timeout=`/`drain_timeout=` kwargs turned down), not a
 # reimplementation of its timeout handling — this exercises the actual fix,
 # not a copy of it that could drift from the real code.
+def _running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # Linux: the state is the first field after the ")" that ends the name
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return True  # no /proc here (macOS), or just collected: ask again
+    return stat.rpartition(")")[2].split()[0] != "Z"
+
+
 if executor.IS_WINDOWS:
     check("descendant-reap-on-probe-timeout check ran "
           "(skipped: POSIX-only liveness check)", True)
@@ -199,13 +213,13 @@ else:
               _marker.exists())
         if _marker.exists():
             _gpid = int(_marker.read_text().strip())
-            try:
-                os.kill(_gpid, 0)
-                _alive = True
-            except ProcessLookupError:
-                _alive = False
-            except PermissionError:
-                _alive = True
+            # A killed process stays visible to `os.kill(pid, 0)` until init
+            # collects it, so give it a moment, and count a zombie as dead.
+            for _ in range(100):
+                _alive = _running(_gpid)
+                if not _alive:
+                    break
+                time.sleep(0.05)
             check("a SIGTERM-ignoring descendant the wrapped binary spawned "
                   "is REAPED via SIGKILL, not leaked, when the "
                   "`--capabilities` probe subprocess times out",

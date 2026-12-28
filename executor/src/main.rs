@@ -489,6 +489,12 @@ fn first_cmd(template: &[&'static str]) -> &'static str {
         .unwrap_or("")
 }
 
+/// The command `probe` checks first: the compile tool when there is a compile
+/// step, otherwise the runtime `run` launches. `secondary_cmd` is the second.
+fn probe_cmd(lang: &Lang) -> &'static str {
+    first_cmd(lang.compile.unwrap_or(lang.run))
+}
+
 /// A SECOND executable `lang`'s plan needs, beyond the compile tool that
 /// decides whether it resolves at all — or None when there isn't one.
 /// Mirrors `codecalc/registry.py`'s `secondary_command` (see its docstring
@@ -523,12 +529,7 @@ fn probe() -> serde_json::Value {
         let available = if let Some(tool) = wrapped_tool(lang.name) {
             plan_supported(lang.name, cfg!(windows)) && on_path(tool) && on_path("bash")
         } else {
-            // Compiled languages have all-placeholder run templates ({exe});
-            // their real runtime is the compile command's first binary.
-            let cmd = match first_cmd(lang.run) {
-                "" => first_cmd(lang.compile.unwrap_or(&[])),
-                c => c,
-            };
+            let cmd = probe_cmd(lang);
             let primary_available = if cmd.is_empty() || cmd == "bash" || cmd == "sh" {
                 on_path(if cmd.is_empty() { "bash" } else { cmd })
             } else {
@@ -2158,6 +2159,14 @@ mod tests {
             Some("java"),
             "kotlin's run step launches java directly; kotlinc resolving says nothing about it"
         );
+    }
+
+    #[test]
+    fn kotlin_is_probed_from_its_compiler_first() {
+        // With `run`'s `java` checked first, the second check was `java` again
+        // and nothing ever looked for `kotlinc`.
+        let kotlin = canonical("kotlin").expect("kotlin is registered");
+        assert_eq!(probe_cmd(kotlin), "kotlinc");
     }
 
     #[test]
