@@ -231,7 +231,8 @@ def check_one_answer() -> None:
     for label, (body, words) in UNANSWERABLE.items():
         r = logic.z3_check(DECLS + body if not label.startswith("only") else body)
         check(f"z3_check refuses: {label}",
-              r.get("ok") is False and "result" not in r and words in str(r.get("error")), f"-> {r}")
+              r.get("ok") is False and "result" not in r and words in str(r.get("error"))
+              and r.get("code") in ("permission_denied", "validation"), f"-> {r}")
     for label, (body, verdict) in ANSWERABLE.items():
         r = logic.z3_check(DECLS + body)
         check(f"z3_check answers: {label}", r.get("ok") is True and r.get("result") == verdict, f"-> {r}")

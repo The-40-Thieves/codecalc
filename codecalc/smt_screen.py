@@ -235,11 +235,13 @@ def screen(script: str) -> dict | None:
     except ValueError as exc:
         return _invalid(str(exc))
     if not commands:
-        return {"ok": False, "error": "empty SMT-LIB2 script: nothing to check. "
-                                      "An empty script is trivially satisfiable, "
-                                      "which is not an answer to any question."}
+        return errors.error_result(
+            errors.VALIDATION,
+            "empty SMT-LIB2 script: nothing to check. An empty script is trivially "
+            "satisfiable, which is not an answer to any question.")
     if not checked:
-        return {"ok": False, "error": "script has no (check-sat); z3 would report "
-                                      "the state of an unchecked solver, not a verdict: "
-                                      "end the script with (check-sat)"}
+        return errors.error_result(
+            errors.VALIDATION,
+            "script has no (check-sat); z3 would report the state of an unchecked solver, "
+            "not a verdict: end the script with (check-sat)")
     return None
