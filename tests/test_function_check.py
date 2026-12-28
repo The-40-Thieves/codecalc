@@ -617,6 +617,10 @@ for source_value, target_js, returns, expected in (
     ("{2**60: 1, 3: 3**40}", "new Map([[3, 3n ** 40n + 1n], [2 ** 60, 1]])", "map[int,int]", "mismatch"),
     ("{2**60: 1, 3: 3**40}", "new Map([[3, 3n ** 40n], [2 ** 60, 1]])", "map[int,int]", "inconclusive"),
     ("{1: 2**60, 9: 2**61}", "new Map([[9, 2 ** 61], [1, 2n ** 60n + 1n]])", "map[int,int]", "mismatch"),
+    # The rounded key lands below the exact one, so the two change places.
+    ("{2**60 + 1: 1, 2**60 + 2: 1}", "new Map([[2n ** 60n + 1n, 1], [2 ** 60 + 2, 1]])", "map[int,int]", "inconclusive"),
+    ("{2**60 + 1: 1, 2**60 + 2: 1}", "new Map([[2n ** 60n + 1n, 2], [2 ** 60 + 2, 1]])", "map[int,int]", "mismatch"),
+    ("{1: 1, 5: 1}", "new Map([[1n, 1], [6n, 1]])", "map[int,int]", "mismatch"),
     ("[3**40, 2**60]", "[3n ** 40n, 2 ** 60]", "list[int]", "inconclusive"),
     ("[3**40, 2**60]", "[3n ** 40n + 1000000n, 2 ** 60]", "list[int]", "mismatch"),
     ("[3**40, 2**60, 1]", "[3n ** 40n, 2 ** 60, 2]", "list[int]", "mismatch"),

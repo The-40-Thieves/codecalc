@@ -1636,7 +1636,8 @@ def _why_not_loaded(raw: dict, function: _Function) -> str:
     complaint = None if raw.get("ok") else function.builder.complaint_in(lines, function.spec.code)
     if complaint is None and raw.get("phase") == "compile":
         complaint = lines[-1] if lines else "it printed no error"
-    if complaint and "codecalcMisdeclared" in complaint and "cannot infer" in complaint:
+    # Go words this in two ways, depending on its version.
+    if complaint and "codecalcMisdeclared" in complaint and re.search("cannot infer|without instantiation", complaint):
         return "is a generic function, which cannot be checked; add a wrapper with concrete types"
     if complaint is not None:
         signature = function.builder.signature(function.spec, function.params, function.returns)
@@ -1735,13 +1736,16 @@ def _compare(a, b, rule: FloatRule) -> int:
 
 
 def _compare_maps(a: dict, b: dict, rule: FloatRule) -> int:
-    # Integer keys pair up in number order, which rounding keeps. Every other key
+    # An exact integer key that both have pairs with itself. The other integer keys
+    # pair up in number order, which rounding keeps between them. Every other key
     # pairs with its exact equal.
-    numbers = [sorted(filter(_is_int, m)) for m in (a, b)]
+    exact = [{k for k in m if _is_int(k) and not isinstance(k, _Rounded)} for m in (a, b)]
+    shared = exact[0] & exact[1]
+    numbers = [sorted(k for k in m if _is_int(k) and k not in shared) for m in (a, b)]
     others = [{encode(k): k for k in m if not _is_int(k)} for m in (a, b)]
     if others[0].keys() != others[1].keys():
         return _DIFFERENT
-    pairs = list(zip(*numbers, strict=True)) + [(k, others[1][text]) for text, k in others[0].items()]
+    pairs = [(k, k) for k in shared] + list(zip(*numbers, strict=True)) + [(k, others[1][text]) for text, k in others[0].items()]
     outcome = _SAME
     for x, y in pairs:
         if _is_int(x):
