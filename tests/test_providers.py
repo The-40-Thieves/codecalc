@@ -92,7 +92,11 @@ def test_local_provider_preserves_the_execution_result_contract() -> None:
 
     result = provider.execute(spec)
 
-    check("local provider executes successfully", result["ok"] is True)
+    ran = result["ok"] is True
+    check("local provider executes successfully", ran)
+    if not ran:  # say why: this once failed on a CI runner and left no reason
+        print("  ", {k: result.get(k) for k in (
+            "verdict", "phase", "exit_code", "timed_out", "duration_ms", "error", "stderr")})
     check("local provider preserves stdout", result["stdout"].strip() == "provider")
     check("local provider preserves the result contract version",
           result["contract_version"] == contract.CONTRACT_VERSION)

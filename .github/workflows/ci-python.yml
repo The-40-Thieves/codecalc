@@ -263,6 +263,9 @@ jobs:
       - name: translation verification gate
         shell: bash
         run: uv run --no-sync --no-build python tests/test_translation_verify.py
+      - name: extract_function gate
+        shell: bash
+        run: uv run --no-sync --no-build python tests/test_extract_function.py
       # The typed value format function comparison reads: exact spelling pinned,
       # malformed text from untrusted programs refused with ValueError.
       - name: typed values (encode, decode, same)

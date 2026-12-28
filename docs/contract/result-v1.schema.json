@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/The-40-Thieves/codecalc/main/docs/contract/result-v1.schema.json",
   "title": "codecalc execution result",
-  "description": "The result contract for codecalc's execution tools, version 1.21.0. Generated from codecalc/contract.py by scripts/check_contract.py \u2014 edit the module, not this file.",
+  "description": "The result contract for codecalc's execution tools, version 1.22.0. Generated from codecalc/contract.py by scripts/check_contract.py \u2014 edit the module, not this file.",
   "type": "object",
   "required": [
     "ok",
@@ -1000,6 +1000,7 @@
         "inconclusive",
         "total",
         "cases",
+        "output_truncated",
         "grade",
         "grade_basis",
         "grade_rules_version"
@@ -1133,6 +1134,11 @@
             }
           }
         },
+        "output_truncated": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many test inputs had output over the cap on either side. Any at all means passed is false."
+        },
         "grade": {
           "type": "string",
           "enum": [
@@ -1188,7 +1194,8 @@
             "mismatched",
             "inconclusive",
             "total",
-            "cases"
+            "cases",
+            "output_truncated"
           ],
           "properties": {
             "ok": {
@@ -1318,6 +1325,11 @@
                   }
                 }
               }
+            },
+            "output_truncated": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "How many test inputs had output over the cap on either side. Any at all means passed is false."
             }
           }
         },
@@ -1551,7 +1563,9 @@
         "languages",
         "divergence_count",
         "results",
-        "divergences"
+        "divergences",
+        "output_truncated",
+        "inconclusive_inputs"
       ],
       "properties": {
         "ok": {
@@ -1572,6 +1586,18 @@
         "divergence_count": {
           "type": "integer",
           "minimum": 0
+        },
+        "output_truncated": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many inputs had at least one run's output over the cap."
+        },
+        "inconclusive_inputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The inputs, in full, that were not fully compared. Their absence from divergences is not agreement."
         },
         "results": {
           "type": "array",
@@ -1595,7 +1621,8 @@
                     "stdout",
                     "stdout_raw",
                     "verdict",
-                    "stderr"
+                    "stderr",
+                    "output_truncated"
                   ],
                   "properties": {
                     "ok": {
@@ -1619,6 +1646,10 @@
                     },
                     "stderr": {
                       "type": "string"
+                    },
+                    "output_truncated": {
+                      "type": "boolean",
+                      "description": "This run's output went over the cap, so only its first part exists."
                     },
                     "code": {
                       "type": "string",
@@ -1672,13 +1703,26 @@
                   "type": "string"
                 }
               },
+              "differs_at": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Present when outputs that look the same in their shown part differ later: the character offset where they first do."
+              },
+              "excerpts": {
+                "type": "object",
+                "description": "Present with differs_at: language -> its output from there.",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
               "kind": {
                 "type": "string",
                 "enum": [
                   "content",
-                  "order"
+                  "order",
+                  "undetermined"
                 ],
-                "description": "content: the output (or ok-status) itself differs \u00b7 order: same lines, same ok-status, different order."
+                "description": "content: the output (or ok-status) itself differs \u00b7 order: same lines, same ok-status, different order \u00b7 undetermined: certainly different, but output was cut and which of the two cannot be told."
               },
               "runs": {
                 "type": "object",

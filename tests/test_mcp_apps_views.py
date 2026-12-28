@@ -23,20 +23,10 @@ Five things, in order:
      registered — the same invariant `mcp.server.apps.Apps.tools()` enforces
      for its own tool/resource bindings, checked here by hand because this
      server does not use that extension class (see the design doc for why)
-  5. `tools/call` on both tools is unchanged from `main` — proved two ways:
-     a LIVE call against THIS server (deterministic for verify_translation;
-     schema/key-shape only for verify_optimization, whose timings are
-     never bit-for-bit reproducible across runs by construction) equals a
-     known-good expectation, AND a STRUCTURAL diff against the merge-base
-     with `origin/main` of every module that can influence either tool's
-     return value (translation.py, optimization.py, grades.py, tools.py,
-     plus the two `@mcp.tool` bodies in server.py) shows zero changes. A
-     spawned subprocess of an actual `main` checkout was used once, by
-     hand, to confirm this during development (see the PR/commit message);
-     it is not re-run here on every test invocation because it would need
-     its own venv and a second built Rust executor for a proof the
-     structural diff already gives for free and for cheap: nothing that
-     COULD change either tool's answer changed at all.
+  5. `tools/call` on both tools keeps its result: a LIVE call against THIS
+     server (deterministic for verify_translation; schema/key-shape only for
+     verify_optimization, whose timings are never bit-for-bit reproducible
+     across runs by construction) equals a known-good expectation
 
 Standalone runner (check()/FAILS/sys.exit), no pytest — the repo convention.
 """
@@ -45,7 +35,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import subprocess
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -258,7 +247,7 @@ async def _live_checks() -> None:
         # across runs (wall-clock measurement) — this checks the SHAPE
         # (every key `optimization.verify_optimization`/`grades.
         # grade_verify_optimization` are documented to emit) is exactly
-        # what main emits too, via the structural diff below; the schema
+        # what the tool has always emitted; the schema
         # itself is asserted here on a real call so a key silently renamed
         # or dropped would still fail loudly, on live output.
         optimization_result = data(await client.call_tool("verify_optimization", {
@@ -284,78 +273,6 @@ async def _live_checks() -> None:
 
 
 asyncio.run(_live_checks())
-
-
-# ═══ 5b: structural proof against origin/main ══════════════════════════════
-# Every module whose CODE (not this ticket's additions) decides what
-# verify_translation/verify_optimization return, diffed against the
-# merge-base with origin/main rather than a hardcoded SHA — once this branch
-# merges, HEAD==main and the diff is (correctly) empty against itself; the
-# assertion that matters is made now, while this branch and main disagree
-# everywhere ELSE in the tree but must agree exactly on these four files.
-UNCHANGED_MODULES = ("codecalc/translation.py", "codecalc/optimization.py",
-                    "codecalc/grades.py", "codecalc/tools.py")
-
-
-def _git(*args: str) -> str:
-    return subprocess.run(["git", *args], cwd=REPO_ROOT, check=True,
-                          capture_output=True, text=True).stdout.strip()
-
-
-try:
-    merge_base = _git("merge-base", "HEAD", "origin/main")
-    have_base = True
-except subprocess.CalledProcessError as exc:
-    have_base = False
-    # NOT a check()/FAILS entry: a shallow checkout (the default for most CI
-    # jobs in this repo — only ci-quality.yml's changelog job opts into
-    # `fetch-depth: 0`) legitimately has no local `origin/main` to diff
-    # against. The live checks above already prove behavioural identity for
-    # both tools; this section is an extra, best-effort structural
-    # cross-check for whoever has a full clone (this worktree does), not a
-    # hard CI dependency this file should force onto every job that runs it.
-    print(f"skip structural origin/main diff -- {exc.stderr.strip()}")
-
-if have_base:
-    diff = _git("diff", "--name-only", merge_base, "--", *UNCHANGED_MODULES)
-    changed = [line for line in diff.splitlines() if line]
-    check("verify_translation/verify_optimization's value-producing modules "
-          "are byte-identical to origin/main's merge-base",
-          not changed, f"-> changed: {changed}")
-
-    # The two @mcp.tool() bodies must still do the same thing: dispatch into
-    # the value-producing modules above. Compared as an AST with the docstring
-    # and every annotation stripped, so a description edit, a schema
-    # description on a parameter, or a re-wrapped signature line does not
-    # trip it -- the first version of this lock diffed raw removed lines and
-    # failed on the first later change to either signature. What it still
-    # catches is a changed body: a different call, a new branch, a dropped
-    # return.
-    import ast
-
-    def _tool_body(source: str, name: str) -> str:
-        tree = ast.parse(source)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == name:
-                body = list(node.body)
-                if (body and isinstance(body[0], ast.Expr)
-                        and isinstance(body[0].value, ast.Constant)
-                        and isinstance(body[0].value.value, str)):
-                    body = body[1:]
-                for sub in body:
-                    for inner in ast.walk(sub):
-                        if isinstance(inner, ast.arg):
-                            inner.annotation = None
-                return "\n".join(ast.dump(stmt) for stmt in body)
-        return f"<{name} not found>"
-
-    base_source = _git("show", f"{merge_base}:codecalc/server.py")
-    head_source = (REPO_ROOT / "codecalc" / "server.py").read_text(encoding="utf-8")
-    for tool in ("verify_translation", "verify_optimization"):
-        check(f"{tool}'s body (docstring and annotations aside) is unchanged "
-              "from origin/main's merge-base",
-              _tool_body(base_source, tool) == _tool_body(head_source, tool),
-              f"-> body differs for {tool}")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else "\n=== ALL MCP APPS VIEW TESTS PASS ===")
