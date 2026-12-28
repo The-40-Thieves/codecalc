@@ -16,7 +16,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from codecalc import executor
+from codecalc import executor, optimization
 from codecalc.optimization import _py_extract, extract_function
 
 FAILS = []
@@ -324,6 +324,47 @@ for label, code in (
         ("__doc__", "'2'\ndef f(): return __doc__"),
         ("__subclasses__", "class B: pass\nclass C(B): pass\ndef f(): return len(B.__subclasses__())")):
     judged(f"{label} finds what was left out", code, False, "different result")
+
+
+# ── default inputs the original itself cannot take are set aside ────────────
+def defaults(name, code, want, say="", call=None, fn="f"):
+    r = extract_function(code, "python3", fn, call=call)
+    why = r.get("reason" if want is False else "warning", "")
+    check(name, r.get("passed", 0) is want and say in why and (bool(say) or not why),
+          f"-> passed={r.get('passed')} {why or r.get('error', '')}")
+    return r
+
+
+DFLT = ("K=3\ndef h(x): return x*K\ndef f(n):\n    return h(n)+1\n"
+        "def g(n):\n    if n<0: raise ValueError('neg')\n    return n**0.5\n")
+defaults("a function of one argument gets a verdict", DFLT, True, "of 7 default inputs were set aside")
+defaults("  ...and so does one that raises on some", DFLT, True, "set aside", fn="g")
+defaults("nothing set aside, nothing said", DFLT, True, call="f(2)")
+defaults("no input the original completes: no verdict", "def f(a, b, c, d): return 1", None,
+         "no input could be compared")
+defaults("the extraction completes an input the original does not",
+         "def f(x=0): return x\ndef check():\n    global f\n    real = f\n    def f(x=0):\n"
+         "        if x == 1: raise ValueError\n        return real(x)\ncheck()", None,
+         "completes a call the original does not")
+defaults("a difference on a compared input still counts",
+         "def setup():\n    global K\n    K = 2\nK = 1\nsetup()\ndef f(x): return x * K", False,
+         "different result")
+# '' is set aside, so the repeat check has to fall on a later input
+defaults("a random result is still noticed with default inputs",
+         "import random\ndef f(x): return random.random()", None, "does not repeat")
+_calls = []
+_real = optimization._run_source
+optimization._run_source = lambda source, name, ex, stdin, timeout: (
+    _calls.append(stdin) or _real(source, name, ex, stdin, timeout))
+try:
+    extract_function("def f(x): return x", "python3", "f")
+finally:
+    optimization._run_source = _real
+check("  ...run three times there and twice elsewhere",
+      _calls.count("0") == 3 and _calls.count("") == 2 and _calls.count("1") == 2, f"-> {_calls}")
+r = extract_function(DFLT, "python3", "g", test_inputs=["4", "-1"])
+check("inputs the caller chose stay strict",
+      r.get("passed", 0) is None and "input 2 ('-1')" in r.get("warning", ""), f"-> {r.get('warning')}")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else

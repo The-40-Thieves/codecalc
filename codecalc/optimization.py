@@ -1481,7 +1481,9 @@ def _judge(original: dict, extracted: dict) -> tuple[bool | None, str]:
     if original["cut"] or extracted["cut"]:
         return None, "output was cut, so it was not all compared"
     if not original["done"]:
-        return None, "the original does not complete this call, so there is nothing to compare"
+        return None, ("the extracted program completes a call the original does not"
+                      if extracted["done"] else
+                      "the original does not complete this call, so there is nothing to compare")
     if not extracted["done"]:
         return False, "the extracted program fails where the original works"
     if _comparable(original) != _comparable(extracted):
@@ -1493,37 +1495,54 @@ def _judge(original: dict, extracted: dict) -> tuple[bool | None, str]:
     return True, ""
 
 
-def _compare_runs(code: str, name: str, ex: dict, inputs: list[str],
-                  timeout: int) -> tuple[list[dict], bool | None, str]:
+def _compare_runs(code: str, name: str, ex: dict, inputs: list[str], timeout: int,
+                  set_aside_failures: bool) -> tuple[list[dict], bool | None, str]:
     """Run the extracted closure and the original on every input.
+
+    With `set_aside_failures` (the inputs are the default ones, not the
+    caller's), an input on which neither completes the call is left out of the
+    verdict, and the reason returned with a pass says how many were.
 
     A difference is only held against the extraction when a second run of the
     original repeats the first. Where everything agrees, the original is also
-    run twice on the first input, so one that varies (random, time) is noticed.
+    run twice on the first input compared, so one that varies (random, time) is
+    noticed.
     """
-    runs, judged, unrepeatable = [], [], None
+    runs, judged, aside = [], [], []
+    unrepeatable, repeated = None, False
     for index, stdin in enumerate(inputs):
         original = _run_source(code, name, ex, stdin, timeout)
         extracted = _run_source(ex["closure"], name, ex, stdin, timeout)
-        verdict, why = _judge(original, extracted)
-        label = f"input {index + 1} ({stdin[:60]!r})"
-        check_again = verdict is False or (index == 0 and verdict is True)
-        if check_again and unrepeatable is None:
-            again = _run_source(code, name, ex, stdin, timeout)
-            if not again["done"] or again["cut"] or _comparable(again) != _comparable(original):
-                unrepeatable = f"{label}: the original does not repeat its own result"
-        judged.append((verdict, f"{label}: {why}"))
         runs.append({"input": stdin[:60], "ok": extracted["ok"],
                      "stdout": extracted["stdout"][:400],
                      "stderr": extracted["stderr"][-200:],
                      "verdict": extracted["verdict"]})
+        label = f"input {index + 1} ({stdin[:60]!r})"
+        if set_aside_failures and not any(
+                run["cut"] or run["done"] for run in (original, extracted)):
+            aside.append(label)
+            continue
+        verdict, why = _judge(original, extracted)
+        if unrepeatable is None and (verdict is False or (verdict is True and not repeated)):
+            repeated = True
+            again = _run_source(code, name, ex, stdin, timeout)
+            if not again["done"] or again["cut"] or _comparable(again) != _comparable(original):
+                unrepeatable = f"{label}: the original does not repeat its own result"
+        judged.append((verdict, f"{label}: {why}"))
     if unrepeatable:
         return runs, None, unrepeatable
     for wanted in (False, None):
         for verdict, why in judged:
             if verdict is wanted:
                 return runs, verdict, why
-    return runs, True, ""
+    if not judged:
+        return runs, None, (f"no input could be compared: neither the original nor the "
+                            f"extraction completes the call on any of the {len(aside)} "
+                            "default inputs")
+    note = (f"{len(aside)} of {len(inputs)} default inputs were set aside, since neither "
+            "the original nor the extraction completes the call on them: "
+            + ", ".join(aside)) if aside else ""
+    return runs, True, note
 
 
 def _generic_extract(code: str, name: str, language: str) -> dict | None:
@@ -1573,7 +1592,14 @@ def extract_function(code: str, language: str, function_name: str,
     differs where the original works. It is null, with a `warning`, when there
     is nothing sound to compare: the original fails or does not repeat itself,
     output was cut, the function never ran, or the result shows only an
-    address. A pass speaks for the inputs tried and no others.
+    address. A pass speaks for the inputs tried and no others, and a random
+    result can agree by chance.
+
+    Without `test_inputs`, the default inputs are used, and one on which neither
+    the original nor the extraction completes the call is set aside: `passed`
+    can then be true if at least one input was compared and all compared ones
+    match, with a `warning` saying which were set aside. Inputs the caller gives
+    are all required.
 
     Other languages get best-effort block extraction (imports + function body)
     and are NOT run, with or without `call`: `executed` is false, `passed` is
@@ -1619,7 +1645,8 @@ def extract_function(code: str, language: str, function_name: str,
     #
     # Cost of the change, measured: 0.38s -> 0.67s per call.
     inputs = test_inputs if test_inputs else DEFAULT_EDGE_INPUTS
-    runs, passed, why = _compare_runs(code, function_name, ex, inputs, timeout)
+    runs, passed, why = _compare_runs(code, function_name, ex, inputs, timeout,
+                                      set_aside_failures=not test_inputs)
     result = {
         "ok": True, "language": language, "function": function_name,
         "extracted_program": ex["program"],
@@ -1632,4 +1659,6 @@ def extract_function(code: str, language: str, function_name: str,
         result["reason"] = why
     elif passed is None:
         result["warning"] = f"no verdict. {why}"
+    elif why:  # a pass that did not use every input
+        result["warning"] = why
     return result

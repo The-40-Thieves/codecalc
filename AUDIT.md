@@ -332,7 +332,8 @@ network-blocking shim. Each has a security-relevant design decision:
     whose only gate was correctness could be accepted on the strength of both
     versions crashing. Same fix, same tests.
 12. **extract_function**: python3 is read from its syntax tree (no regex on
-    code), then the extraction and the original are both run and compared;
+    code), then the extraction and the original are both run and compared (a
+    default input neither one completes is set aside and named);
     other languages are extracted and not run. The harness that runs them is a
     program text holding `exec`/`eval` of the caller's own source and `call`;
     it runs only inside the sandbox, like the program a caller would submit.
