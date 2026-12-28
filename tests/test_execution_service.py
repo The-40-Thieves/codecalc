@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 
+from _helpers import run_state_dir
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import EmbeddedResource, ImageContent, ResourceLink
 
@@ -206,7 +207,7 @@ def test_managed_execution_preserves_a_good_result_when_cleanup_fails() -> None:
     provider = _CleanupFailsProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-cleanup-fail-") as root:
+    with run_state_dir("codecalc-cleanup-fail-") as root:
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         service = execution_service.ExecutionService(registry, supervisor=supervisor)
         result = service.execute(providers.ComputationSpec("python3", "kept-output"))
@@ -1502,7 +1503,7 @@ def _run_registry(*provs) -> providers.ProviderRegistry:
 def test_run_submit_returns_a_run_id_immediately_and_run_inspect_polls_to_terminal() -> None:
     registry = _run_registry(_FakeRunProvider())
     old = server._run_supervisor
-    with tempfile.TemporaryDirectory(prefix="codecalc-run-tools-") as root:
+    with run_state_dir("codecalc-run-tools-") as root:
         server._run_supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         try:
             submitted = server.run_submit("python3", "collected-output")
@@ -1537,7 +1538,7 @@ def test_run_submit_returns_a_run_id_immediately_and_run_inspect_polls_to_termin
 def test_run_inspect_reports_a_validation_error_for_an_unknown_run_id() -> None:
     registry = _run_registry(_FakeRunProvider())
     old = server._run_supervisor
-    with tempfile.TemporaryDirectory(prefix="codecalc-run-tools-unknown-") as root:
+    with run_state_dir("codecalc-run-tools-unknown-") as root:
         server._run_supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         try:
             result = server.run_inspect("does-not-exist")
@@ -1552,7 +1553,7 @@ def test_run_inspect_reports_a_validation_error_for_an_unknown_run_id() -> None:
 def test_run_cancel_is_idempotent_on_an_already_terminal_run() -> None:
     registry = _run_registry(_FakeRunProvider())
     old = server._run_supervisor
-    with tempfile.TemporaryDirectory(prefix="codecalc-run-tools-cancel-terminal-") as root:
+    with run_state_dir("codecalc-run-tools-cancel-terminal-") as root:
         server._run_supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         try:
             submitted = server.run_submit("python3", "x")
@@ -1591,7 +1592,7 @@ def test_run_cancel_honestly_reports_a_provider_that_cannot_cancel() -> None:
     provider = _FakeUncancellableRunningProvider()
     registry = _run_registry(provider)
     old = server._run_supervisor
-    with tempfile.TemporaryDirectory(prefix="codecalc-run-tools-uncancellable-") as root:
+    with run_state_dir("codecalc-run-tools-uncancellable-") as root:
         server._run_supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         try:
             submitted = server.run_submit("python3", "x", timeout=5)
@@ -1611,7 +1612,7 @@ def test_run_cancel_reaches_a_provider_that_supports_it() -> None:
     provider = _FakeCancellableProvider()
     registry = _run_registry(provider)
     old = server._run_supervisor
-    with tempfile.TemporaryDirectory(prefix="codecalc-run-tools-cancellable-") as root:
+    with run_state_dir("codecalc-run-tools-cancellable-") as root:
         server._run_supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         try:
             submitted = server.run_submit("python3", "x", timeout=5)
@@ -1659,7 +1660,7 @@ def test_run_cancel_on_the_real_local_provider_does_not_strand_the_result() -> N
     _run_supervisor.wait() returned the finished result immediately —
     this exercises the same sequence end to end through the MCP tools."""
     old = server._run_supervisor
-    with tempfile.TemporaryDirectory(prefix="codecalc-run-tools-real-local-") as root:
+    with run_state_dir("codecalc-run-tools-real-local-") as root:
         server._run_supervisor = run_supervisor.RunSupervisor(
             _real_local_registry(), state_dir=Path(root)
         )
@@ -1704,7 +1705,7 @@ def test_run_inspect_terminal_result_has_the_same_keys_as_execute_code() -> None
     exec_result = server.execute_code("python3", "print('parity')")
 
     old = server._run_supervisor
-    with tempfile.TemporaryDirectory(prefix="codecalc-run-tools-parity-") as root:
+    with run_state_dir("codecalc-run-tools-parity-") as root:
         server._run_supervisor = run_supervisor.RunSupervisor(
             _real_local_registry(), state_dir=Path(root)
         )
@@ -1771,7 +1772,7 @@ def test_max_output_kb_cannot_push_a_result_past_its_advertised_cap() -> None:
           len(stream_result.get("stdout", "")) <= ceiling_bytes + 64)
 
     old = server._run_supervisor
-    with tempfile.TemporaryDirectory(prefix="codecalc-run-output-cap-") as root:
+    with run_state_dir("codecalc-run-output-cap-") as root:
         server._run_supervisor = run_supervisor.RunSupervisor(
             _real_local_registry(), state_dir=Path(root)
         )
@@ -1806,7 +1807,7 @@ def test_first_terminal_run_inspect_reports_cleaned_state_accurately() -> None:
     completion. Refreshing status AFTER cleanup makes the first read accurate."""
     registry = _run_registry(_FakeRunProvider())
     old = server._run_supervisor
-    with tempfile.TemporaryDirectory(prefix="codecalc-run-f9-") as root:
+    with run_state_dir("codecalc-run-f9-") as root:
         server._run_supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         try:
             submitted = server.run_submit("python3", "x")
@@ -1841,7 +1842,7 @@ def test_run_submit_admission_cap_returns_resource_exhausted() -> None:
     provider = _FakeUncancellableRunningProvider()
     registry = _run_registry(provider)
     old = server._run_supervisor
-    with tempfile.TemporaryDirectory(prefix="codecalc-run-tools-cap-") as root:
+    with run_state_dir("codecalc-run-tools-cap-") as root:
         server._run_supervisor = run_supervisor.RunSupervisor(
             registry, state_dir=Path(root), max_active_runs=1,
         )

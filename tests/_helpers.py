@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import pathlib
 import sys
+import tempfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -86,3 +87,12 @@ def expected_tool_count() -> int:
         raise RuntimeError("README.md no longer states 'as **N MCP tools**'; update expected_tool_count()")
     return int(m.group(1))
 
+
+def run_state_dir(prefix: str) -> tempfile.TemporaryDirectory:
+    """A temporary directory a RunSupervisor may start runs in.
+
+    The supervisor holds its lock file there open until the process exits, and
+    Windows will not delete an open file. Only there is a failed clean-up
+    ignored; anywhere else it would hide a real leak.
+    """
+    return tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=os.name == "nt")

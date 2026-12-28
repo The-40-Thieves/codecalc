@@ -709,7 +709,8 @@ check("execute_code_stream: strict policy — packages.install never called",
 # provider_id == "local" to activate the dependency path, and for a real,
 # fast `print(...)` to actually execute once install "succeeds").
 
-import tempfile as _tempfile12
+
+from _helpers import run_state_dir
 
 from codecalc import providers as _providers12
 from codecalc import run_supervisor as _run_supervisor_mod12
@@ -717,7 +718,7 @@ from codecalc import run_supervisor as _run_supervisor_mod12
 _old_run_supervisor12 = _srv976._run_supervisor
 _real_local_registry12 = _providers12.ProviderRegistry(default_provider_id="local")
 _real_local_registry12.register(_providers12.LocalExecutionProvider())
-_run_state_dir12 = _tempfile12.TemporaryDirectory(prefix="codecalc-run-deps-")
+_run_state_dir12 = run_state_dir("codecalc-run-deps-")
 
 
 def _wait_run_future(run_id: str, timeout: float = 5.0) -> None:

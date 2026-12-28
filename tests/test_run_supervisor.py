@@ -11,6 +11,8 @@ import threading
 import time
 from pathlib import Path
 
+from _helpers import run_state_dir
+
 from codecalc import contract, providers, run_supervisor
 
 FAILS: list[str] = []
@@ -62,7 +64,7 @@ def test_lifecycle_is_provider_bound_and_cleanup_is_idempotent() -> None:
     provider = BlockingProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-") as root:
+    with run_state_dir("codecalc-runs-") as root:
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         handle = supervisor.start(providers.ComputationSpec("python3", "owned"))
         provider.entered.wait(1)
@@ -87,10 +89,11 @@ def test_journal_is_bounded_and_orphans_are_reconciled() -> None:
     provider = BlockingProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-") as root:
+    with run_state_dir("codecalc-runs-") as root:
         state_dir = Path(root)
         orphan = state_dir / "orphan.json"
         orphan.write_text(json.dumps({
+            "deadline": 0,  # an older version's record: no owner, long past
             "run_id": "orphan", "provider_id": provider.provider_id,
             "state": "running",
         }), encoding="utf-8")
@@ -147,7 +150,7 @@ def test_cleanup_is_capability_gated_and_does_not_crash_on_a_provider_without_it
     provider = NoCleanupCapabilityProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-nocleanup-") as root:
+    with run_state_dir("codecalc-runs-nocleanup-") as root:
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         handle = supervisor.start(providers.ComputationSpec("python3", "no crash"))
         supervisor.wait(handle.run_id, timeout=5)
@@ -203,7 +206,7 @@ def test_cancel_on_a_provider_that_cannot_cancel_leaves_the_run_collectible() ->
     provider = UncancellableBlockingProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-cancel-strand-") as root:
+    with run_state_dir("codecalc-runs-cancel-strand-") as root:
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         handle = supervisor.start(providers.ComputationSpec("python3", "not stranded"))
         provider.entered.wait(2)
@@ -242,7 +245,7 @@ def test_admission_cap_rejects_a_submission_past_the_limit() -> None:
     provider = BlockingProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-cap-") as root:
+    with run_state_dir("codecalc-runs-cap-") as root:
         supervisor = run_supervisor.RunSupervisor(
             registry, state_dir=Path(root), max_active_runs=1,
         )
@@ -357,7 +360,7 @@ def test_prune_never_deletes_a_still_active_runs_journal() -> None:
     registry = providers.ProviderRegistry(default_provider_id=fast_provider.provider_id)
     registry.register(stuck_provider)
     registry.register(fast_provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-prune-state-") as root:
+    with run_state_dir("codecalc-runs-prune-state-") as root:
         state_dir = Path(root)
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=state_dir, max_completed=1)
 
@@ -396,7 +399,7 @@ def test_prune_runs_on_terminal_collection_not_only_cleanup() -> None:
     fast_provider = _FastProvider()
     registry = providers.ProviderRegistry(default_provider_id=fast_provider.provider_id)
     registry.register(fast_provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-prune-collect-") as root:
+    with run_state_dir("codecalc-runs-prune-collect-") as root:
         state_dir = Path(root)
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=state_dir, max_completed=1)
         for i in range(4):
@@ -437,7 +440,7 @@ def test_a_provider_that_raises_becomes_a_terminal_failed_result_not_a_strand() 
     provider = _RaisingProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-raise-") as root:
+    with run_state_dir("codecalc-runs-raise-") as root:
         supervisor = run_supervisor.RunSupervisor(
             registry, state_dir=Path(root), max_active_runs=1)
         handle = supervisor.start(providers.ComputationSpec("python3", "boom"))
@@ -483,7 +486,7 @@ def test_a_completed_but_uninspected_run_frees_its_admission_slot() -> None:
     provider = _FastProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-slot-") as root:
+    with run_state_dir("codecalc-runs-slot-") as root:
         supervisor = run_supervisor.RunSupervisor(
             registry, state_dir=Path(root), max_active_runs=1)
         first = supervisor.start(providers.ComputationSpec("python3", "one"))
@@ -504,7 +507,7 @@ def test_a_completed_but_uninspected_run_frees_its_admission_slot() -> None:
 
 def test_recover_orphans_skips_an_unregistered_provider_without_crashing() -> None:
     """A journalled active run naming a provider NOT registered this
-    boot must not crash recover_orphans() — which runs at server IMPORT time.
+    boot must not crash recover_orphans() — which runs at server START.
     registry.select() raises UnknownProvider (a LookupError) for such a run;
     the pre-fix except (KeyError, OSError, ValueError, TypeError,
     JSONDecodeError) did not catch it, so a single stale journal took the whole
@@ -515,15 +518,17 @@ def test_recover_orphans_skips_an_unregistered_provider_without_crashing() -> No
     provider = BlockingProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-ghost-") as root:
+    with run_state_dir("codecalc-runs-ghost-") as root:
         state_dir = Path(root)
         ghost = state_dir / "ghost.json"
         ghost.write_text(json.dumps({
+            "deadline": 0,  # an older version's record: no owner, long past
             "run_id": "ghost", "provider_id": "not-registered-this-boot",
             "state": "running",
         }), encoding="utf-8")
         live = state_dir / "live.json"
         live.write_text(json.dumps({
+            "deadline": 0,  # an older version's record: no owner, long past
             "run_id": "live", "provider_id": provider.provider_id,
             "state": "running",
         }), encoding="utf-8")
@@ -578,7 +583,7 @@ def test_start_journals_the_workdir_before_the_runner_can_possibly_run() -> None
     journal_exists_immediately = False
     record = None
     runner_entered = False
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-journal-order-") as root:
+    with run_state_dir("codecalc-runs-journal-order-") as root:
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         try:
             handle = supervisor.start(
@@ -641,7 +646,7 @@ def test_start_pops_the_run_and_releases_its_workdir_when_pool_submit_raises() -
                 "stderr": "", "exit_code": 0, "unenforced": []}
 
     second_workdir = None
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-submit-fails-") as root:
+    with run_state_dir("codecalc-runs-submit-fails-") as root:
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         real_submit = supervisor._pool.submit
         calls = {"n": 0}
@@ -705,7 +710,7 @@ def test_reap_and_inspect_skip_a_record_with_no_future_yet() -> None:
     provider = providers.LocalExecutionProvider()
     registry = providers.ProviderRegistry(default_provider_id="local")
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-none-future-") as root:
+    with run_state_dir("codecalc-runs-none-future-") as root:
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         handle = run_supervisor.RunHandle(
             run_id="none-future-run", provider_id=provider.provider_id,
@@ -755,7 +760,7 @@ def test_start_runner_replaces_provider_dispatch_and_owns_a_workdir() -> None:
         return {"ok": True, "verdict": "OK", "stdout": "from-runner",
                 "stderr": "", "exit_code": 0, "unenforced": []}
 
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-workdir-") as root:
+    with run_state_dir("codecalc-runs-workdir-") as root:
         workdir = tempfile.mkdtemp(prefix="codecalc-deps-owned-")
         identity = executor._dir_identity(workdir)
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
@@ -803,7 +808,7 @@ def test_coded_run_failure_becomes_the_verbatim_terminal_result() -> None:
     def failing_runner() -> dict:
         raise run_supervisor.CodedRunFailure(dict(coded))
 
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-codedfail-") as root:
+    with run_state_dir("codecalc-runs-codedfail-") as root:
         workdir = tempfile.mkdtemp(prefix="codecalc-deps-codedfail-")
         identity = executor._dir_identity(workdir)
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
@@ -837,12 +842,13 @@ def test_recover_orphans_sweeps_an_uncleaned_workdir_for_a_terminal_run() -> Non
     provider = BlockingProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-workdir-sweep-") as root:
+    with run_state_dir("codecalc-runs-workdir-sweep-") as root:
         state_dir = Path(root)
         workdir = tempfile.mkdtemp(prefix="codecalc-deps-orphaned-")
         identity = executor._dir_identity(workdir)
         journal = state_dir / "orphan-terminal.json"
         journal.write_text(json.dumps({
+            "deadline": 0,  # an older version's record: no owner, long past
             "run_id": "orphan-terminal", "provider_id": provider.provider_id,
             "state": "finished", "workdir": workdir,
             "workdir_identity": list(identity), "workdir_cleaned": False,
@@ -868,12 +874,13 @@ def test_recover_orphans_sweeps_a_workdir_alongside_active_provider_recovery() -
     provider = BlockingProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-workdir-active-") as root:
+    with run_state_dir("codecalc-runs-workdir-active-") as root:
         state_dir = Path(root)
         workdir = tempfile.mkdtemp(prefix="codecalc-deps-active-orphan-")
         identity = executor._dir_identity(workdir)
         journal = state_dir / "orphan-active.json"
         journal.write_text(json.dumps({
+            "deadline": 0,  # an older version's record: no owner, long past
             "run_id": "orphan-active", "provider_id": provider.provider_id,
             "state": "running", "workdir": workdir,
             "workdir_identity": list(identity), "workdir_cleaned": False,
@@ -901,11 +908,12 @@ def test_recover_orphans_refuses_a_workdir_with_mismatched_identity() -> None:
     provider = BlockingProvider()
     registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-runs-workdir-mismatch-") as root:
+    with run_state_dir("codecalc-runs-workdir-mismatch-") as root:
         state_dir = Path(root)
         workdir = tempfile.mkdtemp(prefix="codecalc-deps-mismatch-")
         journal = state_dir / "orphan-mismatch.json"
         journal.write_text(json.dumps({
+            "deadline": 0,  # an older version's record: no owner, long past
             "run_id": "orphan-mismatch", "provider_id": provider.provider_id,
             "state": "finished", "workdir": workdir,
             "workdir_identity": [999999, 999999], "workdir_cleaned": False,

@@ -28,7 +28,7 @@ from .providers import (
     UnsupportedCapability,
     attach_receipt,
 )
-from .run_supervisor import RunSupervisor
+from .run_supervisor import RunStateUnavailable, RunSupervisor
 
 #: Re-exported beside the module that now builds the receipt (moved to
 #: providers.py in the fix-round merge — see attach_receipt), the
@@ -312,6 +312,8 @@ class ExecutionService:
                     requested_provider=exc.provider_id,
                     capability=exc.capability,
                 ))
+            except RunStateUnavailable as exc:
+                return contract.stamp(exc.as_result())
         finally:
             if dep_workdir is not None:
                 executor._rmtree_checked(dep_workdir, dep_workdir_identity)

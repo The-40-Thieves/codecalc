@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import sys
 import threading
 import time
 import uuid
@@ -27,6 +30,194 @@ _ACTIVE_STATES = frozenset({"running", "cancelling"})
 #: Terminal states: the future is done and `result` (if any) is final. Only
 #: journals in one of these are eligible for pruning.
 _TERMINAL_STATES = frozenset({"finished", "cleaned", "recovered"})
+#: How long past its deadline a record with NO owner (written by a version
+#: before ownership existed) must be before it counts as abandoned.
+_UNOWNED_GRACE_S = 3600
+#: Dead owners recovered at a time. Each costs an open file while it is locked,
+#: and a common limit is 256 for the whole process.
+_OWNER_BATCH = 32
+_WINDOWS = os.name == "nt"
+
+
+def _try_lock(fd: int) -> bool:
+    """Take an exclusive OS lock on `fd` without waiting; False if it is held.
+
+    The lock belongs to this open file, not to the process: two supervisors in
+    one process exclude each other exactly as two processes do. The system
+    drops it when the last copy of the handle closes, however its holder died.
+    Any error other than "held" is raised, never read as either answer.
+    """
+    try:
+        if _WINDOWS:
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
+
+
+#: Every lock file handle this process has open, and the guard that keeps a
+#: fork from landing between opening one and listing it here.
+_lock_fds: set[int] = set()
+_fds_guard = threading.Lock()
+
+
+def _close_lock(fd: int) -> None:
+    with _fds_guard:
+        _lock_fds.discard(fd)
+        os.close(fd)
+
+
+def _drop_in_child() -> None:
+    """Close a forked child's copies of our lock handles.
+
+    A lock lasts until its last copy closes, so a child still at work when
+    this process is killed (guarded.py forks one per symbolic call) would make
+    the dead look alive. Closing a copy does not unlock the parent's; an
+    explicit unlock would.
+    """
+    for fd in _lock_fds:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    _lock_fds.clear()
+    _fds_guard.release()
+
+
+if hasattr(os, "register_at_fork"):  # Windows has no fork
+    os.register_at_fork(before=_fds_guard.acquire,
+                        after_in_parent=_fds_guard.release,
+                        after_in_child=_drop_in_child)
+
+
+def _lock_file(path: Path, flags: int) -> int | None:
+    """Open and lock `path`; None if it is held, or was deleted meanwhile.
+
+    The last check matters: a lock on a file that is no longer at `path`
+    excludes nobody, because everyone else opens whatever is there now.
+    No child process can keep the lock alive after this one dies: `os.open`
+    handles close when a child starts another program, and `_drop_in_child`
+    closes them in one that was only forked.
+    """
+    with _fds_guard:
+        fd = os.open(path, os.O_RDWR | flags, 0o600)
+        _lock_fds.add(fd)
+    try:
+        if _try_lock(fd) and os.path.samestat(os.fstat(fd), path.stat()):
+            return fd
+    except FileNotFoundError:
+        pass  # deleted since we opened it: the same answer as "held", below
+    except BaseException:
+        _close_lock(fd)
+        raise
+    _close_lock(fd)
+    return None
+
+
+def _lock_dead_owner(path: Path) -> int | None:
+    """Lock an owner's file, which proves the owner is dead; None if it is
+    alive, or if this filesystem cannot say."""
+    try:
+        return _lock_file(path, 0)
+    except OSError:
+        return None
+
+
+def _retry_denied(operation: Callable[[], object], wait: bool = True) -> None:
+    """Run `operation`, trying again for about a quarter second if refused
+    (once only without `wait`).
+
+    Windows refuses to replace or delete a file while another process has it
+    open, and another codecalc sharing the directory opens every record to read
+    it. That is over in a moment; a real lack of permission is not, and is
+    raised.
+    """
+    for pause in (0.01, 0.03, 0.07, 0.15) if wait else ():
+        try:
+            operation()
+            return
+        except PermissionError:
+            time.sleep(pause)
+    operation()
+
+
+def _delete_lock_file(path: Path, fd: int) -> None:
+    """Delete a lock file and release it, in that order where the OS allows.
+
+    Deleting first leaves no moment in which someone else can lock a file that
+    is about to go. Windows refuses to delete an open file, so there it goes
+    after the close; if another process has opened it by then, that delete is
+    refused too and the file is left for the next sweep.
+    """
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        _close_lock(fd)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass  # still open elsewhere, or not ours to delete
+    else:
+        _close_lock(fd)
+
+
+def _owner_is_complete(fd: int, unread: set[str]) -> bool:
+    """Whether none of the `unread` run ids can be this owner's.
+
+    An owner lists each run in its lock file before writing the run's record,
+    so the list is never short. An empty one proves nothing.
+    """
+    if not unread:
+        return True
+    try:
+        with open(fd, encoding="utf-8", closefd=False) as lock:
+            runs = set(lock.read().split())
+    except (OSError, ValueError):
+        return False
+    return bool(runs) and runs.isdisjoint(unread)
+
+
+def _workdir_is_left(record: dict) -> bool:
+    """Whether the record names a dependency folder that still needs cleaning."""
+    if not record.get("workdir") or record.get("workdir_cleaned"):
+        return False
+    try:
+        os.lstat(str(record["workdir"]))
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False  # gone, or never a path
+    except OSError:
+        return True  # cannot tell
+    return True
+
+
+def _release_workdir(workdir: str, identity: tuple[int, int] | None) -> bool:
+    """Delete a run's dependency folder; True if nothing is left to do for it.
+
+    That is so when it is gone, and when it is refused as not provably ours: a
+    folder without an identity, or with another one, will never pass. It is
+    NOT so when the delete itself failed (a file in it still open, say): the
+    record must go on naming the folder, so that the next recovery tries again.
+    """
+    try:
+        os.lstat(workdir)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return True  # gone, or never a path
+    except OSError:
+        return identity is None  # cannot tell now
+    return (executor._rmtree_checked(workdir, identity) or identity is None
+            or executor._dir_identity(workdir) != identity)
+
+
+def _unowned_is_abandoned(record: dict) -> bool:
+    deadline = record.get("deadline")
+    if deadline is None:
+        return True
+    try:
+        return time.time() - float(deadline) > _UNOWNED_GRACE_S
+    except (TypeError, ValueError):
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +274,9 @@ class _Run:
     #: from "already released", the same distinction `cleaned` already
     #: makes for the provider's own side of a run.
     workdir_cleaned: bool = False
+    #: False while the record on disk is behind this one because writing it
+    #: failed; whatever touches the run next tries again (`_save`).
+    saved: bool = True
 
 
 class CodedRunFailure(Exception):
@@ -125,6 +319,34 @@ class TooManyActiveRuns(RuntimeError):
         )
 
 
+class RunStateUnavailable(RuntimeError):
+    """This supervisor cannot lock, list or record a run in the state directory.
+
+    Refused rather than run unprotected: without the lock another codecalc
+    sharing the directory could not tell a live run from a dead one, and
+    without the record nothing could clean up after a crash.
+    """
+
+    code = "run_state_unavailable"
+
+    def __init__(self, state_dir: Path, reason: OSError) -> None:
+        self.state_dir = state_dir
+        super().__init__(
+            f"cannot start a supervised run: recording it in the run state "
+            f"directory {state_dir} failed ({reason}); that directory must be "
+            "writable, have free space and support file locks, and "
+            "CODECALC_RUN_STATE_DIR can name another one"
+        )
+
+    def as_result(self) -> dict:
+        """The coded error both callers of `start()` return."""
+        return errors.error_result(
+            errors.INTERNAL, str(self), provider_error=self.code,
+            remedy="fix what the message names, or set CODECALC_RUN_STATE_DIR to "
+                   "another directory and restart codecalc",
+        )
+
+
 class RunSupervisor:
     """Own run identity, cancellation, collection, cleanup, and recovery.
 
@@ -145,18 +367,94 @@ class RunSupervisor:
         self.state_dir = state_dir
         self.max_completed = max_completed
         self.max_active_runs = max_active_runs
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        # Not created here: `codecalc status` and every other importer build a
+        # supervisor too, and an unusable directory must fail the run that needs
+        # it (`_claim_run`), not the import.
         self._pool = ThreadPoolExecutor(max_workers=workers,
                                         thread_name_prefix="codecalc-run")
         self._lock = threading.RLock()
         self._runs: dict[str, _Run] = {}
+        self._owners = state_dir / "owners"
+        #: Names this supervisor in every record it writes; None until its
+        #: first `start()`.
+        self.owner_id: str | None = None
+        #: The locked handle behind `owner_id`. Deliberately a bare descriptor
+        #: that nothing closes: a run can outlive the last reference to this
+        #: object, so only the end of the process may release it.
+        self._owner_fd: int | None = None
+
+    def _claim_run(self, run_id: str) -> None:
+        """Make `run_id` this supervisor's: list it in our own locked file,
+        taking one first if we have none. Called before the run's record is
+        written, so a record never names an owner whose lock is not held, and
+        the list is never missing a run that has a record
+        (`_owner_is_complete`)."""
+        moved: list[_Run] = []
+        try:
+            if self._owner_file_is_ours():
+                self._list_runs(self._owner_fd, [run_id])
+            else:
+                # The first run, or someone deleted the file or the whole
+                # directory. Then the runs whose record still matters move to
+                # the new owner. The old handle stays open and locked: if the
+                # directory was only renamed, its records still name that owner.
+                moved = [r for r in self._runs.values()
+                         if r.state in _ACTIVE_STATES or not r.saved
+                         or (r.workdir is not None and not r.workdir_cleaned)]
+                owner_id, fd = self._lock_new_file()
+                try:
+                    self._list_runs(fd, [*(r.handle.run_id for r in moved), run_id])
+                except OSError:
+                    _delete_lock_file(self._owners / f"{owner_id}.lock", fd)
+                    raise
+                self.owner_id, self._owner_fd = owner_id, fd
+        except OSError as exc:
+            raise RunStateUnavailable(self.state_dir, exc) from exc
+        for run in moved:
+            run.saved = False
+        self._save_behind()
+
+    def _owner_file_is_ours(self) -> bool:
+        """Whether the file we locked is still the one at our owner's path."""
+        if self._owner_fd is None:
+            return False
+        try:
+            return os.path.samestat(os.fstat(self._owner_fd),
+                                    (self._owners / f"{self.owner_id}.lock").stat())
+        except OSError:
+            return False
+
+    @staticmethod
+    def _list_runs(fd: int, run_ids: list[str]) -> None:
+        entry = "".join(f"\n{run_id}" for run_id in run_ids).encode()
+        if os.write(fd, entry) != len(entry):
+            raise OSError("the lock file could not be written in full")
+
+    def _lock_new_file(self) -> tuple[str, int]:
+        """A sweep may lock or delete a new file in the instant before our own
+        lock lands (no record names it yet, so it looks abandoned); then take
+        another."""
+        self._owners.mkdir(parents=True, exist_ok=True)
+        for _ in range(10):
+            owner_id = uuid.uuid4().hex
+            path = self._owners / f"{owner_id}.lock"
+            try:
+                fd = _lock_file(path, os.O_CREAT | os.O_EXCL)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
+                raise
+            if fd is not None:
+                return owner_id, fd
+        raise OSError(f"could not lock a new file in {self._owners}")
 
     def _path(self, run_id: str) -> Path:
         return self.state_dir / f"{run_id}.json"
 
-    def _write(self, run: _Run) -> None:
+    def _write(self, run: _Run, wait: bool = True) -> None:
         payload = {
             **asdict(run.handle),
+            "owner": self.owner_id,
             "state": run.state,
             "cleaned": run.cleaned,
             "updated_at": time.time(),
@@ -171,10 +469,45 @@ class RunSupervisor:
             payload["workdir"] = run.workdir
             payload["workdir_identity"] = run.workdir_identity
             payload["workdir_cleaned"] = run.workdir_cleaned
-        destination = self._path(run.handle.run_id)
+        self._write_record(self._path(run.handle.run_id), payload, wait=wait)
+
+    @staticmethod
+    def _write_record(destination: Path, payload: dict, *, wait: bool = True) -> None:
         temporary = destination.with_suffix(f".{uuid.uuid4().hex}.tmp")
-        temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-        temporary.replace(destination)
+        try:
+            temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+            _retry_denied(lambda: temporary.replace(destination), wait)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
+            raise
+
+    def _save(self, run: _Run, wait: bool = True) -> bool:
+        """Write the record of a run that has started; False if that failed.
+
+        Not raised: the run and its result are fine, and the caller asked for
+        those. `run.saved` remembers the debt. If this process dies before it
+        is paid, the record still says "running" and is recovered as such.
+        """
+        try:
+            self._write(run, wait=wait)
+        except OSError as exc:
+            first, run.saved = run.saved, False
+            if first:
+                with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
+                    print(f"codecalc: could not update the record of run "
+                          f"{run.handle.run_id}, will retry: {exc}", file=sys.stderr)
+        else:
+            run.saved = True
+        return run.saved
+
+    def _save_behind(self) -> None:
+        """Try again to write the records that are behind. Only the first
+        failure is waited out: each wait takes a moment."""
+        wait = True
+        for run in self._runs.values():
+            if not run.saved:
+                wait = self._save(run, wait=wait) and wait
 
     def start(self, spec: ComputationSpec, *, provider_id: str | None = None,
               capability_decision: object | None = None,
@@ -236,6 +569,7 @@ class RunSupervisor:
             active = sum(1 for r in self._runs.values() if r.state in _ACTIVE_STATES)
             if active >= self.max_active_runs:
                 raise TooManyActiveRuns(active, self.max_active_runs)
+            self._claim_run(handle.run_id)
             # Journal FIRST, submit SECOND (cross-vendor review): the run
             # record — `future=None` for this brief instant, see `_Run`'s own
             # comment — is built, inserted into `self._runs`, and WRITTEN TO
@@ -248,17 +582,20 @@ class RunSupervisor:
             # journal before the worker can possibly start closes that
             # window entirely, at the cost of one extra disk write for a
             # run that gets admission-rejected between the two steps, which
-            # cannot happen: both now happen inside the SAME lock, with
-            # nothing between them that can raise.
+            # cannot happen: both now happen inside the SAME lock, and either
+            # one failing undoes the insertion below.
             run = _Run(handle=handle, provider=provider, spec=spec,
                        capability_decision=capability_decision,
                        receipt_spec=receipt_spec, workdir=workdir,
                        workdir_identity=workdir_identity)
             self._runs[handle.run_id] = run
-            self._write(run)
             try:
+                try:
+                    self._write(run)
+                except OSError as exc:
+                    raise RunStateUnavailable(self.state_dir, exc) from exc
                 run.future = self._pool.submit(operation, *arguments)
-            except Exception:
+            except Exception as failure:
                 # cross-vendor review: `self._pool.submit()` CAN raise —
                 # ThreadPoolExecutor spawns worker threads lazily, and "cannot
                 # start new thread" under OS thread exhaustion is a real,
@@ -274,13 +611,21 @@ class RunSupervisor:
                 # workdir it owned (nothing else ever will now), and
                 # journal it TERMINAL with `workdir_cleaned` already true so
                 # a later `recover_orphans()` sweep does not try to re-clean
-                # an already-released path.
+                # an already-released path. A run whose FIRST write failed has
+                # no record to close. If closing one fails, delete it instead;
+                # failing that too, recovery closes it once this process ends.
                 del self._runs[handle.run_id]
-                if workdir is not None:
-                    executor._rmtree_checked(workdir, workdir_identity)
+                run.workdir_cleaned = (workdir is None
+                                       or _release_workdir(workdir, workdir_identity))
                 run.state = "finished"
-                run.workdir_cleaned = True
-                self._write(run)
+                if not isinstance(failure, RunStateUnavailable):
+                    try:
+                        self._write(run)
+                    except OSError:
+                        if not run.workdir_cleaned:
+                            raise failure from None  # the record names that folder: keep it
+                        with contextlib.suppress(OSError):
+                            self._path(handle.run_id).unlink(missing_ok=True)
                 raise
         return handle
 
@@ -332,6 +677,8 @@ class RunSupervisor:
             if (run.state in _ACTIVE_STATES and run.future is not None
                     and run.future.done()):
                 self._collect(run)
+            elif not run.saved:
+                self._save(run)
             return {
                 **asdict(run.handle),
                 "state": run.state,
@@ -340,56 +687,64 @@ class RunSupervisor:
 
     def _collect(self, run: _Run) -> dict:
         if run.result is None:
-            try:
-                result = dict(run.future.result())
-                # Same receipt execute_code always carries (fix round,
-                # review Important #2): start() bypasses ExecutionService.execute(),
-                # which is the only other place this gets attached, so without
-                # this a run_inspect terminal result was missing `provider`
-                # entirely — the one field a caller uses to see which limits the
-                # provider actually enforced.
-                # The receipt names the REQUEST as written (receipt_spec), not
-                # the enforced spec the broker narrowed for execution — the same
-                # invariant execution_service.execute holds on the sync path. So
-                # spec_hash/limits.requested reconcile to the request, while the
-                # `capabilities` block discloses what was denied/enforced.
-                run.result = attach_receipt(
-                    run.receipt_spec or run.spec, run.provider, result,
-                    capability_decision=run.capability_decision)
-            except Exception as exc:  # ANY failure must terminalize the run
-                # F1 (cross-vendor): a provider whose future RAISES —
-                # UnsupportedCapability, a transport error, or a failure while
-                # attach_receipt() builds the provenance block — must not
-                # strand the run in "running" forever with its admission slot
-                # held and its result unreachable via inspect(). Turn ANY
-                # exception into a TERMINAL, coded failure: inspectable exactly
-                # once, freeing the slot, and returning the same error contract
-                # every other failure does rather than re-raising inside a poll.
-                # Same class as the cancel-stranding fix above, different
-                # trigger (the future's own body raised).
-                run.result = self._failed_result(run, exc)
-            # Release a per-run dependency workdir HERE, unconditionally, on
-            # this run's first collection — whichever of inspect/wait/the
-            # next submission's opportunistic reap that turns out to be, and
-            # regardless of whether the run above succeeded or raised. This
-            # is what makes a fire-and-forget run_submit caller (one that
-            # never calls run_inspect at all) not leak: the workdir is owned
-            # by the RUN, not by the original caller's own stack frame, so
-            # the NEXT run_submit's `_reap_completed_locked()` call collects
-            # and releases it even if nobody ever asks about this run again.
-            if run.workdir is not None and not run.workdir_cleaned:
-                executor._rmtree_checked(run.workdir, run.workdir_identity)
-                run.workdir_cleaned = True
-            run.state = "finished"
-            self._write(run)
-            # fix round, review Important #3b: pruning on every
-            # terminal collection, not only from cleanup()/recover_orphans().
-            # A caller that only ever calls run_submit + run_inspect (never
-            # cleanup() directly) previously left the on-disk journal
-            # growing without the max_completed bound ever being applied at
-            # all until something ELSE happened to call cleanup().
-            self._prune()
+            self._settle(run)
+        elif not run.saved:
+            self._save(run)
         return run.result
+
+    def _settle(self, run: _Run, wait: bool = True) -> bool:
+        """Turn a completed future into this run's result, release what the run
+        held and record it. Never raises. False if the run folder refused a
+        write or a delete; without `wait` such a refusal is not waited out, and
+        pruning is left to a later call."""
+        try:
+            result = dict(run.future.result())
+            # Same receipt execute_code always carries (fix round,
+            # review Important #2): start() bypasses ExecutionService.execute(),
+            # which is the only other place this gets attached, so without
+            # this a run_inspect terminal result was missing `provider`
+            # entirely — the one field a caller uses to see which limits the
+            # provider actually enforced.
+            # The receipt names the REQUEST as written (receipt_spec), not
+            # the enforced spec the broker narrowed for execution — the same
+            # invariant execution_service.execute holds on the sync path. So
+            # spec_hash/limits.requested reconcile to the request, while the
+            # `capabilities` block discloses what was denied/enforced.
+            run.result = attach_receipt(
+                run.receipt_spec or run.spec, run.provider, result,
+                capability_decision=run.capability_decision)
+        except Exception as exc:  # ANY failure must terminalize the run
+            # F1 (cross-vendor): a provider whose future RAISES —
+            # UnsupportedCapability, a transport error, or a failure while
+            # attach_receipt() builds the provenance block — must not
+            # strand the run in "running" forever with its admission slot
+            # held and its result unreachable via inspect(). Turn ANY
+            # exception into a TERMINAL, coded failure: inspectable exactly
+            # once, freeing the slot, and returning the same error contract
+            # every other failure does rather than re-raising inside a poll.
+            # Same class as the cancel-stranding fix above, different
+            # trigger (the future's own body raised).
+            run.result = self._failed_result(run, exc)
+        # Release a per-run dependency workdir HERE, unconditionally, on
+        # this run's first collection — whichever of inspect/wait/the
+        # next submission's opportunistic reap that turns out to be, and
+        # regardless of whether the run above succeeded or raised. This
+        # is what makes a fire-and-forget run_submit caller (one that
+        # never calls run_inspect at all) not leak: the workdir is owned
+        # by the RUN, not by the original caller's own stack frame, so
+        # the NEXT run_submit's `_reap_completed_locked()` call collects
+        # and releases it even if nobody ever asks about this run again.
+        if run.workdir is not None and not run.workdir_cleaned:
+            run.workdir_cleaned = _release_workdir(run.workdir, run.workdir_identity)
+        run.state = "finished"
+        saved = self._save(run, wait=wait)
+        # fix round, review Important #3b: pruning on every
+        # terminal collection, not only from cleanup()/recover_orphans().
+        # A caller that only ever calls run_submit + run_inspect (never
+        # cleanup() directly) previously left the on-disk journal
+        # growing without the max_completed bound ever being applied at
+        # all until something ELSE happened to call cleanup().
+        return saved and (not wait or self._prune())
 
     def _failed_result(self, run: _Run, exc: Exception) -> dict:
         """A terminal, coded failure for a run whose future raised (F1).
@@ -430,9 +785,15 @@ class RunSupervisor:
         either way this SKIPS it rather than crashing every future
         `start()`/`inspect()` call on `.done()` of a bare None.
         """
+        # Every completed run is collected, which frees its slot, but only the
+        # first refusal by the run folder is waited out: the caller holds the
+        # lock, and a lasting refusal would otherwise cost that wait per run.
+        wait = True
         for run in list(self._runs.values()):
             if run.state in _ACTIVE_STATES and run.future is not None and run.future.done():
-                self._collect(run)
+                wait = self._settle(run, wait=wait) and wait
+        if wait:
+            self._save_behind()
 
     def wait(self, run_id: str, *, timeout: float | None = None) -> dict:
         with self._lock:
@@ -473,7 +834,7 @@ class RunSupervisor:
             if not run.provider.describe()["capabilities"].get("cancel"):
                 raise UnsupportedCapability(run.provider.provider_id, "cancel")
             run.state = "cancelling"
-            self._write(run)
+            self._save(run)
         try:
             run.provider.cancel(run_id)
         except Exception:
@@ -489,7 +850,7 @@ class RunSupervisor:
             with self._lock:
                 if run.state == "cancelling":
                     run.state = "running"
-                    self._write(run)
+                    self._save(run)
             raise
         return {"run_id": run_id, "cancelled": True, "state": "cancelling"}
 
@@ -497,6 +858,8 @@ class RunSupervisor:
         with self._lock:
             run = self._get(run_id)
             if run.cleaned:
+                if not run.saved:
+                    self._save(run)
                 return {"run_id": run_id, "cleaned": True, "already_cleaned": True}
             # Capability-gated, mirroring recover_orphans() below — which has
             # always checked this before calling provider.cleanup(). This site
@@ -514,11 +877,11 @@ class RunSupervisor:
                 run.provider.cleanup(run_id)
             run.cleaned = True
             run.state = "cleaned"
-            self._write(run)
+            self._save(run)
             self._prune()
             return {"run_id": run_id, "cleaned": True, "already_cleaned": False}
 
-    def _prune(self) -> None:
+    def _prune(self) -> bool:
         """Delete the oldest journal files beyond `max_completed` — but ONLY
         ones recorded as terminal (fix round, review Important #3b).
 
@@ -534,26 +897,58 @@ class RunSupervisor:
         nothing left to recover it from. Reading each candidate's own
         recorded `state` and excluding anything not in `_TERMINAL_STATES`
         makes a still-active run's journal ineligible for pruning no matter
-        how old it is.
+        how old it is. False if a delete was refused.
+
+        Nor is one whose dependency folder is still there and not marked
+        cleaned, whoever wrote it: recovery may have to leave that folder for
+        now, and the record is all that names it. Such records cannot pile up
+        beyond the folders themselves.
         """
-        candidates: list[Path] = []
+        candidates: list[tuple[float, Path]] = []
         for path in self.state_dir.glob("*.json"):
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
+                # Read here, not in the sort: another codecalc sharing this
+                # directory may prune the same file in between.
+                modified = path.stat().st_mtime
             except (OSError, ValueError, json.JSONDecodeError):
                 # Unreadable state is preserved, same policy
                 # recover_orphans() already follows: deleting it would turn
                 # an unreadable journal into a silently discarded one.
                 continue
-            if record.get("state") not in _TERMINAL_STATES:
+            if not isinstance(record, dict) or record.get("state") not in _TERMINAL_STATES:
                 continue
-            candidates.append(path)
-        candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-        for path in candidates[self.max_completed:]:
-            path.unlink(missing_ok=True)
+            if _workdir_is_left(record):
+                continue
+            candidates.append((modified, path))
+        candidates.sort(reverse=True)
+        wait = True
+        for _, path in candidates[self.max_completed:]:
+            try:
+                _retry_denied(lambda path=path: path.unlink(missing_ok=True), wait)
+            except OSError:
+                wait = False  # only the first refusal is waited out
+        return wait
 
     def recover_orphans(self) -> list[str]:
         """Recover every journal entry left behind by a crashed process.
+
+        Only a dead owner's. Every record names the supervisor that wrote it,
+        and that supervisor holds an OS lock on `owners/<owner>.lock` for as
+        long as its process lives, so getting the lock here proves it is gone:
+
+        - lock held: the owner is alive, the record and its folder are left;
+        - lock free: recovered, holding the lock throughout so that a second
+          server starting now skips them, then the lock file is deleted;
+        - lock file missing: nothing can be proved, so it is left alone;
+        - no owner (an older version wrote it): recovered if it has no
+          deadline or is over an hour past it, one server at a time.
+
+        A dead owner keeps its lock file while a record of its own could not be
+        recovered, or could not be read: with the file gone, the next start
+        would find it missing and never retry. An unreadable record does not
+        say whose it is, but each lock file lists its owner's runs, so one
+        that is corrupt for good holds back only its own owner's file.
 
         Two INDEPENDENT sweeps per journal file, not one: an ACTIVE run
         (running/cancelling when the process died) needs its PROVIDER side
@@ -570,14 +965,91 @@ class RunSupervisor:
         remove, and vice versa.
         """
         recovered: list[str] = []
-        for path in sorted(self.state_dir.glob("*.json")):
+        try:
+            next(self.state_dir.iterdir(), None)
+        except OSError:
+            # Absent (nothing ever ran here), not a directory, or unreadable.
+            # No record can be read, so there is nothing to recover and nothing
+            # to create; an unusable directory is reported by the first run.
+            return recovered
+        try:
+            locks = [p for p in self._owners.iterdir() if p.suffix == ".lock"]
+        except OSError:
+            locks = []  # no run has an owner yet, or nothing can be proved
+        unowned: int | None = None
+        try:
+            self._owners.mkdir(exist_ok=True)
+            unowned = _lock_file(self._owners / "unowned", os.O_CREAT)
+        except OSError:
+            pass  # cannot exclude another server: leave those records
+        try:
+            for start in range(0, len(locks), _OWNER_BATCH):
+                self._recover_owners(locks[start:start + _OWNER_BATCH], recovered)
+            if unowned is not None:
+                self._sweep({}, True, recovered)
+        finally:
+            if unowned is not None:
+                _close_lock(unowned)
+        self._prune()
+        return recovered
+
+    def _recover_owners(self, locks: list[Path], recovered: list[str]) -> None:
+        """Recover the runs of those `locks` whose owner is dead."""
+        dead: dict[str, int] = {}
+        try:
+            for lock in locks:
+                fd = _lock_dead_owner(lock)
+                if fd is not None:
+                    dead[lock.stem] = fd
+            if not dead:
+                return
+            # Read the records only now, with the locks held: a sweep that
+            # just finished has already rewritten the ones it recovered.
+            unfinished, unread = self._sweep(dead, False, recovered)
+            for owner in dead.keys() - unfinished:
+                if _owner_is_complete(dead[owner], unread):
+                    _delete_lock_file(self._owners / f"{owner}.lock", dead.pop(owner))
+        finally:
+            for fd in dead.values():
+                _close_lock(fd)
+
+    def _sweep(self, dead: dict[str, int], unowned: bool,
+               recovered: list[str]) -> tuple[set[str], set[str]]:
+        """Recover the records of `dead` owners and, if `unowned`, abandoned
+        records without one. Appends run ids to `recovered`; returns the
+        owners that still have a record left to recover, and the run ids whose
+        record could not be read."""
+        unfinished: set[str] = set()
+        unread: set[str] = set()
+        try:
+            # Not glob(): that hides a failure to list the directory, which
+            # would read as "no records left".
+            paths = sorted(p for p in self.state_dir.iterdir() if p.suffix == ".json")
+        except OSError:
+            return set(dead), unread
+        wait = True
+        for path in paths:
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(record, dict):
+                    raise ValueError("not a run record")
+                owner = record.get("owner")
+                if owner is not None and not isinstance(owner, str):
+                    raise ValueError("not an owner")
+            except FileNotFoundError:
+                continue  # another codecalc pruned it: it was finished
             except (OSError, ValueError, json.JSONDecodeError):
                 # Preserve unreadable state for operator inspection. Deleting
                 # it would turn a failed recovery into a false cleanup claim.
+                unread.add(path.stem)
+                continue
+            if owner is None:
+                if not unowned or not _unowned_is_abandoned(record):
+                    continue
+            elif owner not in dead:
                 continue
             changed = False
+            recovered_id: str | None = None
             if record.get("state") in _ACTIVE_STATES:
                 try:
                     provider = self.registry.select(str(record["provider_id"]))
@@ -585,8 +1057,8 @@ class RunSupervisor:
                     # the journal names a provider not registered THIS
                     # boot (a config change, a plugin not loaded yet). select()
                     # raises UnknownProvider — a LookupError NOT in the except
-                    # tuple below — and recover_orphans() runs at server IMPORT
-                    # time, so an uncaught raise here took the whole server down
+                    # tuple below — and recover_orphans() runs at server START,
+                    # so an uncaught raise here took the whole server down
                     # on the very restart the journal exists to survive, until
                     # the file was removed by hand. Treat it as unrecoverable-
                     # for-now journal state: PRESERVE the entry (the provider may
@@ -606,8 +1078,8 @@ class RunSupervisor:
                         # below does not catch that (deliberately — a RuntimeError
                         # there is a real defect, not unreadable journal state), so
                         # an orphaned LOCAL-provider run left over from a crash
-                        # aborted THIS loop entirely — which is called at server.py
-                        # IMPORT time, so it took the whole server down on the very
+                        # aborted THIS loop entirely — which runs at server
+                        # START, so it took the whole server down on the very
                         # restart the journal exists to survive. For a provider that
                         # cannot cancel, there is also nothing TO signal: a `local`
                         # run is a subprocess of the now-dead PARENT process, already
@@ -620,7 +1092,7 @@ class RunSupervisor:
                         record["state"] = "recovered"
                         record["cleaned"] = True
                         changed = True
-                        recovered.append(run_id)
+                        recovered_id = run_id
                     except (KeyError, OSError, ValueError, TypeError):
                         # Orphan cleanup is best-effort per journal entry; keep sweeping remaining entries.
                         pass
@@ -636,20 +1108,24 @@ class RunSupervisor:
             try:
                 if record.get("workdir") and not record.get("workdir_cleaned"):
                     identity = record.get("workdir_identity")
-                    executor._rmtree_checked(
-                        str(record["workdir"]),
-                        tuple(identity) if identity else None,
-                    )
-                    record["workdir_cleaned"] = True
-                    changed = True
+                    if _release_workdir(str(record["workdir"]),
+                                        tuple(identity) if identity else None):
+                        record["workdir_cleaned"] = True
+                        changed = True
             except (KeyError, OSError, ValueError, TypeError):
                 # Best-effort orphaned workdir removal; never fail startup on stale paths.
                 pass
+            done = (record.get("state") not in _ACTIVE_STATES
+                    and (not record.get("workdir") or record.get("workdir_cleaned")))
             if changed:
                 try:
-                    path.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+                    self._write_record(path, record, wait=wait)
                 except OSError:
                     # Journal state update is best-effort if the file is locked or unwritable.
-                    pass
-        self._prune()
-        return recovered
+                    done = wait = False  # and wait for no other in this sweep
+                else:
+                    if recovered_id is not None:
+                        recovered.append(recovered_id)
+            if owner is not None and not done:
+                unfinished.add(owner)
+        return unfinished, unread

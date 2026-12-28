@@ -360,7 +360,16 @@ _max_active_runs = _positive_int_env("CODECALC_MAX_ACTIVE_RUNS", 64)
 _run_supervisor = run_supervisor.RunSupervisor(
     _provider_registry, state_dir=_run_state_dir, max_active_runs=_max_active_runs
 )
-_run_supervisor.recover_orphans()
+
+
+def _recover_on_start() -> list[str]:
+    """Recover runs whose owner died. Called by `main()` when a server is about
+    to run, never on import: `codecalc status`, a test, or any other importer
+    is not a restart and must not touch the journal."""
+    if _run_supervisor is None:
+        return []
+    return _run_supervisor.recover_orphans()
+
 
 # one append-only audit sink for broker decisions and security-relevant
 # side effects (denied capability, refused install, cleanup). Defaults to
@@ -2037,13 +2046,18 @@ def run_submit(
             "wait for one to finish, then retry",
             active_runs=exc.active, limit=exc.limit,
         )
+    except run_supervisor.RunStateUnavailable as exc:
+        if dep_workdir is not None and os.path.lexists(dep_workdir):
+            executor._rmtree_checked(dep_workdir, dep_workdir_identity)
+        return exc.as_result()
     except Exception:
         # ANY OTHER failure between creating the workdir and a run record
         # actually owning it (LOW, cross-vendor review) leaves nothing else
         # to release it — `start()` raising here means no `_Run` was ever
         # inserted, so neither `_collect()` nor `recover_orphans()` will
-        # ever see this directory.
-        if dep_workdir is not None:
+        # ever see this directory. Unless `start()` got as far as owning it:
+        # then it has released it itself.
+        if dep_workdir is not None and os.path.lexists(dep_workdir):
             executor._rmtree_checked(dep_workdir, dep_workdir_identity)
         raise
     return {
@@ -3785,6 +3799,7 @@ def main() -> None:
                     file=sys.stderr,
                 )
                 raise SystemExit(2) from exc
+        _recover_on_start()
         mcp.run(
             transport="streamable-http",
             host=host,
@@ -3794,6 +3809,7 @@ def main() -> None:
             transport_security=transport_security,
         )
         return
+    _recover_on_start()
     mcp.run(transport="stdio")
 
 

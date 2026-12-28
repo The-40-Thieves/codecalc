@@ -1,0 +1,1209 @@
+"""Run ownership: a second codecalc recovers only runs whose owner is gone.
+
+Several codecalc processes can share one CODECALC_RUN_STATE_DIR. Every import
+of `codecalc.server` used to sweep that directory and "recover" every active
+record in it, live runs of another process included. The first half here uses
+real processes, because the thing under test is a lock the operating system
+drops when a process dies; the second half pins the narrow windows two real
+processes cannot be made to hit on demand.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import types
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+FAILS: list[str] = []
+
+
+def check(name: str, condition: object, detail: object = "") -> None:
+    ok = bool(condition)
+    print(f"{'PASS' if ok else 'FAIL':4} {name}" + ("" if ok else f"  {detail}"))
+    if not ok:
+        FAILS.append(name)
+
+
+# Ends its process without any cleanup when stdin closes (or it is killed).
+# Fills all eight workers, then queues one run that is already past its
+# deadline. `helper` is a child that outlives this process, started with
+# close_fds=False so only the lock handle's own non-inheritable flag keeps the
+# lock from travelling with it.
+OWNER = """
+import json, os, subprocess, sys, tempfile, time
+from codecalc import executor, providers, server
+def submit(timeout):
+    workdir = tempfile.mkdtemp(prefix="codecalc-deps-owner-")
+    handle = server._run_supervisor.start(
+        providers.ComputationSpec("python3", "pass", timeout=timeout),
+        provider_id="local", runner=lambda: time.sleep(600) or {},
+        workdir=workdir, workdir_identity=executor._dir_identity(workdir))
+    return handle.run_id, workdir
+runs = [submit(300) for _ in range(int(sys.argv[1]))] + [submit(0)]
+helper = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(120)"], close_fds=False,
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(json.dumps({"runs": runs, "helper": helper.pid}), flush=True)
+sys.stdin.read()
+os._exit(9)
+"""
+
+RECOVERER = """
+import json, sys
+from codecalc import server
+print("ready", flush=True)
+sys.stdin.readline()
+print(json.dumps(server._recover_on_start()), flush=True)
+"""
+
+
+def _env(state_dir: Path) -> dict[str, str]:
+    return {**os.environ, "CODECALC_RUN_STATE_DIR": str(state_dir),
+            "PYTHONPATH": str(ROOT)}
+
+
+def _popen(script: str, state_dir: Path, *args: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-c", script, *args], env=_env(state_dir), text=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+
+def _codecalc(state_dir: Path, *args: str) -> int:
+    """Run the real entry point; stdin at EOF makes the stdio server exit."""
+    return subprocess.run(
+        [sys.executable, "-m", "codecalc", *args], env=_env(state_dir),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=120, check=False).returncode
+
+
+def _import_server(state_dir: Path) -> int:
+    return subprocess.run(
+        [sys.executable, "-c", "import codecalc.server"], env=_env(state_dir),
+        stderr=subprocess.DEVNULL, timeout=120, check=False).returncode
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    # On Windows a venv's python.exe is a launcher, so killing it can return
+    # before the real interpreter is gone. Closing stdin makes the script
+    # os._exit(), which is as abrupt and is waited for properly.
+    if os.name == "nt":
+        proc.stdin.close()
+    else:
+        proc.kill()
+    proc.wait(60)
+
+
+def _kill_pid(pid: int) -> None:
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass  # already gone
+
+
+def _snapshot(state_dir: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in sorted(state_dir.glob("*.json"))}
+
+
+def test_real_processes() -> None:
+    with _tmp() as root:
+        state_dir = Path(root)
+
+        def record(run_id: str) -> dict:
+            return json.loads((state_dir / f"{run_id}.json").read_text(encoding="utf-8"))
+
+        live = _popen(OWNER, state_dir, "8")
+        live_info = json.loads(live.stdout.readline())
+        doomed = None
+        helpers = [live_info["helper"]]
+        try:
+            run_id, workdir = live_info["runs"][0]
+            queued_id, queued_workdir = live_info["runs"][-1]
+
+            before = _snapshot(state_dir)
+            _codecalc(state_dir, "status")
+            after = _snapshot(state_dir)
+            check("codecalc status does not change the journal", before == after)
+
+            _codecalc(state_dir)
+            check("second server leaves a live run 'running'",
+                  record(run_id)["state"] == "running", record(run_id))
+            check("second server keeps a live run's folder", Path(workdir).exists())
+            check("a live run past its deadline is left alone",
+                  record(queued_id)["state"] == "running"
+                  and record(queued_id)["deadline"] < time.time()
+                  and Path(queued_workdir).exists(), record(queued_id))
+
+            doomed = _popen(OWNER, state_dir, "0")
+            doomed_info = json.loads(doomed.stdout.readline())
+            helpers.append(doomed_info["helper"])
+            dead_id, dead_workdir = doomed_info["runs"][0]
+            _kill(doomed)
+
+            first, second = (_popen(RECOVERER, state_dir) for _ in range(2))
+            for proc in (first, second):
+                proc.stdout.readline()
+            for proc in (first, second):
+                proc.stdin.write("go\n")
+                proc.stdin.flush()
+            a, b = (json.loads(p.communicate(timeout=120)[0] or "[]")
+                    for p in (first, second))
+            check("two servers at once recover it exactly once",
+                  sorted(a + b) == [dead_id], (a, b))
+            check("a killed owner's run is recovered, though its child lives on",
+                  record(dead_id)["state"] == "recovered", record(dead_id))
+            check("a killed owner's folder is removed", not Path(dead_workdir).exists())
+            check("the live run survived that sweep too",
+                  record(run_id)["state"] == "running" and Path(workdir).exists())
+            left = [p.stem for p in (state_dir / "owners").glob("*.lock")]
+            check("only the live owner's lock file remains",
+                  left == [record(run_id).get("owner")], left)
+
+            _kill(live)
+            _codecalc(state_dir)
+            check("a real server start recovers a dead owner's runs",
+                  all(record(r)["state"] == "recovered" and not Path(w).exists()
+                      for r, w in live_info["runs"]))
+        finally:
+            for proc in (live, doomed):
+                if proc is not None and proc.poll() is None:
+                    _kill(proc)
+            for pid in helpers:
+                _kill_pid(pid)
+
+
+# ── in one process ──────────────────────────────────────────────────────────
+
+from _helpers import run_state_dir
+from _mcp_client import StdioTransport, data
+from mcp import Client
+from mcp.client.stdio import StdioServerParameters
+
+from codecalc import executor, providers, run_supervisor
+
+
+class FakeProvider(providers.LocalExecutionProvider):
+    """Can cancel, and lets a test act in the middle of a recovery."""
+
+    provider_id = "fake"
+
+    def __init__(self) -> None:
+        self.cancelled: list[str] = []
+        self.on_cancel = None
+
+    def describe(self) -> dict:
+        result = super().describe()
+        result["provider_id"] = self.provider_id
+        result["capabilities"]["cancel"] = True
+        return result
+
+    def cancel(self, run_id: str) -> None:
+        self.cancelled.append(run_id)
+        if self.on_cancel:
+            self.on_cancel()
+
+
+def _supervisor(root: str, provider=None, **kwargs) -> run_supervisor.RunSupervisor:
+    registry = providers.ProviderRegistry(default_provider_id="fake")
+    registry.register(provider or FakeProvider())
+    return run_supervisor.RunSupervisor(registry, state_dir=Path(root), **kwargs)
+
+
+def _start(supervisor, runner=lambda: {"ok": True}):
+    return supervisor.start(providers.ComputationSpec("python3", "pass"), runner=runner)
+
+
+def _put(root: str, run_id: str, **fields) -> Path:
+    path = Path(root) / f"{run_id}.json"
+    path.write_text(json.dumps({
+        "run_id": run_id, "provider_id": "fake", "state": "running", **fields,
+    }), encoding="utf-8")
+    return path
+
+
+def _dead_owner(root: str, name: str) -> Path:
+    """A lock file nobody holds, as a dead process leaves it."""
+    lock = Path(root) / "owners" / f"{name}.lock"
+    lock.parent.mkdir(exist_ok=True)
+    lock.touch()
+    return lock
+
+
+def _state(path: Path) -> str:
+    return json.loads(path.read_text(encoding="utf-8"))["state"]
+
+
+def _tmp():
+    return run_state_dir("codecalc-owner-")
+
+
+def test_records_without_an_owner() -> None:
+    now = time.time()
+    with _tmp() as root:
+        fresh = _put(root, "old_fresh", deadline=now - 60)
+        stale = _put(root, "old_stale", deadline=now - 3700)
+        bare = _put(root, "old_bare")
+        odd = _put(root, "old_odd", deadline="soon")
+        missing = _put(root, "lost_lock", owner="nobody", deadline=now - 9999)
+        recovered = _supervisor(root).recover_orphans()
+        check("no owner and a fresh deadline: left alone", _state(fresh) == "running")
+        check("no owner and an old deadline: recovered", _state(stale) == "recovered")
+        check("no owner and no deadline: recovered", _state(bare) == "recovered")
+        check("no owner and an unreadable deadline: left alone", _state(odd) == "running")
+        check("owner named but lock file missing: left alone", _state(missing) == "running")
+        check("only the recovered runs are reported",
+              sorted(recovered) == ["old_bare", "old_stale"], recovered)
+
+
+def test_lock_is_held_before_the_first_record() -> None:
+    with _tmp() as root:
+        supervisor = _supervisor(root)
+        check("no owner before the first start", supervisor.owner_id is None)
+        seen: list[bool] = []
+        original = supervisor._write
+
+        def spy(run, **kwargs) -> None:
+            lock = Path(root) / "owners" / f"{supervisor.owner_id}.lock"
+            seen.append(run_supervisor._lock_dead_owner(lock) is None and lock.exists())
+            original(run, **kwargs)
+
+        supervisor._write = spy
+        first = _start(supervisor)
+        owner = supervisor.owner_id
+        supervisor.wait(first.run_id, timeout=5)
+        second = _start(supervisor)
+        check("the lock exists and is held when the first record is written",
+              seen and seen[0], seen)
+        check("one supervisor keeps one owner id", supervisor.owner_id == owner)
+        record = json.loads((Path(root) / f"{first.run_id}.json").read_text(encoding="utf-8"))
+        check("a finished run's rewrite keeps the owner",
+              record["state"] == "finished" and record["owner"] == owner, record)
+        check("the owner stays out of the run_inspect status",
+              "owner" not in supervisor.inspect(second.run_id))
+
+
+def test_two_supervisors_in_one_process_see_each_other_as_live() -> None:
+    import threading
+    release = threading.Event()
+    with _tmp() as root:
+        one, two = _supervisor(root), _supervisor(root)
+        handle = _start(one, lambda: release.wait(10) and {"ok": True})
+        path = Path(root) / f"{handle.run_id}.json"
+        check("another supervisor here leaves the run alone",
+              two.recover_orphans() == [] and _state(path) == "running")
+        check("a supervisor leaves its own run alone",
+              one.recover_orphans() == [] and _state(path) == "running")
+        release.set()
+        one.wait(handle.run_id, timeout=5)
+
+
+def test_overlapping_and_interrupted_recovery() -> None:
+    with _tmp() as root:
+        lock = _dead_owner(root, "dead")
+        path = _put(root, "r1", owner="dead")
+        old = _put(root, "r2")
+        provider = FakeProvider()
+        inner: list[list[str]] = []
+        rival = _supervisor(root)
+        provider.on_cancel = lambda: inner.append(rival.recover_orphans())
+        recovered = _supervisor(root, provider).recover_orphans()
+        check("a sweep during another sweep recovers nothing",
+              sorted(recovered) == ["r1", "r2"] and inner == [[], []], (recovered, inner))
+        check("recovery keeps the owner field",
+              json.loads(path.read_text(encoding="utf-8")).get("owner") == "dead")
+        check("the dead owner's lock file is deleted", not lock.exists())
+        check("an ownerless record is swept once too", _state(old) == "recovered")
+
+    with _tmp() as root:
+        lock = _dead_owner(root, "dead")
+        _put(root, "r1", owner="dead", state="recovered", cleaned=True)
+        check("a crash before the lock file was deleted: nothing recovered twice",
+              _supervisor(root).recover_orphans() == [])
+        check("and the leftover lock file goes", not lock.exists())
+
+    with _tmp() as root:
+        lock = _dead_owner(root, "dead")
+        paths = [_put(root, name, owner="dead") for name in ("r1", "r2")]
+        provider = FakeProvider()
+
+        def die() -> None:
+            if len(provider.cancelled) == 2:
+                raise SystemExit
+
+        provider.on_cancel = die
+        try:
+            _supervisor(root, provider).recover_orphans()
+        except SystemExit:
+            pass  # the simulated death; what it left behind is checked below
+        check("a sweep that dies half way leaves the lock file",
+              lock.exists() and [_state(p) for p in paths] == ["recovered", "running"])
+        check("and the next sweep finishes the rest",
+              _supervisor(root).recover_orphans() == ["r2"] and not lock.exists())
+
+
+def test_lock_file_stays_while_a_record_is_unrecovered() -> None:
+    with _tmp() as root:
+        lock = _dead_owner(root, "dead")
+        path = _put(root, "r1", owner="dead", provider_id="not-registered")
+        _supervisor(root).recover_orphans()
+        check("an unregistered provider's run keeps its owner's lock file",
+              lock.exists() and _state(path) == "running")
+
+
+def _owned(root: str, owner: str, *run_ids: str) -> Path:
+    """A dead owner's lock file, naming its runs as a real one does."""
+    lock = _dead_owner(root, owner)
+    lock.write_text("".join(f"\n{r}" for r in run_ids), encoding="utf-8")
+    return lock
+
+
+def test_an_unread_record_keeps_its_owners_lock() -> None:
+    real = Path.read_text
+    for ledger in ((), ("r1",)):
+        with _tmp() as root:
+            lock = _owned(root, "dead", *ledger)
+            path = _put(root, "r1", owner="dead")
+
+            def failing(self, *args, path=path, **kwargs):
+                if self == path:
+                    raise OSError(24, "Too many open files")
+                return real(self, *args, **kwargs)
+
+            Path.read_text = failing
+            try:
+                first = _supervisor(root).recover_orphans()
+            finally:
+                Path.read_text = real
+            kept = lock.exists()
+            check(f"one failed read, then a sweep that recovers the run (ledger {ledger})",
+                  first == [] and kept and _supervisor(root).recover_orphans() == ["r1"]
+                  and not lock.exists(), (first, kept, _state(path)))
+
+    with _tmp() as root:
+        lock = _dead_owner(root, "dead")
+        _put(root, "r1", owner="dead")
+        real_iterdir, real_glob = Path.iterdir, Path.glob
+
+        def unlisted(self, *args, **kwargs):
+            if self == Path(root):
+                raise OSError(24, "Too many open files")
+            return real_iterdir(self)
+
+        Path.iterdir, Path.glob = unlisted, lambda self, pattern: (
+            iter(()) if self == Path(root) else real_glob(self, pattern))
+        try:
+            _supervisor(root).recover_orphans()
+        finally:
+            Path.iterdir, Path.glob = real_iterdir, real_glob
+        check("a directory that cannot be listed deletes no lock", lock.exists())
+
+
+def test_a_corrupt_record_holds_back_only_its_own_owner() -> None:
+    with _tmp() as root:
+        for text in ("{", "[]", '{"owner": ["o0"], "state": "running"}',
+                     '{"owner": {}, "state": "running"}'):
+            (Path(root) / "bad.json").write_text(text, encoding="utf-8")
+            bad = _owned(root, "bad-owner", "bad")
+            for n in range(5):
+                _owned(root, f"o{n}", f"r{n}")
+                _put(root, f"r{n}", owner=f"o{n}")
+                _supervisor(root).recover_orphans()
+            left = [p.name for p in (Path(root) / "owners").glob("*.lock")]
+            check(f"a permanently corrupt record {text!r} leaves one lock, not a pile",
+                  left == [bad.name], left)
+
+
+def test_more_dead_owners_than_descriptors() -> None:
+    count = 100
+    with _tmp() as root:
+        for n in range(count):
+            _owned(root, f"o{n}", f"r{n}")
+            _put(root, f"r{n}", owner=f"o{n}")
+        supervisor = _supervisor(root)
+        limits = None
+        if os.name != "nt":
+            import resource
+            limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+            probe = os.open(os.devnull, os.O_RDONLY)
+            os.close(probe)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (probe + 48, limits[1]))
+        try:
+            recovered = supervisor.recover_orphans()
+        finally:
+            if limits:
+                resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+        left = len(list((Path(root) / "owners").glob("*.lock")))
+        check("100 dead owners, 48 spare descriptors: all recovered, no lock left",
+              len(recovered) == count and left == 0, (len(recovered), left))
+
+
+def test_a_run_is_reported_only_once_written() -> None:
+    with _tmp() as root:
+        lock = _owned(root, "dead", "r1")
+        _put(root, "r1", owner="dead")
+        supervisor = _supervisor(root)
+
+        def full(path, record, **kwargs) -> None:
+            raise OSError(28, "No space left on device")
+
+        supervisor._write_record = full
+        check("a run whose record could not be written is not reported",
+              supervisor.recover_orphans() == [] and lock.exists())
+
+
+def test_locking_impossible() -> None:
+    original = run_supervisor._try_lock
+
+    def unsupported(fd: int) -> bool:
+        raise OSError(95, "Operation not supported")
+
+    with _tmp() as root:
+        supervisor = _supervisor(root)
+        run_supervisor._try_lock = unsupported
+        raised = None
+        try:
+            _start(supervisor)
+        except Exception as exc:
+            raised = exc
+        finally:
+            run_supervisor._try_lock = original
+        check("a filesystem without locks raises its own exception",
+              type(raised).__name__ == "RunStateUnavailable", repr(raised))
+        check("and leaves no lock file, record or run behind",
+              not list((Path(root) / "owners").glob("*.lock"))
+              and not list(Path(root).glob("*.json")) and not supervisor.known_run_ids())
+        check("a later start works", bool(_start(supervisor).run_id))
+
+    real_write = os.write
+
+    def full(fd: int, data: bytes) -> int:
+        raise OSError(28, "No space left on device")
+
+    with _tmp() as root:
+        supervisor = _supervisor(root)
+        os.write = full
+        message = ""
+        try:
+            _start(supervisor)
+        except run_supervisor.RunStateUnavailable as exc:
+            message = str(exc)
+        finally:
+            os.write = real_write
+        check("a full disk is reported as one, not as a locking failure",
+              "No space left on device" in message and "locking" not in message, message)
+
+
+# A real stdio server with one more provider, whose execute_code calls go
+# through the supervisor (as the strict remote provider's do).
+MANAGED_SERVER = """
+from codecalc import providers, server
+class Managed(providers.LocalExecutionProvider):
+    provider_id = "managed-fake"
+    def describe(self):
+        result = super().describe()
+        result["provider_id"] = self.provider_id
+        result["capabilities"]["managed_runs"] = True
+        return result
+server._provider_registry.register(Managed())
+server.main()
+"""
+
+
+def test_both_callers_return_a_coded_error_over_mcp() -> None:
+    async def calls(state_dir: Path) -> list[dict]:
+        params = StdioServerParameters(
+            command=sys.executable, args=["-c", MANAGED_SERVER], env=_env(state_dir))
+        async with Client(StdioTransport(params), mode="auto") as client:
+            return [data(await client.call_tool(tool, {
+                "language": "python3", "code": "print(1)", **extra})) for tool, extra in (
+                    ("run_submit", {}), ("execute_code", {"provider": "managed-fake"}))]
+
+    # A file where a directory belongs fails for root and on Windows too, unlike
+    # permissions. The last one stands for any parent that cannot hold a folder.
+    for what, blocker, folder in (("lock directory", "owners", "."),
+                                  ("run folder", "runs", "runs"),
+                                  ("run folder's parent", "file", "file/runs")):
+        with _tmp() as root:
+            (Path(root) / blocker).write_text("", encoding="utf-8")
+            state_dir = Path(root) / folder
+            check(f"{what} is a file: importing the server still works",
+                  _import_server(state_dir) == 0)
+            try:
+                results = asyncio.run(asyncio.wait_for(calls(state_dir), 120))
+            except BaseException as exc:  # the server died, whatever the client makes of it
+                check(f"{what} is a file: the server starts", False, repr(exc)[:300])
+                continue
+            for tool, result in zip(("run_submit", "execute_code"), results, strict=True):
+                message = str(result.get("error"))
+                check(f"{what} is a file: {tool} returns a coded error naming it",
+                      result.get("ok") is False and result.get("code") == "internal"
+                      and result.get("provider_error") == "run_state_unavailable"
+                      and str(state_dir) in message and "CODECALC_RUN_STATE_DIR" in message
+                      and "defect" not in result.get("remedy", "defect"), result)
+
+
+def test_an_absent_run_folder_stays_absent() -> None:
+    with _tmp() as root:
+        parent = Path(root) / "new"
+        state_dir = parent / "runs"
+        for what, run in (("codecalc status", lambda: _codecalc(state_dir, "status")),
+                          ("importing the server", lambda: _import_server(state_dir)),
+                          ("a server with no runs", lambda: _codecalc(state_dir))):
+            code = run()
+            check(f"{what} leaves an absent run folder absent",
+                  code == 0 and not parent.exists(), code)
+            if parent.exists():
+                shutil.rmtree(parent)
+        supervisor = _supervisor(str(state_dir))
+        check("recovery reads it as an empty journal",
+              supervisor.recover_orphans() == [] and not parent.exists())
+        handle = _start(supervisor)
+        check("the first run creates it", (state_dir / f"{handle.run_id}.json").exists())
+
+
+def test_pruning_keeps_records_that_still_name_a_folder() -> None:
+    now = time.time()
+    with _tmp() as root:
+        folder = Path(root) / "codecalc-deps-left"
+        folder.mkdir()
+        identity = executor._dir_identity(folder)
+        named = {"state": "finished", "workdir": str(folder), "workdir_identity": identity}
+        # Too recent to be recovered; and another live server's.
+        kept = [_put(root, "young", deadline=now, workdir_cleaned=False, **named),
+                _put(root, "theirs", owner="other", deadline=now, **named)]
+        gone = [
+            _put(root, "cleaned", deadline=now, workdir_cleaned=True, **named),
+            _put(root, "no_folder", deadline=now, state="finished"),
+            _put(root, "lost_folder", deadline=now, state="finished",
+                 workdir=str(Path(root) / "missing"), workdir_cleaned=False),
+        ]
+        for path in kept + gone:
+            os.utime(path, (now - 100, now - 100))
+        for who in ("this server", "a second server"):
+            supervisor = _supervisor(root, max_completed=0)
+            supervisor.recover_orphans()
+            supervisor.wait(_start(supervisor).run_id, timeout=5)
+            check(f"{who} keeps finished records whose folder is not cleaned",
+                  all(p.exists() for p in kept) and folder.exists())
+            check(f"{who} prunes cleaned, folderless and lost-folder records",
+                  not any(p.exists() for p in gone), [p.name for p in gone if p.exists()])
+        if kept[0].exists():
+            record = json.loads(kept[0].read_text(encoding="utf-8"))
+            kept[0].write_text(json.dumps({**record, "deadline": now - 3700}), encoding="utf-8")
+        _supervisor(root, max_completed=0).recover_orphans()
+        check("past the grace period the folder is cleaned and its record pruned",
+              not folder.exists() and not kept[0].exists())
+
+
+def test_a_record_that_cannot_be_deleted_does_not_stop_the_server() -> None:
+    real = Path.unlink
+
+    def refused(self, *args, **kwargs) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    with _tmp() as root:
+        _put(root, "old", state="finished", deadline=time.time())
+        raised = None
+        Path.unlink = refused
+        try:
+            _supervisor(root, max_completed=0).recover_orphans()
+        except OSError as exc:
+            raised = exc
+        finally:
+            Path.unlink = real
+        check("a record that cannot be pruned does not stop the server", raised is None,
+              repr(raised))
+
+
+class _Refuse:
+    """Make a Path method raise PermissionError `times` times for paths ending
+    in `suffix`, as Windows does while another process has the file open."""
+
+    def __init__(self, method: str, suffix: str, times: float) -> None:
+        self.method, self.suffix, self.left = method, suffix, times
+        self.real = getattr(Path, method)
+
+    def __enter__(self):
+        def refusing(path, *args, **kwargs):
+            if path.name.endswith(self.suffix) and self.left > 0:
+                self.left -= 1
+                raise PermissionError(13, "Permission denied", str(path))
+            return self.real(path, *args, **kwargs)
+
+        setattr(Path, self.method, refusing)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        setattr(Path, self.method, self.real)
+
+
+def _temporaries(root: str) -> list[str]:
+    return [p.name for p in Path(root).iterdir() if p.suffix == ".tmp"]
+
+
+def _wait(supervisor, run_id: str):
+    try:
+        return supervisor.wait(run_id, timeout=5)
+    except OSError as exc:
+        return exc
+
+
+def test_a_file_another_server_has_open() -> None:
+    with _tmp() as root:
+        supervisor = _supervisor(root)
+        handle = _start(supervisor)
+        path = Path(root) / f"{handle.run_id}.json"
+        with _Refuse("replace", ".tmp", 2):
+            result = _wait(supervisor, handle.run_id)
+        check("a record another server is reading is still replaced",
+              isinstance(result, dict) and _state(path) == "finished"
+              and not _temporaries(root), (result, _state(path), _temporaries(root)))
+
+        old = _put(root, "old", state="finished")
+        os.utime(old, (1, 1))
+        with _Refuse("unlink", "old.json", 2):
+            try:
+                _supervisor(root, max_completed=0)._prune()
+            except OSError:
+                pass  # the check below reports it
+        check("a record another server is reading is still pruned", not old.exists())
+
+
+def test_a_result_whose_record_cannot_be_written() -> None:
+    for how in ("inspect", "wait", "another start", "cleanup"):
+        with _tmp() as root:
+            supervisor = _supervisor(root)
+            handle = _start(supervisor)
+            path = Path(root) / f"{handle.run_id}.json"
+            started = time.monotonic()
+            with _Refuse("replace", ".tmp", float("inf")):
+                result = _wait(supervisor, handle.run_id)
+            took = time.monotonic() - started
+            check(f"[{how}] the caller still gets the result, soon",
+                  isinstance(result, dict) and result.get("ok") is True and took < 3,
+                  (result, took))
+            check(f"[{how}] the failed write leaves no temporary file",
+                  _state(path) == "running" and not _temporaries(root), _temporaries(root))
+            if how == "inspect":
+                supervisor.inspect(handle.run_id)
+            elif how == "wait":
+                _wait(supervisor, handle.run_id)
+            elif how == "another start":
+                _start(supervisor)
+            else:
+                with _Refuse("replace", ".tmp", float("inf")):
+                    try:
+                        supervisor.cleanup(handle.run_id)
+                    except OSError as exc:
+                        check("cleanup does not fail over its record", False, repr(exc))
+                supervisor.cleanup(handle.run_id)
+            expected = "cleaned" if how == "cleanup" else "finished"
+            check(f"[{how}] a later call writes the record", _state(path) == expected,
+                  _state(path))
+
+
+def test_a_failed_first_write_leaves_nothing_behind() -> None:
+    class Unstartable(run_supervisor.RunSupervisor):
+        failing = 0
+
+        def _write_record(self, destination, payload, **kwargs) -> None:
+            if self.failing:
+                self.failing -= 1
+                raise OSError(28, "No space left on device")
+            super()._write_record(destination, payload, **kwargs)
+
+    registry = providers.ProviderRegistry(default_provider_id="fake")
+    registry.register(FakeProvider())
+    with _tmp() as root:
+        supervisor = Unstartable(registry, state_dir=Path(root), max_active_runs=2)
+        folder = Path(root) / "codecalc-deps-start"
+        folder.mkdir()
+        supervisor.failing = 3
+        raised = []
+        for _ in range(3):
+            try:
+                supervisor.start(
+                    providers.ComputationSpec("python3", "pass"), runner=lambda: {"ok": True},
+                    workdir=str(folder), workdir_identity=executor._dir_identity(folder))
+            except Exception as exc:
+                raised.append(exc)
+        check("a full disk at the first write is the coded error",
+              [type(e).__name__ for e in raised] == ["RunStateUnavailable"] * 3
+              and "No space left" in str(raised[0]), raised)
+        check("failed starts leave no run, record or folder",
+              not supervisor.known_run_ids() and not list(Path(root).glob("*.json"))
+              and not folder.exists(), supervisor.known_run_ids())
+        try:
+            result = _wait(supervisor, _start(supervisor).run_id)
+        except Exception as exc:
+            result = exc
+        check("starting works again once writing does",
+              isinstance(result, dict) and result.get("ok") is True, result)
+
+        def no_thread(*args) -> None:
+            supervisor.failing = 1  # and then the undo's own write fails too
+            raise RuntimeError("cannot start new thread")
+
+        before = set(Path(root).glob("*.json"))
+        real, supervisor._pool.submit = supervisor._pool.submit, no_thread
+        error = None
+        try:
+            _start(supervisor)
+        except Exception as exc:
+            error = exc
+        finally:
+            supervisor._pool.submit = real
+        check("an undo that cannot write keeps the first error and leaves no record",
+              isinstance(error, RuntimeError) and "thread" in str(error)
+              and set(Path(root).glob("*.json")) == before, repr(error))
+
+
+@contextlib.contextmanager
+def _undeletable():
+    """Folders stay, as when a file in one is still open on Windows."""
+    real = shutil.rmtree
+    shutil.rmtree = lambda *args, **kwargs: None
+    try:
+        yield
+    finally:
+        shutil.rmtree = real
+
+
+def _folder(root: str, name: str = "codecalc-deps-x") -> dict:
+    folder = Path(root) / name
+    folder.mkdir()
+    return {"workdir": str(folder), "workdir_identity": executor._dir_identity(folder)}
+
+
+def test_a_folder_that_could_not_be_deleted_is_tried_again() -> None:
+    def load(path: Path) -> dict:
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+    # Collected by a live server, which then dies (its lock, by hand).
+    with _tmp() as root:
+        named = _folder(root)
+        supervisor = _supervisor(root, max_completed=0)
+        spec = providers.ComputationSpec("python3", "pass")
+        with _undeletable():
+            handle = supervisor.start(spec, runner=lambda: {"ok": True}, **named)
+            result = supervisor.wait(handle.run_id, timeout=5)
+        path = Path(root) / f"{handle.run_id}.json"
+        check("collect: the result is returned and the record still names the folder",
+              result.get("ok") is True and load(path).get("state") == "finished"
+              and load(path).get("workdir_cleaned") is False, load(path))
+        run_supervisor._close_lock(supervisor._owner_fd)
+        _supervisor(root, max_completed=0).recover_orphans()
+        check("collect: the next recovery deletes the folder, then prunes the record",
+              not Path(named["workdir"]).exists() and not path.exists())
+
+    with _tmp() as root:
+        named = _folder(root)
+        lock = _owned(root, "dead", "r1")
+        path = _put(root, "r1", owner="dead", **named)
+        with _undeletable():
+            first = _supervisor(root, max_completed=0).recover_orphans()
+        check("recovery: the run is recovered, its folder still due, the lock file kept",
+              first == ["r1"] and load(path).get("state") == "recovered"
+              and not load(path).get("workdir_cleaned") and lock.exists(), load(path))
+        again = _supervisor(root).recover_orphans()
+        check("recovery: the next one deletes the folder and the lock file",
+              again == [] and not Path(named["workdir"]).exists()
+              and load(path).get("workdir_cleaned") is True and not lock.exists())
+
+    with _tmp() as root:
+        named = _folder(root)
+        supervisor = _supervisor(root)
+
+        def no_thread(*args) -> None:
+            raise RuntimeError("cannot start new thread")
+
+        supervisor._pool.submit = no_thread
+        with _undeletable(), contextlib.suppress(RuntimeError):
+            supervisor.start(spec, runner=lambda: {"ok": True}, **named)
+        records = [load(p) for p in Path(root).glob("*.json")]
+        check("undo of a failed start: the record still names the folder",
+              [r.get("workdir_cleaned") for r in records] == [False], records)
+
+    with _tmp() as root:
+        lock = _owned(root, "dead", "r1")
+        path = _put(root, "r1", owner="dead", **{**_folder(root), "workdir_identity": None})
+        _supervisor(root).recover_orphans()
+        check("a folder without an identity is refused once, for good",
+              load(path).get("workdir_cleaned") is True and not lock.exists())
+
+
+def test_one_reap_waits_once_however_many_runs_finished() -> None:
+    for what, method, suffix in (("written", "replace", ".tmp"), ("pruned", "unlink", ".json")):
+        with _tmp() as root:
+            supervisor = _supervisor(root, max_active_runs=20, max_completed=0)
+            handles = [_start(supervisor) for _ in range(20)]
+            for run in supervisor._runs.values():
+                run.future.result(timeout=5)
+            for run in supervisor._runs.values():  # undo what the starts reaped
+                run.state, run.result = "running", None
+                supervisor._write(run)
+            waits: list[float] = []
+            real = run_supervisor.time
+            run_supervisor.time = types.SimpleNamespace(time=time.time, sleep=waits.append)
+            try:
+                with _Refuse(method, suffix, float("inf")), supervisor._lock:
+                    supervisor._reap_completed_locked()
+            finally:
+                run_supervisor.time = real
+            check(f"records that cannot be {what}: one round of waits for 20 runs",
+                  0 < len(waits) <= 4, len(waits))
+            check(f"records that cannot be {what}: every run is collected",
+                  all(supervisor.inspect(h.run_id)["state"] == "finished" for h in handles))
+
+
+def test_one_unwritable_record_does_not_hold_back_the_others() -> None:
+    with _tmp() as root:
+        supervisor = _supervisor(root)
+        handles = [_start(supervisor) for _ in range(3)]
+        for handle in handles:
+            supervisor.wait(handle.run_id, timeout=5)
+        paths = [Path(root) / f"{h.run_id}.json" for h in handles]
+        for run in supervisor._runs.values():
+            run.saved = False
+        for path in paths:
+            path.write_text('{"state": "running"}', encoding="utf-8")
+        real, tries = supervisor._write_record, []
+
+        def refuse_first(destination, payload, *, wait=True) -> None:
+            tries.append(wait)
+            if destination == paths[0]:
+                raise PermissionError(13, "Permission denied")
+            real(destination, payload, wait=wait)
+
+        supervisor._write_record = refuse_first
+        with supervisor._lock:
+            supervisor._save_behind()
+        check("one record that cannot be written does not hold back the others",
+              [_state(p) for p in paths] == ["running", "finished", "finished"],
+              [_state(p) for p in paths])
+        check("only the first refusal is waited out", tries == [True, False, False], tries)
+
+
+def test_a_closed_stderr_does_not_cost_the_result() -> None:
+    class Closed:
+        def write(self, text) -> int:
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def flush(self) -> None:
+            raise BrokenPipeError(32, "Broken pipe")
+
+    with _tmp() as root:
+        supervisor = _supervisor(root)
+        handle = _start(supervisor)
+        path = Path(root) / f"{handle.run_id}.json"
+        real, sys.stderr = sys.stderr, Closed()
+        try:
+            with _Refuse("replace", ".tmp", float("inf")):
+                result = _wait(supervisor, handle.run_id)
+        finally:
+            sys.stderr = real
+        check("nobody reads stderr: the caller still gets the result",
+              isinstance(result, dict) and result.get("ok") is True, repr(result))
+        _wait(supervisor, handle.run_id)
+        check("nobody reads stderr: a later call writes the record",
+              _state(path) == "finished", _state(path))
+
+
+def test_one_undeletable_record_does_not_stop_pruning() -> None:
+    with _tmp() as root:
+        now = time.time()
+        paths = [_put(root, name, state="finished", deadline=now) for name in ("new", "mid", "old")]
+        for age, path in enumerate(paths):
+            os.utime(path, (now - age * 10, now - age * 10))
+        supervisor = _supervisor(root, max_completed=0)
+        with _Refuse("unlink", "new.json", float("inf")):
+            pruned = supervisor._prune()
+        check("one record that cannot be deleted does not keep the older ones",
+              pruned is False and [p.exists() for p in paths] == [True, False, False],
+              (pruned, [p.exists() for p in paths]))
+
+
+def test_a_run_folder_deleted_under_a_live_server() -> None:
+    import threading
+    for what in ("the whole folder", "only the lock file"):
+        if os.name == "nt":
+            print("SKIP Windows does not delete an open lock file")
+            return
+        release = threading.Event()
+        with _tmp() as parent:
+            root = str(Path(parent) / "runs")
+            supervisor = _supervisor(root)
+            old = _start(supervisor, lambda release=release: release.wait(20) and {"ok": True})
+            old_owner = supervisor.owner_id
+            if what == "the whole folder":
+                shutil.rmtree(root)
+            else:
+                (Path(root) / "owners" / f"{old_owner}.lock").unlink()
+            try:
+                new = _start(supervisor)
+            except Exception as exc:
+                check(f"{what} deleted: a later start works", False, repr(exc))
+                release.set()
+                continue
+            paths = [Path(root) / f"{h.run_id}.json" for h in (old, new)]
+            owners = [json.loads(p.read_text(encoding="utf-8"))["owner"] if p.exists() else None
+                      for p in paths]
+            check(f"{what} deleted: a later start works, under a new owner",
+                  supervisor.owner_id != old_owner and owners == [supervisor.owner_id] * 2,
+                  owners)
+            check(f"{what} deleted: the live runs are still left alone",
+                  _supervisor(root).recover_orphans() == [] and _state(paths[0]) == "running")
+            lock = Path(root) / "owners" / f"{supervisor.owner_id}.lock"
+            check(f"{what} deleted: the new lock file lists both runs",
+                  set(lock.read_text(encoding="utf-8").split()) == {old.run_id, new.run_id})
+            release.set()
+            supervisor.wait(old.run_id, timeout=5)
+            supervisor.wait(new.run_id, timeout=5)
+            check(f"{what} deleted: the old run's result is recorded",
+                  _state(paths[0]) == "finished")
+
+
+def test_a_failed_start_releases_its_folder_once() -> None:
+    from codecalc import server
+    registry = providers.ProviderRegistry(default_provider_id="local")
+    registry.register(providers.LocalExecutionProvider())
+    for what in ("the first write fails", "locking fails", "something else fails"):
+        with _tmp() as root:
+            supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
+            real, folders = supervisor.start, []
+
+            def start(*args, real=real, folders=folders, what=what, **kwargs):
+                folders.append(kwargs["workdir"])
+                if what == "something else fails":
+                    raise RuntimeError("no")
+                return real(*args, **kwargs)
+
+            def full(*args, **kwargs) -> None:
+                raise OSError(28, "No space left on device")
+
+            supervisor.start = start
+            setattr(supervisor, "_write_record" if what == "the first write fails"
+                    else "_claim_run", full)
+            saved, server._run_supervisor = server._run_supervisor, supervisor
+            said = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(said), contextlib.suppress(RuntimeError, OSError):
+                    server.run_submit(language="python3", code="print(1)", dependencies=["six"])
+            finally:
+                server._run_supervisor = saved
+            check(f"{what}: the dependency folder is released, without a refusal message",
+                  len(folders) == 1 and not Path(folders[0]).exists()
+                  and "refusing" not in said.getvalue(), (folders, said.getvalue()))
+
+
+# A server killed while a symbolic tool's forked child is still at work.
+FORKING_OWNER = """
+import os, sys, time
+from codecalc import guarded, providers, server
+handle = server._run_supervisor.start(
+    providers.ComputationSpec("python3", "pass", timeout=300),
+    provider_id="local", runner=lambda: time.sleep(600) or {})
+def work():
+    os.write(1, f"{handle.run_id} {os.getpid()}\\n".encode())
+    time.sleep(60)
+guarded.run_guarded(work, wall_seconds=60)
+"""
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def test_a_forked_child_does_not_keep_the_lock() -> None:
+    if not hasattr(os, "fork"):
+        print("SKIP no fork on this platform")
+        return
+    with _tmp() as root:
+        owner = _popen(FORKING_OWNER, Path(root))
+        run_id, pid = owner.stdout.readline().split()
+        child = int(pid)
+        try:
+            check("a live server with a forked child keeps its run",
+                  _supervisor(root).recover_orphans() == [])
+            _kill(owner)
+            alive = _alive(child)
+            registry = providers.ProviderRegistry(default_provider_id="local")
+            registry.register(providers.LocalExecutionProvider())
+            recovered = run_supervisor.RunSupervisor(
+                registry, state_dir=Path(root)).recover_orphans()
+            check("server killed, its forked child alive: the run is recovered",
+                  alive and recovered == [run_id], (alive, recovered))
+        finally:
+            _kill_pid(child)
+            _kill(owner)
+
+    with _tmp() as root:
+        supervisor = _supervisor(root)
+        _start(supervisor)
+        child = os.fork()
+        if child == 0:
+            os._exit(0)
+        os.waitpid(child, 0)
+        lock = Path(root) / "owners" / f"{supervisor.owner_id}.lock"
+        check("a forked child's exit does not release a live server's lock",
+              run_supervisor._lock_dead_owner(lock) is None)
+
+    with _tmp() as root:
+        # The lock file outlives the sweep, because "stuck" cannot be recovered.
+        lock = _owned(root, "dead", "r1", "stuck")
+        _put(root, "r1", owner="dead")
+        _put(root, "stuck", owner="dead", provider_id="not-registered")
+        children: list[int] = []
+
+        def fork_now() -> None:
+            ready, tell = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                os.write(tell, b"x")  # by now the fork hook has run in the child
+                time.sleep(60)
+                os._exit(0)
+            children.append(pid)
+            os.read(ready, 1)
+            os.close(ready)
+            os.close(tell)
+
+        provider = FakeProvider()
+        provider.on_cancel = fork_now
+        try:
+            _supervisor(root, provider).recover_orphans()
+            fd = run_supervisor._lock_dead_owner(lock)
+            check("nor does a child forked during a sweep keep the sweep's locks",
+                  len(children) == 1 and fd is not None, (children, fd))
+        finally:
+            for pid in children:
+                _kill_pid(pid)
+                os.waitpid(pid, 0)
+
+
+def test_start_survives_a_sweep_taking_its_new_lock_file() -> None:
+    """A sweep may lock and delete a lock file no record names yet, in the
+    instant between its creation and its owner's lock on it."""
+    original = run_supervisor._try_lock
+    for how in ("deleted", "held"):
+        calls: list[int] = []
+
+        def raced(fd: int, how=how, calls=calls) -> bool:
+            calls.append(fd)
+            if len(calls) > 1:
+                return original(fd)
+            if how == "held":
+                return False
+            for lock in (Path(root) / "owners").glob("*.lock"):
+                lock.unlink()
+            return original(fd)
+
+        if how == "deleted" and os.name == "nt":
+            continue  # an open file cannot be deleted there
+        with _tmp() as root:
+            supervisor = _supervisor(root)
+            run_supervisor._try_lock = raced
+            try:
+                _start(supervisor)
+            finally:
+                run_supervisor._try_lock = original
+            lock = Path(root) / "owners" / f"{supervisor.owner_id}.lock"
+            check(f"new lock file {how} by a sweep: the owner takes another",
+                  len(calls) == 2 and lock.exists()
+                  and run_supervisor._lock_dead_owner(lock) is None)
+
+
+def test_windows_branch_with_a_fake_msvcrt() -> None:
+    calls: list[tuple] = []
+
+    def locking(fd: int, mode: int, count: int) -> None:
+        calls.append((fd, mode, count))
+        if len(calls) > 1:
+            raise PermissionError(13, "Permission denied")
+
+    fake = types.SimpleNamespace(LK_NBLCK=2, locking=locking)
+    real, windows = sys.modules.get("msvcrt"), run_supervisor._WINDOWS
+    sys.modules["msvcrt"] = fake
+    run_supervisor._WINDOWS = True
+    try:
+        got = [run_supervisor._try_lock(7), run_supervisor._try_lock(7)]
+    finally:
+        run_supervisor._WINDOWS = windows
+        if real is None:
+            del sys.modules["msvcrt"]
+        else:
+            sys.modules["msvcrt"] = real
+    check("Windows: one byte, without waiting; a held lock is False",
+          got == [True, False] and calls == [(7, 2, 1)] * 2, (got, calls))
+
+
+def test_main_recovers_before_each_transport() -> None:
+    from codecalc import server
+    order: list[str] = []
+    saved = server.mcp, server._recover_on_start, sys.argv
+    server.mcp = types.SimpleNamespace(run=lambda **kw: order.append(kw["transport"]))
+    server._recover_on_start = lambda: order.append("recover") or []
+    try:
+        for argv in (["codecalc"], ["codecalc", "serve-http"]):
+            sys.argv = argv
+            server.main()
+    finally:
+        server.mcp, server._recover_on_start, sys.argv = saved
+    check("main() recovers before stdio and before HTTP",
+          order == ["recover", "stdio", "recover", "streamable-http"], order)
+
+
+if __name__ == "__main__":
+    # Importing codecalc.server below must not touch the user's own journal.
+    with _tmp() as state:
+        os.environ["CODECALC_RUN_STATE_DIR"] = state
+        test_real_processes()
+        for test in (
+            test_records_without_an_owner,
+            test_lock_is_held_before_the_first_record,
+            test_two_supervisors_in_one_process_see_each_other_as_live,
+            test_overlapping_and_interrupted_recovery,
+            test_lock_file_stays_while_a_record_is_unrecovered,
+            test_an_unread_record_keeps_its_owners_lock,
+            test_a_corrupt_record_holds_back_only_its_own_owner,
+            test_more_dead_owners_than_descriptors,
+            test_a_run_is_reported_only_once_written,
+            test_locking_impossible,
+            test_both_callers_return_a_coded_error_over_mcp,
+            test_an_absent_run_folder_stays_absent,
+            test_a_forked_child_does_not_keep_the_lock,
+            test_a_file_another_server_has_open,
+            test_a_result_whose_record_cannot_be_written,
+            test_a_failed_first_write_leaves_nothing_behind,
+            test_a_folder_that_could_not_be_deleted_is_tried_again,
+            test_one_reap_waits_once_however_many_runs_finished,
+            test_one_unwritable_record_does_not_hold_back_the_others,
+            test_a_closed_stderr_does_not_cost_the_result,
+            test_one_undeletable_record_does_not_stop_pruning,
+            test_a_run_folder_deleted_under_a_live_server,
+            test_a_failed_start_releases_its_folder_once,
+            test_pruning_keeps_records_that_still_name_a_folder,
+            test_a_record_that_cannot_be_deleted_does_not_stop_the_server,
+            test_start_survives_a_sweep_taking_its_new_lock_file,
+            test_windows_branch_with_a_fake_msvcrt,
+            test_main_recovers_before_each_transport,
+        ):
+            try:
+                test()
+            except Exception as exc:
+                check(f"{test.__name__} ran to its end", False, repr(exc))
+    print(f"\n=== {len(FAILS)} failure(s) ===")
+    raise SystemExit(1 if FAILS else 0)
