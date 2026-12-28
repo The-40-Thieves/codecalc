@@ -2047,7 +2047,7 @@ def run_submit(
             active_runs=exc.active, limit=exc.limit,
         )
     except run_supervisor.RunStateUnavailable as exc:
-        if dep_workdir is not None:
+        if dep_workdir is not None and os.path.lexists(dep_workdir):
             executor._rmtree_checked(dep_workdir, dep_workdir_identity)
         return exc.as_result()
     except Exception:
@@ -2055,8 +2055,9 @@ def run_submit(
         # actually owning it (LOW, cross-vendor review) leaves nothing else
         # to release it — `start()` raising here means no `_Run` was ever
         # inserted, so neither `_collect()` nor `recover_orphans()` will
-        # ever see this directory.
-        if dep_workdir is not None:
+        # ever see this directory. Unless `start()` got as far as owning it:
+        # then it has released it itself.
+        if dep_workdir is not None and os.path.lexists(dep_workdir):
             executor._rmtree_checked(dep_workdir, dep_workdir_identity)
         raise
     return {
