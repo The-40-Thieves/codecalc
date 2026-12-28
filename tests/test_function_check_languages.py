@@ -164,12 +164,20 @@ SITUATIONS = {
     "a crash in one case": (("str",), "int", "return len(a)", [["a"], ["boom"], ["ccc"]], STOPS, {}),
     "runaway recursion": (("str",), "int", "return len(a)", [["a"], ["boom"], ["ccc"]], STOPS, {}),
     "cut output": (
-        ("int",), "int", "return a", [[1], [2], [3]], ["match", "inconclusive", "inconclusive"],
-        {"passed": False, "output_truncated": 2},
+        ("int",), "int", "return a", [[1], [2], [3]], ["inconclusive"] * 3, {"passed": False, "output_truncated": 3},
+    ),
+    "a flood of errors beside complete results": (
+        ("int",), "int", "return a", [[1], [2]], ["inconclusive"] * 2, {"passed": False, "output_truncated": 2},
+    ),
+    "a flood and then a hang": (
+        ("int",), "int", "return a", [[1], [2]], ["inconclusive"] * 2, {"passed": False, "output_truncated": 2},
+    ),
+    "a flood of errors beside a wrong answer": (
+        ("int",), "int", "return 0", [[1], [2]], ["mismatch"] * 2, {"passed": False, "output_truncated": 2},
     ),
     "a result line that was itself cut": (
-        ("int",), "str", "return 'x' * a", [[10], [100000], [10]], ["match", "inconclusive", "inconclusive"],
-        {"passed": False, "output_truncated": 2},
+        ("int",), "str", "return 'x' * a", [[10], [100000], [10]], ["inconclusive"] * 3,
+        {"passed": False, "output_truncated": 3},
     ),
     "does not compile": (FF, "float", "return a + b", NOISE, ["mismatch"] * 4, {"matched": 0}),
     "no such function": (FF, "float", "return a + b", NOISE, ["mismatch"] * 4, {}),
@@ -232,10 +240,13 @@ PORTS["node"] = {
     "runaway recursion": 'if (a === "boom") return f(a) + 1; return a.length',
     # Not console.log: node may finish writing that after the results that follow it.
     "cut output": 'if (a === 2) require("fs").writeSync(1, "x".repeat(100000) + "\\n"); return a',
+    "a flood of errors beside complete results": 'require("fs").writeSync(2, "x".repeat(100000)); return a',
+    "a flood of errors beside a wrong answer": 'require("fs").writeSync(2, "x".repeat(100000)); return a',
+    "a flood and then a hang": 'require("fs").writeSync(1, "x".repeat(200000)); for (;;);',
     "a result line that was itself cut": 'return "x".repeat(a)',
     "does not compile": "return a +",
     "no such function": ("/*", "*/ function g() {"),
-    "exits while loading": ("process.exit(0)", "return a + b"),
+    "exits while loading": ("process.exit(3)", "return a + b"),
     "errors by name": "throw Object.assign(new Error(), { codecalcKind: a })",
     "an error with some other text": 'throw new Error("no")',
     "divide by zero": 'if (b === 0) throw Object.assign(new Error(), { codecalcKind: "zero_division" }); return a / b',
@@ -252,6 +263,7 @@ PORTS["node"] = {
 }
 
 GO_IMPORT = 'import ("fmt"; "os")\nvar _, _ = fmt.Print, os.Exit\n'
+GO_FLOOD = ('import ("fmt"; "os"; "strings")', 'fmt.Fprintln(os.Stderr, strings.Repeat("x", 100000)); return a')
 PORTS["go"] = {
     "wrong answer": "return a - b",
     "right text, wrong type": ('import "fmt"', "return fmt.Sprint(a + b)", "string"),
@@ -275,10 +287,13 @@ PORTS["go"] = {
         'import ("fmt"; "strings")',
         'if a == 2 { fmt.Println(strings.Repeat("x", 100000)) }; return a',
     ),
+    "a flood of errors beside complete results": GO_FLOOD,
+    "a flood of errors beside a wrong answer": GO_FLOOD,
+    "a flood and then a hang": ('import ("fmt"; "strings")', 'fmt.Println(strings.Repeat("x", 200000)); for {}'),
     "a result line that was itself cut": ('import "strings"', 'return strings.Repeat("x", int(a))'),
     "does not compile": "return a + c",
     "no such function": ("/*", "*/ func g() {"),
-    "exits while loading": (GO_IMPORT + "func init() { os.Exit(0) }", "return a + b"),
+    "exits while loading": (GO_IMPORT + "func init() { os.Exit(3) }", "return a + b"),
     "errors by name": ('import "errors"', "return 0, errors.New(a)", "(int64, error)"),
     "an error with some other text": ('import "errors"', 'return 0, errors.New("no")', "(int64, error)"),
     "divide by zero": "return a / b",
@@ -314,6 +329,9 @@ PORTS["rust"] = {
         'if a == "boom" { return dive(0) as i64 } a.len() as i64',
     ),
     "cut output": 'if a == 2 { println!("{}", "x".repeat(100000)) } a',
+    "a flood of errors beside complete results": 'eprintln!("{}", "x".repeat(100000)); a',
+    "a flood of errors beside a wrong answer": 'eprintln!("{}", "x".repeat(100000)); a',
+    "a flood and then a hang": 'println!("{}", "x".repeat(200000)); loop { std::hint::spin_loop() }',
     "a result line that was itself cut": '"x".repeat(a as usize)',
     "does not compile": "a + c",
     "no such function": ("/*", "*/ fn g() {"),
@@ -350,10 +368,13 @@ PORTS["elixir"] = {
     "a crash in one case": 'if a == "boom", do: Process.exit(self(), :kill); String.length(a)',
     "runaway recursion": None,  # it has no stack limit, and would fill the machine's memory
     "cut output": 'if a == 2, do: IO.puts(String.duplicate("x", 100000)); a',
+    "a flood of errors beside complete results": 'IO.puts(:stderr, String.duplicate("x", 100000)); a',
+    "a flood of errors beside a wrong answer": 'IO.puts(:stderr, String.duplicate("x", 100000)); a',
+    "a flood and then a hang": 'IO.puts(String.duplicate("x", 200000)); Process.sleep(:infinity)',
     "a result line that was itself cut": 'String.duplicate("x", a)',
     "does not compile": "a + c",
     "no such function": ("defmodule Other do\ndef g, do: 1\nend\nif false do", "a + b\nend"),
-    "exits while loading": ("System.halt(0)", "a + b"),
+    "exits while loading": ("System.halt(3)", "a + b"),
     "errors by name": "raise a",
     "an error with some other text": 'raise "no"',
     "divide by zero": "div(a, b)",
@@ -518,7 +539,12 @@ def run_situations(lang):
             print(f"n/a  {lang}: {name}")
             continue
         expected = EXPECTED.get(lang, {}).get(name, expected)
-        r = verify_function(python(params, returns, body), port(lang, params, returns, ported), cases, timeout=TIMEOUT)
+        r = verify_function(
+            python(params, returns, body),
+            port(lang, params, returns, ported),
+            cases,
+            timeout=10 if "hang" in name else TIMEOUT,
+        )
         ok = outcomes(r) == expected and all(r[k] == v for k, v in fields.items() if name not in EXPECTED.get(lang, {}))
         check(f"{lang}: {name}", ok, "" if ok else f"-> {show(r)}")
         if name in REASONS:
@@ -634,6 +660,15 @@ EXTRA["go"] = {
     "int is not int64": ((), "int", ("", "return 5", "int"), ["mismatch"], "return 5"),
     "a result and a bool": ((), "int", ("", "return 5, true", "(int64, bool)"), ["mismatch"], "return 5"),
     "nothing, where a value is declared": ((), "int", ("", "", " "), ["mismatch"], "return 5"),
+    "an any result that holds an int64": ((), "int", ("", "return int64(5)", "interface{}"), ["mismatch"], "return 5"),
+    "a second result that is any and nil": ((), "int", ("", "return 5, nil", "(int64, interface{})"), ["mismatch"], "return 5"),
+    "an error type of its own and not error": (
+        (), "int", ("type E struct{}\nfunc (e *E) Error() string { return \"value\" }", "return 5, nil", "(int64, *E)"),
+        ["mismatch"], "return 5"),
+    "three results": ((), "int", ("", "return 5, nil, 1", "(int64, error, int)"), ["mismatch"], "return 5"),
+    "an error alone where a value is declared": ((), "int", ("", "return nil", "error"), ["mismatch"], "return 5"),
+    "three results where nothing is declared": ((), "null", ("", "return nil, nil, 1", "(error, error, int)"), ["mismatch"], "return None"),
+    "nil from any where nothing is declared": ((), "null", ("", "return nil", "interface{}"), ["mismatch"], "return None"),
     "only an error, and it is nil": ((), "null", ("", "return nil", "error"), ["match"], "return None"),
     "only an error, and it is one": (
         (), "null", ('import "errors"', 'return errors.New("range")', "error"), ["match"], "raise IndexError"),
@@ -677,6 +712,7 @@ EXTRA["rust"] = {
     "checked_add": (
         ("int",), "int", ("", 'a.checked_add(1).ok_or("overflow")', "Result<i64, &'static str>"), ["match", "match"],
         "if a == 2**63 - 1: raise OverflowError\n    return a + 1", [[1], [2**63 - 1]]),
+    "a second value in a tuple": ((), "int", ("", "(5, 6)", "(i64, i64)"), ["mismatch"], "return 5"),
     "a main spelled r#main": ((), "int", ("fn r#main() {}", "5"), ["match"], "return 5"),
     "a function that only panics leaves no noise": (
         ("int",), "int", 'if a > 0 { panic!("{}", "x".repeat(50000)) } a', ["inconclusive"] * 4 + ["match"],
@@ -732,6 +768,8 @@ EXTRA["elixir"] = {
     "a missing key": (("map[str,int]",), "int", 'Map.fetch!(a, "x")', ["match"], "return a['x']", [[{}]]),
     "a field of nil": (("int?",), "int", "a.b", ["inconclusive"], "raise KeyError", [[None]]),
     "no matching clause": (("int",), "int", "case a do 2 -> 1 end", ["inconclusive"], "raise ValueError", [[1]]),
+    "negative zero as an integer": ((), "int", "-0.0", ["mismatch"], "return 0"),
+    "a second value in a tuple": ((), "int", "{5, 6}", ["mismatch"], "return 5"),
     "a throw": ((), "int", 'throw("value")', ["inconclusive"], "raise ValueError"),
     "an exit is a stop": ((), "int", "exit(:normal)", ["mismatch"], "return 5"),
     "past 2**53 and right": (("int",), "int", "a * 3", ["match"], "return a * 3", [[2**80]]),
@@ -744,7 +782,7 @@ SAYS = {}
 SAYS["go"] = {
     "an int result": ((), "int", ("", "return 5", "int"), ["returned Go type int; int64 is needed"]),
     "an int inside a list": ((), "list[int]", ("", "return nil", "[]int"), ["returned Go type []int; []int64 is needed"]),
-    "a result and a bool": ((), "int", ("", "return 5, true", "(int64, bool)"), ["returned 2 results; int64 is needed"]),
+    "a result and a bool": ((), "int", ("", "return 5, true", "(int64, bool)"), ["returned Go types (int64, bool); int64 is needed"]),
     "a value where nothing is declared": ((), "null", ("", "return 5", "int64"), ["returned Go type int64; no result is needed"]),
     "another parameter type": (
         ("str", "int?"), "int", ("func f(a []byte, b *int) int64 { return 1 } /*", "*/ func g() {"),
@@ -875,6 +913,14 @@ for language in PORTS:
     run_says(language, SAYS.get(language, {}))
     run_apart(language, APART.get(language, {}))
 
+if available("rust"):
+    for name in ("type", "r#type", "r#f", "f"):
+        rust = FunctionSpec("rust", "fn r#type() -> i64 { 5 } fn f() -> i64 { 5 }", name, (), "int")
+        r = verify_function(python((), "int", "return 5"), rust, [[]], timeout=TIMEOUT)
+        check(f"rust: a function called {name}", r["passed"], str(r["reason"]))
+for name in ("self", "Self", "super", "crate", "_", "r#self", "r#main", "r#"):
+    r = verify_function(*[FunctionSpec("rust", "", name, (), "int")] * 2, [])
+    check(f"rust: {name} is refused", not r["ok"] and "function name" in r["error"], str(r["error"]))
 run_no_time()
 for language in ("go", "rust"):
     main = FunctionSpec(language, "", "main", (), "null")

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import shutil
 import sys
 
@@ -20,6 +21,9 @@ from codecalc import executor
 from codecalc import function_check as fc
 from codecalc.function_check import FunctionSpec, build_program, verify_function
 from codecalc.values import FloatRule, decode, encode
+
+#: What a program's own marker looks like.
+MARKER = re.compile(r"codecalc-[0-9a-f]{32}")
 
 FAILS = []
 COUNT = [0]
@@ -229,6 +233,29 @@ for body, declared in (
     good = {"float": "1.5", "int": "1", "list[int]": "[1]", "map[int,int]": "new Map([[1, 1]])"}[declared]
     r = verify_function(js(f"return {good}", (), declared, ""), source, [[]])
     verdict(f"target: {body} declared {declared} is a mismatch", r, ["mismatch"])
+for body, declared, py_body, expected in (
+    ("return -0", "int", "return 0", "mismatch"),
+    ("return -5 * 0", "int", "return 0", "mismatch"),
+    ("return 0", "int", "return 0", "match"),
+    ("return [1, -0]", "list[int]", "return [1, 0]", "mismatch"),
+    ("return -0", "float", "return -0.0", "match"),
+    ("return Array(1)", "list[int?]", "return [None]", "mismatch"),
+    ("return [, 1]", "list[int?]", "return [None, 1]", "mismatch"),
+    ("return [null, 1]", "list[int?]", "return [None, 1]", "match"),
+    ("return [undefined]", "list[int?]", "return [None]", "match"),
+    ("return Array(1)", "list[null]", "return [None]", "mismatch"),
+):
+    r = verify_function(*pair(py_body, body, (), declared, ""), [[]])
+    verdict(f"Node: {body} as {declared} against {py_body}", r, [expected])
+r = verify_function(*pair("return 0", "return -0", (), "int", ""), [[]])
+check("...the reason names negative zero", "negative zero" in r["cases"][0]["reason"], show(r))
+r = verify_function(*pair("return [None]", "return Array(1)", (), "list[int?]", ""), [[]])
+check("...the reason names the hole", "missing array element" in r["cases"][0]["reason"], show(r))
+verdict(
+    "...and negative zero from the source is inconclusive",
+    verify_function(js("return -0", (), "int", ""), py("return 0", (), "int", ""), [[]]),
+    ["inconclusive"],
+)
 verdict(
     "a BigInt is an integer",
     verify_function(*pair("return a", "return BigInt(a)", ("int",), "int"), [[5]]),
@@ -362,12 +389,16 @@ r = verify_function(broken_py, JS, CASES)
 verdict("a source that does not load is inconclusive", r, ["inconclusive"] * 4, passed=False)
 check("...and the reason says why", "SyntaxError" in r["cases"][0]["reason"], r["cases"][0]["reason"])
 for name, spec in (
-    ("Node", FunctionSpec("node", "process.exit(0);" + JS.code, "f", JS.params, "float")),
+    ("Node", FunctionSpec("node", "process.exit(1);" + JS.code, "f", JS.params, "float")),
     (
         "Node, with a warning",
         FunctionSpec("node", "console.error('bye'); process.exit(7);" + JS.code, "f", JS.params, "float"),
     ),
-    ("Python", FunctionSpec("python3", "raise SystemExit(0)", "f", JS.params, "float")),
+    (
+        "Node, after printing",
+        FunctionSpec("node", "console.log(1); process.exit(0);" + JS.code, "f", JS.params, "float"),
+    ),
+    ("Python", FunctionSpec("python3", "raise SystemExit(3)", "f", JS.params, "float")),
 ):
     r = verify_function(PY, spec, CASES)
     verdict(f"{name}: a program that exits while loading", r, ["mismatch"] * 4)
@@ -578,7 +609,14 @@ for source_value, target_js, returns, expected in (
     ("-(3**40)", "-(3n ** 40n)", "int", "match"),
     ("2**60 + 256", "2**60", "int", "inconclusive"),
     ("[3**40, 2**60]", "[3n ** 40n, 2n ** 60n]", "list[int]", "match"),
-    # One flag covers the line, so beside a rounded Number a BigInt is excused too, but only within the rule.
+    # Each number has its own flag, so a BigInt beside a rounded Number is still exact.
+    ("[2**60, 3**40]", "[2 ** 60, 3n ** 40n + 1n]", "list[int]", "mismatch"),
+    ("[3**40, 2**60]", "[3n ** 40n + 1n, 2 ** 60]", "list[int]", "mismatch"),
+    ("[2**60 + 1, 2**60]", "[2n ** 60n, 2 ** 60]", "list[int]", "mismatch"),
+    ("[2**60, 2**60 + 1]", "[2n ** 60n, 2 ** 60]", "list[int]", "inconclusive"),
+    ("{2**60: 1, 3: 3**40}", "new Map([[3, 3n ** 40n + 1n], [2 ** 60, 1]])", "map[int,int]", "mismatch"),
+    ("{2**60: 1, 3: 3**40}", "new Map([[3, 3n ** 40n], [2 ** 60, 1]])", "map[int,int]", "inconclusive"),
+    ("{1: 2**60, 9: 2**61}", "new Map([[9, 2 ** 61], [1, 2n ** 60n + 1n]])", "map[int,int]", "mismatch"),
     ("[3**40, 2**60]", "[3n ** 40n, 2 ** 60]", "list[int]", "inconclusive"),
     ("[3**40, 2**60]", "[3n ** 40n + 1000000n, 2 ** 60]", "list[int]", "mismatch"),
     ("[3**40, 2**60, 1]", "[3n ** 40n, 2 ** 60, 2]", "list[int]", "mismatch"),
@@ -641,7 +679,7 @@ FLOOD_PY = "print('x' * 100000)"
 flood = js('if (a === 2) require("fs").writeSync(1, "x".repeat(100000) + "\\n"); return a', ("int",), "int", "a")
 plain = py("return a", ("int",), "int", "a")
 r = verify_function(plain, flood, [[1], [2], [3]])
-verdict("cut output", r, ["match", "inconclusive", "inconclusive"], passed=False, output_truncated=2)
+verdict("cut output", r, ["inconclusive"] * 3, passed=False, output_truncated=3)
 check("...the reason says it was cut", "cut" in r["reason"] and "cut" in r["cases"][1]["reason"], show(r))
 r = verify_function(js("return a", ("int",), "int", "a"), py(f"{FLOOD_PY}; return a", ("int",), "int", "a"), [[1], [2]])
 verdict("cut before the first result", r, ["inconclusive"] * 2, passed=False, output_truncated=2)
@@ -649,13 +687,28 @@ r = verify_function(py(f"{FLOOD_PY}; return a", ("int",), "int", "a"), js("retur
 verdict("cut output on the source side", r, ["inconclusive"] * 2, passed=False, output_truncated=2)
 after = js('process.on("exit", () => console.log("x".repeat(100000))); return a', ("int",), "int", "a")
 r = verify_function(plain, after, [[1], [2]])
-verdict("cut after every result still does not pass", r, ["match"] * 2, passed=False, output_truncated=0)
+verdict("cut after every result: no match", r, ["inconclusive"] * 2, passed=False, output_truncated=2)
 check("...and the reason says it was cut", "cut" in (r["reason"] or ""), show(r))
+loud = js('if (a === 1) require("fs").writeSync(2, "x".repeat(100000)); return a', ("int",), "int", "a")
+r = verify_function(plain, loud, [[1], [2]])
+verdict(
+    "a flood of errors beside complete results: no match", r, ["inconclusive"] * 2, passed=False, output_truncated=2
+)
+r = verify_function(loud, plain, [[1], [2]])
+verdict("...and on the source side", r, ["inconclusive"] * 2, passed=False, output_truncated=2)
+wrong = js('if (a === 1) require("fs").writeSync(2, "x".repeat(100000)); return 3 - a', ("int",), "int", "a")
+r = verify_function(plain, wrong, [[1], [2]])
+verdict("a wrong answer in a cut run is still a mismatch", r, ["mismatch"] * 2, passed=False, output_truncated=2)
+hang_flood = js(
+    'if (a === 2) { require("fs").writeSync(1, "x".repeat(200000)); for (;;); } return a', ("int",), "int", "a"
+)
+r = verify_function(plain, hang_flood, [[1], [2], [3]], timeout=2)
+check(
+    "a flood and then a hang counts as cut", not r["passed"] and r["output_truncated"] > 0 and not r["matched"], show(r)
+)
 long = pair("return 'x' * a", "return 'x'.repeat(a)", ("int",), "str")
 r = verify_function(*long, [[10], [100000], [10]])
-verdict(
-    "a result line that was itself cut", r, ["match", "inconclusive", "inconclusive"], passed=False, output_truncated=2
-)
+verdict("a result line that was itself cut", r, ["inconclusive"] * 3, passed=False, output_truncated=3)
 
 # ---------------------------------------------------------------- refused before anything runs
 
@@ -730,10 +783,10 @@ for name, args in (
 calls.clear()
 verify_function(PY, JS, CASES)
 check("one program per side when nothing goes wrong", len(calls) == 2, str(len(calls)))
-markers = {m for args in calls for m in fc._MARKER_RE.findall(args[1])}
+markers = {m for args in calls for m in MARKER.findall(args[1])}
 calls.clear()
 verify_function(PY, JS, CASES)
-markers |= {m for args in calls for m in fc._MARKER_RE.findall(args[1])}
+markers |= {m for args in calls for m in MARKER.findall(args[1])}
 check("every program gets its own marker", len(markers) == 4, str(len(markers)))
 calls.clear()
 verify_function(PY, broken_js, CASES)
@@ -779,7 +832,7 @@ def with_line(value, flag="exact "):
     """A Node program that loaded and printed `value` for case 0."""
 
     def result(_n, code):
-        marker = fc._MARKER_RE.search(code).group()
+        marker = MARKER.search(code).group()
         return {"ok": True, "phase": "run", "stdout": f"\n{marker} ready\n\r\n{marker} 0 {flag}{value}\r\n"}
 
     return result
@@ -797,9 +850,37 @@ for value, expected in (
 for flag in ("", "Exact ", "exact", "exact  ", "rounded rounded ", "1 ", " exact "):
     canned(with_line(encode(3.0), flag))
     verdict(f"flag {flag!r} is a malformed line", verify_function(PY, JS, [[1.0, 2.0]]), ["mismatch"])
-canned(with_line(encode(3.0), "rounded "))
+for flag in ("rounded ", "rounded:0 ", "rounded: ", "rounded:0,0 ", "rounded:x "):
+    canned(with_line(encode(3.0), flag))
+    verdict(
+        f"flag {flag!r} for a value with no such integer is malformed",
+        verify_function(PY, JS, [[1.0, 2.0]]),
+        ["mismatch"],
+    )
+canned({"ok": True, "stdout": "", "stderr": "", "exit_code": 0, "phase": "run"})
+r = verify_function(PY, JS, CASES)
+verdict("a clean run with no output, twice, is inconclusive", r, ["inconclusive"] * 4, passed=False)
+check("...and the reason says so", "printed nothing" in r["cases"][0]["reason"], show(r))
+
+
+def unreadable(_n, code):
+    raw = real_execute("node", code, timeout=15)
+    return {**raw, "ok": False, "output_error": "stderr: read failed"}
+
+
+canned(unreadable)
+r = verify_function(PY, JS, CASES)
+verdict("complete results from output that could not all be read: no match", r, ["inconclusive"] * 4, passed=False)
+check("...and the reason says so", "read" in r["reason"] and "read" in r["cases"][0]["reason"], show(r))
+uncounted = {"stderr_bytes": None}
+canned(lambda _n, code: {**real_execute("node", code, timeout=15), **uncounted})
+r = verify_function(PY, JS, CASES)
+verdict("the same when the executor could not finish counting it", r, ["inconclusive"] * 4, passed=False)
+canned(unreadable)
+r = verify_function(PY_LEN, JS_EXIT_ON_BOOM, [["boom"]])
+verdict("a result missing from such output is not a stopped program", r, ["inconclusive"], passed=False)
 verdict(
-    "the rounded flag changes nothing for a value with no big integer", verify_function(PY, JS, [[1.0, 2.0]]), ["match"]
+    "...a wrong answer there is still a mismatch", verify_function(PY, js("return a - b"), [[1.0, 2.0]]), ["mismatch"]
 )
 fc.executor.execute = real_execute
 

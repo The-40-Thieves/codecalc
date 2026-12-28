@@ -6,10 +6,21 @@ typed values (values.py), not as printed text.
 
 How a result gets out: the program prints one line per case, `<marker> <case
 number> <flag> <encoded value>`, always starting on a fresh line. The flag is
-`exact`, or `rounded` when the value holds an integer that the language may have
-rounded before it was written. The marker is random
-for every run and every other line is ignored, so nothing the code happens to
-print is read as a result.
+`exact`, or `rounded:` and a list of numbers, which say what integers in the
+value the language may have rounded before they were written: 0 is the first
+integer in the text, map keys included. The marker is random for every run and
+every other line is ignored, so nothing the code happens to print is read as a
+result.
+
+VALUES ARE COMPARED, NOT CLASSES. A Python IntEnum member is its integer, a
+Counter is a map and a str subclass is text, because that is all the other
+language could be asked to return. Go and Rust are held to the declared type
+because their compilers are.
+
+A match needs the whole output. If a run's output was cut at the size limit or
+could not all be read, no case of that run is a match and the check does not pass:
+a second result, or an error, may be in the part that is missing. A wrong answer
+in the part that arrived is still a mismatch.
 
 THE CODE UNDER TEST CAN FORGE A RESULT. It runs in the same program as the
 marker, so a port written to cheat could find the marker and print any answer it
@@ -62,7 +73,7 @@ class FunctionSpec:
       error it raises, a thrown object has a `codecalcKind`. Without one, only a
       TypeError has a kind (`type`).
     * Go: int64, float64, string, []byte, bool, []T, map[K]V, and *T for T?. It may
-      return (T, error).
+      return (T, error). It cannot be generic.
     * Rust (edition 2021, no crates): i64, f64, bool, Vec<T>, BTreeMap<K, V>,
       Option<T>, String and Vec<u8>. Whole inputs are borrowed: &str, &[u8], &[T],
       &BTreeMap<K, V>, and Option of those. It may return Result<T, E>.
@@ -144,6 +155,8 @@ def _misfit(value, kind: _Type) -> str | None:
             return None
         if kind.name == "float" and type(value) is int and not _is_float(value):
             return "no float holds this integer exactly"
+        if kind.name == "int" and type(value) is float and str(value) == "-0.0":
+            return "negative zero is not an integer"
         return f"a value of type {type(value).__name__} is not {kind.name}"
     if kind.name == "list":
         if type(value) is not list:
@@ -173,8 +186,8 @@ class _Builder(ABC):
     * `<marker> ready`, once the caller's code has loaded and the function exists;
     * `<marker> <n> <flag> <encoded value>` as soon as case n returns or raises.
       The flag is `exact`, except in a language whose ordinary integers are
-      doubles: there it is `rounded` if the value holds one past 2^53 - 1. Only
-      Node does that, and not for a BigInt.
+      doubles: there it is `rounded:` and the place of each one past 2^53 - 1.
+      Only Node does that, and not for a BigInt.
 
     Each is written in one piece as "\\n" + line + "\\n", past any output buffer
     the caller's code may have replaced. The leading newline ends whatever the
@@ -368,7 +381,11 @@ _NODE = r"""@@CODE@@
     view.setFloat64(0, v);
     return `["f","${view.getBigUint64(0).toString(16).padStart(16, "0")}"]`;
   }
-  let rounded = false; // whether a Number past 2^53 - 1 was written as an integer
+  // A Number past 2^53 - 1 is written with a ~ first, which `report` takes out
+  // again. No text can hold this start of an integer, because quotes in it are
+  // escaped.
+  const unmarked = (s) => s.replace(/\["i","~/g, '["i","');
+  const odd = (what) => `["?",${quote(what)}]`;
   // `type` is the declared type at this place, or undefined where the value has
   // already left the declared shape. It only decides how a number is written.
   function spell(v, type, depth) {
@@ -379,15 +396,18 @@ _NODE = r"""@@CODE@@
     if (typeof v === "boolean") return `["b",${v}]`;
     if (typeof v === "bigint") return `["i","${v}"]`;
     if (typeof v === "number") {
-      if (name !== "int" || !Number.isInteger(v)) return float(v);
-      if (!Number.isSafeInteger(v)) rounded = true;
-      return `["i","${BigInt(v)}"]`;
+      // -0 is not an integer, and BigInt(-0) would hide that.
+      if (name !== "int" || !Number.isInteger(v) || Object.is(v, -0)) return float(v);
+      return `["i","${Number.isSafeInteger(v) ? "" : "~"}${BigInt(v)}"]`;
     }
     if (typeof v === "string") return `["s",${quote(v)}]`;
     if (v instanceof Uint8Array) return `["y","${Buffer.from(v).toString("hex")}"]`;
     if (Array.isArray(v)) {
       const items = [];
-      for (let i = 0; i < v.length; i++) items.push(spell(v[i], name === "list" ? inner[0] : undefined, depth + 1));
+      for (let i = 0; i < v.length; i++) {
+        const hole = !Object.prototype.hasOwnProperty.call(v, i);
+        items.push(hole ? odd("a missing array element") : spell(v[i], name === "list" ? inner[0] : undefined, depth + 1));
+      }
       return `["l",[${items.join(",")}]]`;
     }
     const plain = typeof v === "object" && [null, Object.prototype].includes(Object.getPrototypeOf(v));
@@ -398,9 +418,10 @@ _NODE = r"""@@CODE@@
       );
       // Plain code-unit order. No encoded key is the start of another, so
       // sorting whole pairs sorts by key.
-      return `["m",[${pairs.sort().join(",")}]]`;
+      const order = pairs.map((pair) => [unmarked(pair), pair]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      return `["m",[${order.map(([, pair]) => pair).join(",")}]]`;
     }
-    return `["?",${quote(typeof v === "object" ? String(v.constructor && v.constructor.name) : typeof v)}]`;
+    return odd(typeof v === "object" ? String(v.constructor && v.constructor.name) : typeof v);
   }
   function result(v) {
     try {
@@ -427,9 +448,14 @@ _NODE = r"""@@CODE@@
       write(`${index} exact ["e","${kindOf(e)}"]`);
       return;
     }
-    rounded = false;
     const text = result(value);
-    write(`${index} ${rounded ? "rounded" : "exact"} ${text}`);
+    const rounded = [];
+    let count = 0;
+    for (const [, mark] of text.matchAll(/\["i","(~?)/g)) {
+      if (mark) rounded.push(count);
+      count++;
+    }
+    write(`${index} ${rounded.length ? "rounded:" + rounded.join(",") : "exact"} ${unmarked(text)}`);
   });
 })(@@NAME@@);
 """
@@ -627,16 +653,9 @@ func codecalcPtr[T interface{}](v T) *T { return &v }
 
 func codecalcOdd(what string) string { return `["?",` + codecalcQuote(what) + `]` }
 
-// The result must have exactly the declared type.
 func codecalcAs[T interface{}](spell func(T) string) func(interface{}) string {
-	return func(v interface{}) string {
-		if typed, ok := v.(T); ok {
-			return spell(typed)
-		}
-		return codecalcOdd(codecalcFmt.Sprintf("Go type %T", v))
-	}
+	return func(v interface{}) string { return spell(v.(T)) }
 }
-func codecalcNull(v interface{}) string { return codecalcOdd(codecalcFmt.Sprintf("Go type %T", v)) }
 
 func codecalcError(kind string) string { return `["e","` + kind + `"]` }
 func codecalcKind(text string) string {
@@ -670,14 +689,42 @@ func codecalcCount(results interface{}) int { return codecalcReflect.ValueOf(res
 // handed on, or an error, which must not be lost.
 func codecalcCall(f interface{}, inputs ...codecalcReflect.Value) []interface{} {
 	results := codecalcReflect.ValueOf(f).Call(inputs)
-	switch codecalcCount(results) {
-	case 0:
+	if codecalcCount(results) == 0 {
 		return codecalcAll()
-	case 1:
-		return codecalcAll(results[0].Interface())
 	}
-	return codecalcAll(results[0].Interface(), results[1].Interface())
+	return codecalcAll(results[0].Interface())
 }
+
+// What the function is declared to return, if that is not the wanted type, alone
+// or with an error, or else "". This asks the function and not its results: an
+// `any` that holds an int64 looks like an int64, and a nil says nothing about its
+// type. `wanted` is nil for null.
+func codecalcMisdeclared(f interface{}, wanted codecalcReflect.Type) string {
+	t := codecalcReflect.TypeOf(f)
+	n := t.NumOut()
+	rest := n
+	if wanted != nil && n > 0 && t.Out(0) == wanted {
+		rest = n - 1
+	}
+	if wanted == nil || rest < n {
+		if rest == 0 || rest == 1 && t.Out(n-1) == codecalcReflect.TypeOf(codecalcFmt.Errorf).Out(0) {
+			return ""
+		}
+	}
+	switch n {
+	case 0:
+		return "nothing"
+	case 1:
+		return "Go type " + t.Out(0).String()
+	}
+	types := t.Out(0).String()
+	for i := 1; i < n; i++ {
+		types += ", " + t.Out(i).String()
+	}
+	return "Go types (" + types + ")"
+}
+
+var codecalcMistake string
 
 // `values` is how many results there are besides the error a function may add.
 func codecalcCase(index int, values int, spell func(interface{}) string, call func() []interface{}) {
@@ -688,29 +735,24 @@ func codecalcCase(index int, values int, spell func(interface{}) string, call fu
 				text = codecalcError(codecalcPanic(p))
 			}
 		}()
-		results := call()
-		if codecalcCount(results) == values+1 {
-			if e, ok := results[values].(interface{ Error() string }); ok {
-				text = codecalcError(codecalcKind(e.Error()))
-				return
-			}
-			if results[values] == nil {
-				results = results[:values]
-			}
+		if codecalcMistake != "" {
+			text = codecalcOdd(codecalcMistake)
+			return
 		}
-		switch {
-		case codecalcCount(results) == 0 && values == 0:
+		results := call()
+		if codecalcCount(results) > values && results[values] != nil {
+			text = codecalcError(codecalcKind(results[values].(interface{ Error() string }).Error()))
+		} else if values == 0 {
 			text = `["n"]`
-		case codecalcCount(results) == 1:
+		} else {
 			text = spell(results[0])
-		default:
-			text = codecalcOdd(codecalcFmt.Sprint(codecalcCount(results)) + " results")
 		}
 	}()
 	codecalcWrite(codecalcFmt.Sprint(index) + " exact " + text)
 }
 
 func main() {
+	codecalcMistake = codecalcMisdeclared(@@NAME@@, @@WANTED@@)
 	codecalcWrite("ready")
 @@CASES@@
 }
@@ -808,14 +850,16 @@ class _Go(_Builder):
         for index, inputs in enumerate(calls):
             if returns.name == "null":
                 how, call = (
-                    "0, codecalcNull",
+                    "0, nil",
                     f"codecalcCall({', '.join([spec.name, *(f'codecalcReflect.ValueOf({x})' for x in inputs)])})",
                 )
             else:
                 how, call = f"1, codecalcAs({self._speller(returns)})", f"codecalcAll({spec.name}({', '.join(inputs)}))"
             cases.append(f"\tcodecalcCase({index}, {how}, func() []interface{{}} {{ return {call} }})")
         kinds = ", ".join(json.dumps(kind) for kind in ERROR_KINDS)
-        return code + _fill(_GO, MARKER=marker, KINDS=kinds, CASES="\n".join(cases))
+        null = returns.name == "null"
+        wanted = "nil" if null else f"codecalcReflect.TypeOf((*{self._go_type(returns)})(nil)).Elem()"
+        return code + _fill(_GO, MARKER=marker, KINDS=kinds, NAME=spec.name, WANTED=wanted, CASES="\n".join(cases))
 
 
 # ── Rust ──
@@ -1033,7 +1077,8 @@ fn main() {
 
 
 class _Rust(_Builder):
-    name = _NOT_MAIN
+    # `r#type` is how Rust names a function `type`. These few words have no such form.
+    name = re.compile(r"(?!(?:r#)?(?:main|crate|self|super|Self|_)$)(?:r#)?[A-Za-z_][A-Za-z0-9_]*")
     _error = re.compile(r"error(?:\[E\d+\])?: .*")
     _scalars: ClassVar = {
         "int": "i64",
@@ -1135,8 +1180,10 @@ class _Rust(_Builder):
         code, had_main = _rename_main(_RUST_TOKEN, spec.code, "fn", "codecalc_user_main")
         # Without this a main that nothing calls is an error under deny(warnings).
         keep = "    fn keep() {\n        let _ = super::codecalc_user_main;\n    }\n" if had_main else ""
+        # Raw, so that a keyword works. For any other name it means the same.
+        function = f"r#{spec.name.removeprefix('r#')}"
         cases = (
-            f"        case({index}, || match CodecalcOutcome::<{self._owned(returns)}>::outcome(super::{spec.name}({', '.join(inputs)})) "
+            f"        case({index}, || match CodecalcOutcome::<{self._owned(returns)}>::outcome(super::{function}({', '.join(inputs)})) "
             "{ Ok(v) => v.spell(), Err(e) => failed(&(&CodecalcProbe(&e)).text()) });"
             for index, inputs in enumerate(calls)
         )
@@ -1346,8 +1393,6 @@ _BUILDERS: dict[str, _Builder] = {
 
 # ── programs ────────────────────────────────────────────────────────────────
 
-_MARKER_RE = re.compile(r"codecalc-[0-9a-f]{32}")
-
 
 @dataclass(frozen=True)
 class _Function:
@@ -1421,26 +1466,26 @@ def build_program(spec: FunctionSpec, cases: list[list], marker: str) -> str:
 #: any compile, and one check may run many programs.
 MAX_TIMEOUT = 3600
 
-_CUT = "lost this result: its output was cut at the size limit"
-
 
 @dataclass(frozen=True)
 class _Result:
     """What one side did on one case: an encoded value, or a problem, or both
     when the value is not of the declared type.
 
-    `wrong` says that no right port could do this. On the target side that is a
-    mismatch. Everything else is a measurement that did not happen. `alone` says
-    the case ran in a program of its own after an earlier one stopped or hung.
-    `rounded` is the flag on its result line.
+    `value` is what the text encodes. `wrong` says that no right port could do
+    this. On the target side that is a mismatch. Everything else is a measurement
+    that did not happen. `alone` says the case ran in a program of its own after an
+    earlier one stopped or hung. `gap` says why that program's output is not all
+    there, and `cut` that it was cut.
     """
 
     text: str | None = None
+    value: object = None
     problem: str = ""
     wrong: bool = False
-    cut: bool = False
     alone: bool = False
-    rounded: bool = False
+    gap: str = ""
+    cut: bool = False
 
 
 @dataclass(frozen=True)
@@ -1452,6 +1497,18 @@ class _Run:
     @property
     def cut(self) -> bool:
         return bool(self.raw.get("output_truncated"))
+
+    @property
+    def gap(self) -> str:
+        """Why the output is not all there, or ""."""
+        if self.cut:
+            return "its output was cut at the size limit"
+        # The fallback leaves a count out when it gave up waiting for the end of the
+        # output. A run with no exit code never started, and has no counts at all.
+        counted = all(self.raw.get(name, 0) is not None for name in ("stdout_bytes", "stderr_bytes"))
+        if self.raw.get("output_error") or (not counted and self.raw.get("exit_code") is not None):
+            return "its output could not all be read"
+        return ""
 
     @property
     def never_loaded(self) -> bool:
@@ -1488,39 +1545,85 @@ def _read(lines: list[str], function: _Function) -> _Result:
     if len(lines) > 1:
         return _Result(problem="printed more than one result for this case")
     flag, _, text = lines[0].partition(" ")
-    if flag not in ("exact", "rounded"):
+    if not re.fullmatch(r"exact|rounded:\d{1,9}(?:,\d{1,9})*", flag):
         text = ""  # not a result line, so not a value either
     try:
         value = decode(text)
+        marked = _mark_rounded(text, [int(n) for n in re.findall(r"\d+", flag)])
     except UnholdableError as exc:
         # Wrong for a target: the source is read first, and a value it could
         # hold cannot equal one that Python cannot.
         return _Result(problem=f"returned a value that cannot be held here: {exc}", wrong=True)
     except ValueError:
-        if odd := re.fullmatch(r'\["\?",("[ -~]*")\]', text):
+        # Quotes inside text are escaped, so text cannot look like this.
+        if odd := re.search(r'\["\?",("(?:[^"\\]|\\.)*")\]', text):
             needed = function.builder.needed(function.returns, function.spec.returns)
-            problem = f"returned {json.loads(odd[1]):.200}; {needed} is needed"
+            where = "" if odd[0] == text else "a value that holds "
+            problem = f"returned {where}{json.loads(odd[1]):.200}; {needed} is needed"
         else:
-            problem = f"returned something that is not a value of these types: {text or lines[0]:.200}"
+            problem = f"returned something that is not a value of these types: {lines[0]:.200}"
         return _Result(problem=problem, wrong=True)
     if not isinstance(value, ErrorValue) and (why := _misfit(value, function.returns)):
-        return _Result(text, problem=f"returned something other than its declared type: {why}", wrong=True)
-    return _Result(text=text, rounded=flag == "rounded")
+        return _Result(text, value, f"returned something other than its declared type: {why}", wrong=True)
+    return _Result(text, marked)
+
+
+class _Rounded(int):
+    """An integer that the program says it may have rounded."""
+
+
+def _mark_rounded(text: str, places: list[int]):
+    """The value of `text`, with the integers at `places` as _Rounded. ValueError
+    if there is not an integer past 2^53 - 1 at each place."""
+    if not places:
+        return decode(text)
+    count = itertools.count()
+    left = set(places)
+
+    def build(node: list):
+        tag = node[0]
+        if tag == "i":
+            place, value = next(count), int(node[1])
+            if place not in left or abs(value) <= _EXACT_LIMIT:
+                return value
+            left.remove(place)
+            return _Rounded(value)
+        if tag == "l":
+            return [build(item) for item in node[1]]
+        if tag == "m":
+            return {build(key): build(item) for key, item in node[1]}
+        return decode(json.dumps(node, separators=(",", ":")))
+
+    value = build(json.loads(text))
+    if left or len(places) != len(set(places)):
+        raise ValueError("a rounded integer that is not there")
+    return value
+
+
+def _holds_rounded(value) -> bool:
+    if isinstance(value, list):
+        return any(map(_holds_rounded, value))
+    if isinstance(value, dict):
+        return any(_holds_rounded(k) or _holds_rounded(v) for k, v in value.items())
+    return isinstance(value, _Rounded)
 
 
 def _why_missing(run: _Run, function: _Function) -> _Result:
     """Why a case has no result line in `run`."""
     raw = run.raw
-    if run.cut:
-        return _Result(problem=_CUT, cut=True)
+    if run.gap:
+        return _Result(problem=f"lost this result: {run.gap}")
     if raw.get("timed_out"):
         if raw.get("phase") == "compile":
             return _Result(problem="ran out of time compiling")
         if function.builder.compiles_when_run and run.never_loaded:
             return _Result(problem="ran out of time compiling or loading")
         return _Result(problem="timed out")
-    if raw.get("error") or raw.get("output_error"):
-        return _Result(problem=f"could not be run: {raw.get('error') or raw['output_error']!s:.200}")
+    if raw.get("error"):
+        return _Result(problem=f"could not be run: {raw['error']!s:.200}")
+    if raw.get("ok") and not raw.get("stdout"):
+        # _run_side has already tried twice. Silence is not evidence either way.
+        return _Result(problem="succeeded and printed nothing, not even that it had loaded, so its output may be lost")
     if not run.loaded:
         return _Result(problem=_why_not_loaded(raw, function), wrong=True)
     return _Result(problem="stopped before returning", wrong=True)
@@ -1538,25 +1641,25 @@ def _why_not_loaded(raw: dict, function: _Function) -> str:
     return "exited while loading, before any case ran" + ("" if code is None else f" (exit code {code})")
 
 
-def _run_side(function: _Function, calls: dict[int, list[str]], timeout: int) -> tuple[dict[int, _Result], bool]:
-    """Every case's result on one side, and whether any output was cut.
+def _run_side(function: _Function, calls: dict[int, list[str]], timeout: int) -> tuple[dict[int, _Result], str]:
+    """Every case's result on one side, and why some output is missing, or "".
 
     All cases run in one program. A case that program gave no result for runs
     again alone, because the one before it may have ended the program. That is
     not done when the code never loaded (every case would end the same way) or
-    when output was cut (the program did not stop; its result was lost).
+    when output is missing (the program did not stop; its result was lost).
 
     After a timeout on the Python fallback executor, what the program printed is
     gone, so if it printed anything every case runs again.
     """
     if not calls:
-        return {}, False
+        return {}, ""
     batch = _run(function, list(calls.values()), timeout)
     if not batch.loaded and batch.raw.get("ok") and not batch.raw.get("stdout"):
         # Success with no output at all can be output that was lost (#42).
         batch = _run(function, list(calls.values()), timeout)
-    again = not batch.never_loaded and not batch.cut and len(calls) > 1
-    cut = batch.cut
+    again = not batch.never_loaded and not batch.gap and len(calls) > 1
+    gap = batch.gap
     results = {}
     for position, (index, call) in enumerate(calls.items()):
         lines = batch.lines.get(position)
@@ -1564,11 +1667,11 @@ def _run_side(function: _Function, calls: dict[int, list[str]], timeout: int) ->
         alone = not lines and again
         if alone:
             run = _run(function, [call], timeout)
-            cut = cut or run.cut
+            gap = gap or run.gap
             lines = run.lines.get(0)
         result = _read(lines, function) if lines else _why_missing(run, function)
-        results[index] = replace(result, alone=bool(alone))
-    return results, cut
+        results[index] = replace(result, alone=bool(alone), gap=run.gap, cut=run.cut)
+    return results, gap
 
 
 # ── the verdict ─────────────────────────────────────────────────────────────
@@ -1580,8 +1683,8 @@ _SAME, _ROUNDED, _DIFFERENT = range(3)
 _ROUNDING_STEPS = 4
 
 
-def _compare_ints(a: int, b: int, rounded: bool) -> int:
-    """Exactly equal or not, unless one side says it wrote a `rounded` integer.
+def _compare_ints(a: int, b: int) -> int:
+    """Exactly equal or not, unless one of the two is a _Rounded.
 
     Then, for a pair with either one past 2^53 - 1, the answer is _ROUNDED if
     rounding to doubles could explain what we see, so the pair is no evidence
@@ -1597,45 +1700,49 @@ def _compare_ints(a: int, b: int, rounded: bool) -> int:
     just like rounding. Equal integers are _ROUNDED too, because a rounded number
     can land on the right one by luck.
 
-    The flag covers the whole value. In a list with a rounded Number and a BigInt,
-    the BigInt gets the same allowance.
+    Each integer is judged by its own flag. In a list with a rounded Number and a
+    BigInt, the BigInt has to be exactly right.
     """
     largest = max(abs(a), abs(b))
-    if not rounded or largest <= _EXACT_LIMIT:
+    if largest <= _EXACT_LIMIT or not (isinstance(a, _Rounded) or isinstance(b, _Rounded)):
         return _SAME if a == b else _DIFFERENT
     step = 1 << max(0, largest.bit_length() - 53)
     return _ROUNDED if abs(a - b) <= _ROUNDING_STEPS * step else _DIFFERENT
 
 
-def _compare(a, b, rule: FloatRule, rounded: bool) -> int:
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _compare(a, b, rule: FloatRule) -> int:
     """Walk two decoded values together. One place that differs decides it, so a
     big integer never hides a wrong value next to it."""
+    if _is_int(a) and _is_int(b):
+        return _compare_ints(a, b)
     if type(a) is not type(b):
         return _DIFFERENT
-    if type(a) is int:
-        return _compare_ints(a, b, rounded)
     if isinstance(a, (list, dict)) and len(a) != len(b):
         return _DIFFERENT
     if isinstance(a, list):
-        return max((_compare(x, y, rule, rounded) for x, y in zip(a, b, strict=True)), default=_SAME)
+        return max((_compare(x, y, rule) for x, y in zip(a, b, strict=True)), default=_SAME)
     if isinstance(a, dict):
-        return _compare_maps(a, b, rule, rounded)
+        return _compare_maps(a, b, rule)
     return _SAME if same(encode(a), encode(b), rule) else _DIFFERENT
 
 
-def _compare_maps(a: dict, b: dict, rule: FloatRule, rounded: bool) -> int:
+def _compare_maps(a: dict, b: dict, rule: FloatRule) -> int:
     # Integer keys pair up in number order, which rounding keeps. Every other key
     # pairs with its exact equal.
-    numbers = [sorted(k for k in m if type(k) is int) for m in (a, b)]
-    others = [{encode(k): k for k in m if type(k) is not int} for m in (a, b)]
+    numbers = [sorted(filter(_is_int, m)) for m in (a, b)]
+    others = [{encode(k): k for k in m if not _is_int(k)} for m in (a, b)]
     if others[0].keys() != others[1].keys():
         return _DIFFERENT
     pairs = list(zip(*numbers, strict=True)) + [(k, others[1][text]) for text, k in others[0].items()]
     outcome = _SAME
     for x, y in pairs:
-        if type(x) is int:
-            outcome = max(outcome, _compare_ints(x, y, rounded))
-        outcome = max(outcome, _compare(a[x], b[y], rule, rounded))
+        if _is_int(x):
+            outcome = max(outcome, _compare_ints(x, y))
+        outcome = max(outcome, _compare(a[x], b[y], rule))
     return outcome
 
 
@@ -1649,7 +1756,7 @@ def _classify(a: _Result, b: _Result, rule: FloatRule) -> tuple[str, str]:
         return "inconclusive", f"the source {a.problem}"
     if b.problem:
         return ("mismatch" if b.wrong else "inconclusive"), f"the target {b.problem}"
-    left, right = decode(a.text), decode(b.text)
+    left, right = a.value, b.value
     if isinstance(left, ErrorValue) and isinstance(right, ErrorValue):
         if "other" in (left.kind, right.kind):
             return "inconclusive", (
@@ -1662,8 +1769,7 @@ def _classify(a: _Result, b: _Result, rule: FloatRule) -> tuple[str, str]:
         return "mismatch", f"the source raised {left.kind} and the target returned a value"
     if isinstance(right, ErrorValue):
         return "mismatch", f"the target raised {right.kind} and the source returned a value"
-    rounded = a.rounded or b.rounded
-    compared = _compare(left, right, rule, rounded)
+    compared = _compare(left, right, rule)
     if compared == _SAME:
         return "match", ""
     if compared == _ROUNDED:
@@ -1671,11 +1777,23 @@ def _classify(a: _Result, b: _Result, rule: FloatRule) -> tuple[str, str]:
             f"the result has an integer past {_EXACT_LIMIT} that was held as a double, and rounding could explain "
             "what came back"
         )
-    if rounded:
+    if _holds_rounded(left) or _holds_rounded(right):
         return "mismatch", (
             f"different values; an integer past {_EXACT_LIMIT} was held as a double, so accumulated rounding may be the cause"
         )
     return "mismatch", "different values"
+
+
+def _need_whole_output(outcome: str, reason: str, a: _Result, b: _Result) -> tuple[str, str]:
+    """A match only where both programs' output is all there."""
+    if outcome == "match":
+        for side, result in (("source", a), ("target", b)):
+            if result.gap:
+                return (
+                    "inconclusive",
+                    f"both gave the same result, but the {side}'s run cannot be trusted: {result.gap}",
+                )
+    return outcome, reason
 
 
 def _with_note(reason: str, a: _Result, b: _Result) -> str:
@@ -1686,15 +1804,15 @@ def _with_note(reason: str, a: _Result, b: _Result) -> str:
     return f"{reason}; {note}" if reason else note
 
 
-def _summary(outcomes: list[str], cut_cases: int, cut: bool) -> dict:
+def _summary(outcomes: list[str], cut_cases: int, gaps: list[str]) -> dict:
     """The verdict over all cases. Same rule as translation.aggregate: a pass
-    needs at least one match, no mismatch and no output that was cut."""
+    needs at least one match, no mismatch and no output that is missing."""
     matched, mismatched = outcomes.count("match"), outcomes.count("mismatch")
     total = len(outcomes)
     if mismatched:
         reason = f"{mismatched} of {total} case(s) showed different behaviour"
-    elif cut:
-        reason = f"could not verify: a program's output was cut at the size limit, and {cut_cases} of {total} case(s) lost their result"
+    elif gaps:
+        reason = f"could not verify: one of the programs did not give a whole answer: {gaps[0]}"
     elif not matched:
         reason = "could not verify: no case gave a result on both sides, so nothing was actually compared"
     else:
@@ -1722,7 +1840,7 @@ def verify_function(
     """Run `source` and `target` on the same cases and decide whether they agree.
 
     Returns `ok`, `passed`, `reason`, `matched`, `mismatched`, `inconclusive`,
-    `total`, `output_truncated` (how many cases lost their result to cut output),
+    `total`, `output_truncated` (how many cases ran in a program whose output was cut),
     `float_rule`, and `cases`: `index`, `input`, `outcome`, `reason`, `source` and
     `target`. `input` is the whole case as one encoded list. `input`, `source` and
     `target` are encoded values (values.py), or None where there is none.
@@ -1757,7 +1875,7 @@ def verify_function(
         if rule is None:
             raise ValueError("float_rule must be a FloatRule")
     except ValueError as exc:
-        refused = {**_summary([], 0, False), "ok": False, "passed": False, "reason": str(exc)}
+        refused = {**_summary([], 0, []), "ok": False, "passed": False, "reason": str(exc)}
         total = len(cases) if isinstance(cases, (list, tuple)) else 0
         return {**refused, "error": str(exc), "total": total, "float_rule": rule, "cases": []}
 
@@ -1775,7 +1893,7 @@ def verify_function(
         for side, call in zip(calls, literals, strict=True):
             side[index] = call
 
-    (left, left_cut), (right, right_cut) = (
+    (left, left_gap), (right, right_gap) = (
         _run_side(function, side, timeout) for function, side in zip(functions, calls, strict=True)
     )
     rows = []
@@ -1786,7 +1904,7 @@ def verify_function(
         if index in misfits:
             outcome, reason = "inconclusive", misfits[index]
         else:
-            outcome, reason = _classify(a, b, float_rule)
+            outcome, reason = _need_whole_output(*_classify(a, b, float_rule), a, b)
         rows.append(
             {
                 "index": index,
@@ -1797,5 +1915,5 @@ def verify_function(
                 "target": b.text,
             }
         )
-    summary = _summary([row["outcome"] for row in rows], cut_cases, left_cut or right_cut)
+    summary = _summary([row["outcome"] for row in rows], cut_cases, [gap for gap in (left_gap, right_gap) if gap])
     return {**summary, "float_rule": rule, "cases": rows}
