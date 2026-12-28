@@ -35,6 +35,8 @@ behind it.
 
 ### Changed
 
+- **Rust code is now compiled as edition 2021 (`codecalc/registry.py`, `executor/src/main.rs`, THE-2163):** codecalc called `rustc` without an edition, which means 2015, so ordinary current Rust such as `async fn`, `n.try_into()` or `["a".to_string()].into_iter()` by value did not compile. Both the native executor and the Python fallback now pass `--edition=2021`. Code that is valid only in edition 2015 no longer compiles: for example a trait method with an unnamed parameter, `async` or `dyn` used as a name, or a `use` path that relies on 2015 rules.
+
 - **`z3-solver` 5.3 or newer is required** (was 4.13): the script screen reads scripts the way these versions do.
 - **New `z3_check` limits:** at most 1,000 scopes in one `push` or `pop`, and parentheses nested at most 2,000 deep (`resource_exhausted`).
 
