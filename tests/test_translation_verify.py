@@ -2273,7 +2273,7 @@ check("a stderr flood elsewhere does not hide two complete outputs that differ",
 _e = _rows({"a": ok(_P + "1"), "b": ok(_P + "2"), "c": _cut_run(_P)})
 check("  ...nor does a cut stdout elsewhere",
       _e["divergence_count"] == 1 and _e["divergences"][0]["differs_at"] == 300, f"-> {_e['divergences']}")
-_e = _rows({"a": _cut_run(_P + "abc"), "b": ok(_P + "abd")})
+_e = _rows({"a": _cut_run(_P + "abc"), "b": ok(_P + "abx")})
 check("a cut stdout differs where its kept part does", _e["divergence_count"] == 1)
 _e = _rows({"a": _cut_run(_P + "abc"), "b": ok(_P + "abcdef")})
 check("  ...and not where it only ends early", _e["divergence_count"] == 0)
