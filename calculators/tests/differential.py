@@ -491,28 +491,10 @@ def refused(result, code):
     return result.get("ok") is False and result.get("code") == code
 
 
-def floor_division_broke(py):
-    said = str(py.get("error", py.get("text")))
-    return "got int" in said or "'int'" in said or "must be numeric" in said or py.get("type") == "int"
-
-
 def finished(result):
     if result.get("raised") == "Hang":
         raise NotCompared
     return result
-
-
-def matches_repaired(tool, args, rs):
-    """The same call with `//` giving a rational, like every other operator."""
-    broken = exact._BIN[ast.FloorDiv]
-    exact._BIN[ast.FloorDiv] = lambda a, b: Fraction(broken(a, b))
-    try:
-        # The other entries run Python again, so the repair stays in place.
-        fixed = finished(run_python((tool, args)))
-        others = (known for known in KNOWN[1:] if known.test(tool, args, fixed, rs))
-        return agree(tool, args, fixed, rs) or next(others, None)
-    finally:
-        exact._BIN[ast.FloorDiv] = broken
 
 
 def nulled(value):
@@ -642,18 +624,6 @@ Known = collections.namedtuple("Known", "name test examples")
 #: name, a test for `(tool, args, python, rust)`, and examples that must differ
 #: in exactly that way.
 KNOWN = [
-    Known(
-        "Python's // breaks the next operator; Rust gives what a repaired // gives",
-        lambda t, a, py, rs: t in ("calc_exact", "compare_threshold")
-        and "//" in "".join(a.values())
-        and floor_division_broke(py)
-        and matches_repaired(t, a, rs),
-        [
-            ("calc_exact", {"expr": "7//2"}),
-            ("calc_exact", {"expr": "7//2 + 1"}),
-            ("calc_exact", {"expr": "-(7//2)"}),
-        ],
-    ),
     Known(
         "Python raises on a number too long to print; Rust refuses it",
         lambda t, a, py, rs: t in ("percentage", "compare_threshold")
