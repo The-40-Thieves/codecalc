@@ -124,6 +124,8 @@ behind it.
 
 ### Fixed
 
+- **A timeout on the Python fallback now reports output that was over the limit (`codecalc/executor.py`):** a program that printed more than the output cap and then ran out of time came back with `output_truncated: false`. It is now true, as on the native executor.
+
 - **Kotlin is no longer listed as available without its compiler (`codecalc/executor.py`, `executor/src/main.rs`, THE-2162):** `list_languages` and `--probe` now need `kotlinc` as well as `java`.
 
 - **Starting a second codecalc no longer cancels or deletes the live background runs of the first (`codecalc/run_supervisor.py`, `codecalc/server.py`, THE-2142):** each server now holds an operating system lock for as long as it lives, and a starting server recovers only runs whose owner's lock is free. Importing codecalc or running `codecalc status` no longer creates or touches the run journal. Do not run older codecalc versions on the same folder at the same time: they still cancel other servers' live runs, and their own runs carry no owner, so this version judges them by age.

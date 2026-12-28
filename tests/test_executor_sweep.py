@@ -739,6 +739,18 @@ _r = _fallback("import sys; sys.stdout.write('a' * 32768); sys.stderr.write('b' 
 check("fallback e2e: default cap 0 at exactly 64 KiB combined is not truncated",
       _r.get("verdict") == "OK" and _r.get("output_truncated") is False,
       f"-> verdict={_r.get('verdict')}")
+# A timeout drops what the program printed, and still has to say it was over the
+# cap: otherwise a cut result looks like one that was only slow.
+for _what, _bytes, _cut in (("over the cap", 200_000, True), ("under it", 1000, False)):
+    _slow = f"import sys, time; sys.stdout.write('x' * {_bytes}); sys.stdout.flush(); time.sleep(60)"
+    _runs = {"fallback": executor._execute_python("python3", _slow, timeout=2)}
+    if EXE:
+        _runs["rust"] = run_exec(_slow, timeout=2)
+    for _name, _r in _runs.items():
+        check(f"{_name}: a timeout after output {_what} -> TLE, output_truncated={_cut}",
+              _r.get("verdict") == "TLE" and _r.get("timed_out") is True
+              and _r.get("output_truncated") is _cut,
+              f"-> verdict={_r.get('verdict')} truncated={_r.get('output_truncated')}")
 # The real scenario, at the DEFAULT cap (64 KiB): the program floods stdout to
 # 10x the cap, does a little more work, THEN writes a traceback and a sentinel
 # to stderr. Nothing is killed at the cap (owner decision 2026-10-27), so the
