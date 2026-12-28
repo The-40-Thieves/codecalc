@@ -216,3 +216,76 @@ fn a_chance_far_past_what_python_can_finish_is_zero() {
     );
     assert_eq!(out.get("percent"), Some(&0.0.into()), "{}", out.to_json());
 }
+
+#[test]
+fn a_combining_mark_is_not_a_letter() {
+    for expression in ["\u{5b0}", "a\u{5b0} and b", "x\u{2160}"] {
+        let out = codecalc_calculators::truth_table(expression);
+        if expression == "x\u{2160}" {
+            assert!(out.is_ok(), "a numeral may follow a letter");
+        } else {
+            assert_eq!(text(&out, "code"), "validation", "{}", out.to_json());
+        }
+    }
+}
+
+#[test]
+fn zero_times_any_power_of_ten_is_zero() {
+    for zero in [
+        "0e10001",
+        "-0e10001",
+        "0e-10001",
+        "0.0e99999999999999999999",
+    ] {
+        let out = codecalc_calculators::percentage(zero, "1");
+        assert_eq!(text(&out, "share"), "0/1", "{}", out.to_json());
+    }
+}
+
+#[test]
+fn a_refused_exponent_is_not_made_up() {
+    for part in [
+        "1e99999999999999999999",
+        "1e-99999999999999999999",
+        "1e10001",
+    ] {
+        let out = codecalc_calculators::percentage(part, "1");
+        assert_eq!(
+            text(&out, "error"),
+            "an exponent over the limit of 10000 is too large to write out"
+        );
+    }
+}
+
+#[test]
+fn the_log_of_a_huge_negative_fraction_fails_as_python_does() {
+    let out = codecalc_calculators::calc_exact("log(-(10**400+1)/3)");
+    assert_eq!(
+        text(&out, "error"),
+        "integer division result too large for a float"
+    );
+}
+
+#[test]
+fn a_table_that_fits_is_not_refused() {
+    // 16 names of 354 bytes: 31.7 MiB of rows, since half the values are true.
+    let mut names: Vec<String> = (0..15).map(|i| format!("v{i:020}")).collect();
+    names.push("w".repeat(39));
+    let out = codecalc_calculators::truth_table(&names.join(" and "));
+    assert!(out.is_ok(), "{}", text(&out, "error"));
+    assert!(out.to_json().len() <= 32 * 1024 * 1024);
+}
+
+#[test]
+fn a_cap_is_not_slipped_past_with_a_line_break() {
+    // Python's screen misses a call whose `(` is on the next line. Kept strict.
+    for expr in ["(factorial\n(1464))", "(factorial # one\n(1464))"] {
+        let out = codecalc_calculators::calc_exact(expr);
+        assert_eq!(
+            text(&out, "code"),
+            "resource_exhausted",
+            "{}",
+            out.to_json()
+        );
+    }
+}

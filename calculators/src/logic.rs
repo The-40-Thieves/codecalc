@@ -1,5 +1,6 @@
 //! `truth_table`: every row of a boolean expression.
 
+use crate::unicode;
 use std::rc::Rc;
 
 use crate::errors::{self, Code};
@@ -36,6 +37,16 @@ struct Parser {
     vars: Vec<String>,
 }
 
+/// What may start a name: `str.isalpha` or `_`.
+pub(crate) fn name_start(c: char) -> bool {
+    unicode::is_alpha(c) || c == '_'
+}
+
+/// What may follow: `str.isalnum` or `_`.
+pub(crate) fn name_part(c: char) -> bool {
+    unicode::is_alnum(c) || c == '_'
+}
+
 fn tokenize(text: &str) -> Result<Vec<String>, String> {
     let chars: Vec<char> = text.chars().collect();
     let mut tokens = Vec::new();
@@ -46,11 +57,8 @@ fn tokenize(text: &str) -> Result<Vec<String>, String> {
         if pyfmt::is_space(c) {
             continue;
         }
-        if c.is_alphabetic() || c == '_' {
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_alphanumeric() || *c == '_')
-            {
+        if name_start(c) {
+            while chars.get(i).is_some_and(|c| name_part(*c)) {
                 i += 1;
             }
         } else if !matches!(c, '(' | ')') {
@@ -201,8 +209,11 @@ pub fn truth_table(expression: &str) -> Object {
     }
     // Every row repeats every name, so the length is known before any is built.
     // A column is `"name":false,` and the last is `"result":false`.
+    // A variable is true, one byte shorter, in half of them. The result column
+    // is not known yet and is counted as false.
     let row: usize = parsed.vars.iter().map(|v| v.len() + 9).sum::<usize>() + 17;
-    if row << count > MAX_OUTPUT {
+    let trues = (parsed.vars.iter().filter(|v| *v != "result").count() << count) / 2;
+    if (row << count) - trues > MAX_OUTPUT {
         return errors::coded(
             Code::ResourceExhausted,
             format!(

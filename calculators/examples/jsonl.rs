@@ -7,7 +7,8 @@ use std::io::{self, BufRead, BufWriter, Write};
 fn main() -> io::Result<()> {
     let mut out = BufWriter::new(io::stdout().lock());
     if std::env::args().any(|a| a == "--tables") {
-        return writeln!(out, "{}", codecalc_calculators::tables::dump().to_json());
+        writeln!(out, "{}", codecalc_calculators::tables::dump().to_json())?;
+        return out.flush();
     }
     // Built with `--features test-budget`, it runs with a higher work limit.
     #[cfg(feature = "test-budget")]
@@ -20,5 +21,6 @@ fn main() -> io::Result<()> {
     for line in io::stdin().lock().lines() {
         writeln!(out, "{}", codecalc_calculators::call_json(&line?).to_json())?;
     }
-    Ok(())
+    // Dropping the writer would lose a failed last write without a word.
+    out.flush()
 }

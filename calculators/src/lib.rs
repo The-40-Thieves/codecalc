@@ -30,6 +30,7 @@ mod ratio;
 mod stats;
 #[doc(hidden)]
 pub mod tables;
+mod unicode;
 mod units;
 mod value;
 #[cfg(target_arch = "wasm32")]

@@ -62,6 +62,8 @@ calculate("calc_exact", { expr: "0.1 + 0.2 == 0.3" }).value; // true
 - **Large integers.** `JSON.parse` rounds an integer past 2^53. Pass such an
   argument as a string of digits. To read one back, use a `JSON.parse` reviver
   and its `context.source`. `calc_exact` returns its value as text already.
+- **-0, NaN and infinities.** `JSON.stringify` writes them as `0` and `null`.
+  Pass them as the strings `"-0.0"`, `"nan"`, `"inf"` and `"-inf"`.
 - **Long calculations.** The heaviest expression takes about two seconds in
   Node, so use a worker if the page has to stay responsive.
 - **After a trap.** Nothing is known to cause one. If `call` ever throws, make a

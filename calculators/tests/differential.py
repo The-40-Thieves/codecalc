@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import ast
 import collections
+import contextlib
 import json
 import math
 import multiprocessing
@@ -194,6 +195,11 @@ def wire(value):
 RUST_TIMEOUT = 600
 
 
+def not_json(word):
+    """`json` reads NaN and Infinity. No result this crate writes holds them."""
+    sys.exit(f"the Rust side wrote {word}, which is not JSON")
+
+
 def run_rust(command, cases, env=None):
     lines = [
         json.dumps({"tool": t, "args": {k: wire(v) for k, v in a.items()}}) for t, a in cases
@@ -210,7 +216,7 @@ def run_rust(command, cases, env=None):
     limit = sys.get_int_max_str_digits()
     sys.set_int_max_str_digits(0)  # Rust prints integers that Python would not
     try:
-        return [json.loads(line) for line in out]
+        return [json.loads(line, parse_constant=not_json) for line in out]
     finally:
         sys.set_int_max_str_digits(limit)
 
@@ -284,20 +290,63 @@ MAX_RELATIVE = Fraction(1, 10**12)
 FRACTION = re.compile(r"-?\d+(?:/\d+)?")
 
 
+@contextlib.contextmanager
+def nudged(way):
+    """libm as it might be elsewhere: every result MAX_ULPS further towards
+    `way`, which is 1 or -1."""
+
+    def move(x):
+        return x + way * MAX_ULPS * math.ulp(x)
+
+    def off(fn):
+        def call(*args):
+            value = fn(*args)
+            return move(value) if isinstance(value, float) else value
+
+        return call
+
+    funcs, power = dict(exact._FUNCS), exact._BIN[ast.Pow]
+
+    def powered(a, b):
+        before = exact._FLOAT_FUNCS_USED.count("**")
+        value = power(a, b)
+        if exact._FLOAT_FUNCS_USED.count("**") > before:
+            value = Fraction(str(move(float(value))))
+        return value
+
+    try:
+        exact._FUNCS.update({name: off(funcs[name]) for name in LIBM & funcs.keys()})
+        exact._BIN[ast.Pow] = powered
+        yield
+    finally:
+        exact._FUNCS.update(funcs)
+        exact._BIN[ast.Pow] = power
+
+
 def cancelled(expr):
     """How far a `%` can amplify a last digit in `expr`. Once the quotient is
-    past 2**40 the remainder keeps none of the dividend's digits, and only the
-    size of the divisor still bounds it."""
+    past 2**40 the remainder keeps none of the dividend's digits. Both operands
+    are worked out again with libm nudged: the remainder may move as far as they
+    did, and anywhere below the divisor only if that carries it over a multiple."""
     total = Fraction(0)
     try:
         lines = expr.encode("utf-8").splitlines(keepends=True)
         for node in ast.walk(ast.parse(expr, mode="eval")):
-            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
-                exact._FLOAT_FUNCS_USED.clear()
-                a, b = (exact._num(exact._ev(side, lines)) for side in (node.left, node.right))
-                # Between exact numbers the remainder is exact too.
-                if LIBM.intersection(exact._FLOAT_FUNCS_USED) and abs(a) > abs(b) * 2**40:
-                    total += abs(b)
+            if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)):
+                continue
+            sides = (node.left, node.right)
+            exact._FLOAT_FUNCS_USED.clear()
+            a, b = (exact._num(exact._ev(side, lines)) for side in sides)
+            # Between exact numbers the remainder is exact too.
+            if not LIBM.intersection(exact._FLOAT_FUNCS_USED) or abs(a) <= abs(b) * 2**40:
+                continue
+            by_a = by_b = Fraction(0)
+            for way in (1, -1):
+                with nudged(way):
+                    x, y = (exact._num(exact._ev(side, lines)) for side in sides)
+                by_a, by_b = max(by_a, abs(x - a)), max(by_b, abs(y - b))
+            moved, left = by_a + by_b * abs(a / b), abs(a % b)
+            total += abs(b) if moved >= min(left, abs(b) - left) else moved
     except Exception:  # an expression Python refuses has no slack
         return Fraction(0)
     return total
@@ -330,16 +379,30 @@ def approx_text(value):
     return f"{d:.12f}".rstrip("0").rstrip(".")
 
 
+def libm_ran(texts):
+    """Whether Python took any step of these expressions through libm."""
+    used = set()
+    for text in texts:
+        exact._FLOAT_FUNCS_USED.clear()
+        exact._eval_exact(text)
+        used.update(exact._FLOAT_FUNCS_USED)
+    return bool(LIBM & used)
+
+
 def quoted_digits(args, py, rs):
     """Two refusals that differ only in a rounded number they quote."""
     a, b = py["error"], rs["error"]
-    if not any(f in text for f in LIBM for text in args.values()):
+    if not libm_ran([args[k] for k in ("expr", "a", "b") if k in args]):
         return None
     if FRACTION.sub("#", a) != FRACTION.sub("#", b):
         return None
     if not all(same(py[k], rs[k]) for k in py if k != "error"):
         return None
-    pairs = list(zip(FRACTION.findall(a), FRACTION.findall(b), strict=True))
+    pairs = [(x, y) for x, y in zip(FRACTION.findall(a), FRACTION.findall(b), strict=True) if x != y]
+    # An integer in a refusal is taken as a count or a size worked out exactly. One
+    # that came from libm, as in `1 << expm1(49)`, is then rejected as well.
+    if not pairs or any("/" not in x or "/" not in y for x, y in pairs):
+        return None
     expr = " + ".join(args.values())
     if not all(close(args.get("expr", expr), x, y) for x, y in pairs):
         return None
@@ -549,6 +612,13 @@ def deep_answer(tool, args, rs):
     return agree(tool, args, deep, rs) is not None
 
 
+def one_line_answer(tool, args, rs):
+    """What Python answers with each line break, and any comment before it,
+    turned into a space."""
+    joined = {k: re.sub(r"(#[^\r\n]*)?[\r\n]+", " ", v) for k, v in args.items()}
+    return same(finished(run_python((tool, joined))), rs)
+
+
 def ascii_only_refusal(tool, args, rs):
     """The refusal this crate owes an input with characters outside ASCII."""
     if all(str(v).isascii() for v in args.values()):
@@ -636,6 +706,14 @@ KNOWN = [
         [("calc_exact", {"expr": "-" * 985 + "1"})],
     ),
     Known(
+        "Python's literal cap misses a call whose ( is on the next line; Rust keeps it",
+        lambda t, a, py, rs: t in ("calc_exact", "compare_threshold")
+        and any("\n" in v or "\r" in v for v in a.values())
+        and refused(rs, "resource_exhausted")
+        and one_line_answer(t, a, rs),
+        [("calc_exact", {"expr": "(factorial\n(1464))"})],
+    ),
+    Known(
         "Python reads digits and letters outside ASCII; Rust does not",
         lambda t, a, py, rs: ascii_only_refusal(t, a, rs),
         [("percentage", {"part": "\u0663", "total": "1"}), ("calc_exact", {"expr": "\uff50\uff49"})],
@@ -678,6 +756,8 @@ def judge(tool, args, py, rs, raised_rs=None):
         if raised_rs is None:
             return None
         rs = raised_rs
+    if not finite(rs):  # JSON has no NaN or infinity, so this is never right
+        return None
     if py.get("raised") == "Hang":
         if tool == "collision_probability":
             return CHECKED if collision_as_expected(args, rs) else None
@@ -822,6 +902,19 @@ def forgeries():
     yield "a refusal of statistics that fit", fits, {
         "ok": False, "code": "resource_exhausted", "error": "the numbers are too large",
         "remedy": errors.REMEDIES["resource_exhausted"]}  # fmt: skip
+    # The honest answer with one mean that no comparison of sizes can reject.
+    yield "a NaN mean where Python overflows", fits, {
+        "ok": True, "n": 3, "mean": math.nan, "median": 1e308, "stdev": 1.1547005383792515e308,
+        "cv": 3.464101615137755, "cv_note": "run-to-run noise swamps the effect (CV > 0.2)"}  # fmt: skip
+    # sin(1) off in its last digit cannot carry this sum over a multiple of 10**9.
+    wrap = ("calc_exact", {"expr": "(10**30 + sin(1)) % 10**9"})
+    yield "a remainder that cannot have wrapped", wrap, changed(
+        wrap, value="1", approx="1", differs_from_decimal=False)
+    for expr in ("1 << 10**30", "sin(1) + (1 << 10**30)"):
+        shift = ("calc_exact", {"expr": expr})
+        error = run_python(shift)["error"]
+        yield f"a shift count off by one in {expr}", shift, changed(
+            shift, error=error.replace("1" + "0" * 30, "1" + "0" * 29 + "1", 1))
     sizes = ("data_sizes", {"n": 10**320})
     yield "sizes where Python overflows", sizes, {"ok": True, "bytes": 1, "exact": True}
     wide = ("collision_probability", {"items": 2, "bits": 1024})
@@ -1216,6 +1309,16 @@ def edge_cases():
     yield "radix_convert", {"value": "12.5"}
     for text in BOOLEANS:
         yield "truth_table", {"expression": text}
+    for text in ["0e10001", "-0e10001", "+0e+10001", "0e-10001", "-0.000e-20000", "0.0e123456"]:
+        yield "percentage", {"part": text, "total": "1"}
+        yield "percentage", {"part": "1", "total": text}
+        yield "percent_change", {"from_value": "1", "to_value": text}
+    for expr in ["log(-(10**400+1)/3)", "log2(-(10**400+1)/3)", "log10(-(10**400+1)/3)", "log(8, -(10**400+1)/3)",
+                 "log(-10**400)", "log(-1/10**400)", "log(-5/2)", "log(8, -10**400)"]:  # fmt: skip
+        yield "calc_exact", {"expr": expr}
+    # Combining marks and other characters that Unicode calls alphabetic and Python does not.
+    for text in ["\u05b0", "a\u05b0 and b", "\u0345", "a\u093e or b", "\u24b6", "x\u24b6", "\u2160", "x\u2160", "x\u00bd"]:
+        yield "truth_table", {"expression": text}
 
 
 def random_cases(seed, count):
@@ -1260,6 +1363,18 @@ def random_cases(seed, count):
 # ──────────────────────────────────── main ──────────────────────────────────
 
 
+def ranges(keep):
+    """The code points `keep` accepts, as inclusive ranges."""
+    found = []
+    for c in range(sys.maxunicode + 1):
+        if not 0xD800 <= c <= 0xDFFF and keep(chr(c)):
+            if found and found[-1][1] + 1 == c:
+                found[-1][1] = c
+            else:
+                found.append([c, c])
+    return found
+
+
 def check_tables(command):
     """The tables the crate copies from Python, entry by entry."""
     text = subprocess.run([*command, "--tables"], capture_output=True, text=True, encoding="utf-8", check=True).stdout
@@ -1275,10 +1390,13 @@ def check_tables(command):
         "denied_keywords": sorted(safe_expr._DENIED_KEYWORDS),
         "denied_ops": sorted(safe_expr._DENIED_OPS),
         "functions": sorted(exact._FUNCS),
+        # What logic.py's tokenizer takes as the first and a later letter of a name.
+        "name_start": ranges(lambda c: c.isalpha() or c == "_"),
+        "name_part": ranges(lambda c: c.isalnum() or c == "_"),
     }
     bad = [name for name in python if python[name] != rust.get(name)]
     for name in bad:
-        print(f"TABLE {name} differs\n  python {python[name]}\n  rust   {rust.get(name)}")
+        print(f"TABLE {name} differs\n  python {show(python[name])}\n  rust   {show(rust.get(name))}")
     print(f"tables: {len(python) - len(bad)} of {len(python)} match")
     return not bad
 

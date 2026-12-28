@@ -465,7 +465,9 @@ fn log(name: &str, args: &[Ratio]) -> Result<f64, Refusal> {
         _ => pxfm::f_log,
     };
     let one = |v: &Ratio| {
-        if v.is_negative() || v.is_zero() {
+        // Python converts a fraction to a double before it looks at the sign.
+        let unconvertible = v.to_f64().is_none() && v.as_int().is_none();
+        if v.is_zero() || v.is_negative() && !unconvertible {
             return domain();
         }
         match (v.to_f64(), v.as_int()) {

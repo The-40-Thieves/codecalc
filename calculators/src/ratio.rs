@@ -357,10 +357,13 @@ impl Ratio {
         Ok(match Self::parse_parts(s) {
             None => None,
             Some(Parsed::Over(num, den)) => (!den.is_zero()).then(|| Self::new(num, den)),
+            // Zero is zero whatever power of ten it is times.
+            Some(Parsed::Scaled(num, _)) if num.is_zero() => Some(Self::int(num)),
             Some(Parsed::Scaled(num, exp)) => {
                 if exp.unsigned_abs() > Self::MAX_PARSE_EXPONENT {
+                    // No number quoted: a longer exponent is not even read.
                     return Err(Refusal::ceiling(format!(
-                        "an exponent of {exp} is too large to write out (limit {})",
+                        "an exponent over the limit of {} is too large to write out",
                         Self::MAX_PARSE_EXPONENT
                     )));
                 }
