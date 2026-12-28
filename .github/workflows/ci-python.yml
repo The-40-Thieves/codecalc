@@ -263,6 +263,16 @@ jobs:
       - name: translation verification gate
         shell: bash
         run: uv run --no-sync --no-build python tests/test_translation_verify.py
+      # The typed value format function comparison reads: exact spelling pinned,
+      # malformed text from untrusted programs refused with ValueError.
+      - name: typed values (encode, decode, same)
+        shell: bash
+        run: uv run --no-sync --no-build python tests/test_values.py
+      # One function compared across Python and Node: hostile inputs, stray
+      # output, crashes, timeouts and cut output never become a false match.
+      - name: function check (Python and Node)
+        shell: bash
+        run: uv run --no-sync --no-build python tests/test_function_check.py
       # the grade vocabulary (cross_checked / solver_proven / ungraded,
       # plus the reserved executed) derived from evidence verify_translation,
       # verify_optimization and z3_check already emit. Mostly pure — fixtures are
@@ -737,6 +747,15 @@ jobs:
           CODECALC_REQUIRE_NATIVE: '1'
           CODECALC_REQUIRE_TIER_EVIDENCE: '1'
         run: uv run --no-sync --no-build python tests/test_tier_evidence.py
+      # The same situations for every language verify_function can judge, on the
+      # native executor. Hosted Linux runners carry Node, Go and Rust; Elixir may
+      # skip.
+      - name: function check (Node, Go, Rust, Elixir)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          CODECALC_REQUIRE_NATIVE: '1'
+        run: uv run --no-sync --no-build python tests/test_function_check_languages.py
       # The MCP surface is how every consumer reaches this code. A tool that raises on import, or a
       # schema the SDK rejects, is invisible to every test above — they all call the functions
       # directly. This spawns the real server over stdio and round-trips it.
