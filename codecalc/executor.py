@@ -856,6 +856,12 @@ def _capped_streams(cap: int, out: bytes, err: bytes) -> tuple[str, str, bool]:
             truncated)
 
 
+def _over_cap(cap: int, seen: tuple[int | None, int | None]) -> bool:
+    """Whether the two streams' byte counts are over the combined cap. A count
+    that is None was not measured and proves nothing."""
+    return sum(count or 0 for count in seen) > cap
+
+
 def _fallback_verdict(rc: int, timed_out: bool, truncated: bool) -> str:
     """Same classification the Rust executor applies, in the same order.
 
@@ -1472,6 +1478,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                                                    workdir, started, no_net)
             if to:
                 _, timeout_err, timeout_cut = _capped_streams(cap, b"", err)
+                timeout_cut = timeout_cut or _over_cap(cap, compile_seen)
                 return _fallback_compile_failure(
                     name, stdout="", stderr=timeout_err, exit_code=None,
                     timed_out=True, truncated=timeout_cut,
@@ -1533,6 +1540,9 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
         # the combined cap once, to the finished buffers, and decides the
         # truncation flag and the markers.
         run_out, run_err, truncated = _capped_streams(cap, out, err)
+        # A timeout hands back none of the output, so only the counts can say
+        # that it was over the cap. The Rust backend reports that cut too.
+        truncated = truncated or (to and _over_cap(cap, run_seen))
         # The documented return shape is the SAME on both backends. It was not:
         # this path omitted verdict, cpu_ms, peak_memory_kb, output_truncated,
         # unenforced, total_ms, compile_ms and platform — eight fields, one of

@@ -328,6 +328,11 @@ jobs:
       - name: cargo deny check
         working-directory: executor
         run: cargo deny check
+      # The calculators crate has its own lockfile and is held to the same policy.
+      - name: cargo deny check (calculators)
+        if: ${{ !cancelled() }}
+        working-directory: calculators
+        run: cargo deny --config ../executor/deny.toml check
 
   cargo-audit:
     name: cargo-audit (RustSec advisories)
@@ -341,6 +346,10 @@ jobs:
           tool: cargo-audit
       - name: cargo audit
         working-directory: executor
+        run: cargo audit
+      - name: cargo audit (calculators)
+        if: ${{ !cancelled() }}
+        working-directory: calculators
         run: cargo audit
 
   opengrep-baseline:

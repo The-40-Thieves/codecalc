@@ -22,13 +22,15 @@
 
 [graph]
 # The targets this binary is actually built for: the native host plus the two
-# static musl artifacts in bin/. Restricting the graph keeps windows-only and
+# static musl artifacts in bin/. calculators/ is checked against this file too,
+# and its browser build is wasm32. Restricting the graph keeps windows-only and
 # darwin-only transitive deps out of the licence audit entirely.
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
+    "wasm32-unknown-unknown",
 ]
 all-features = true
 
