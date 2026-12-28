@@ -370,6 +370,79 @@ jobs:
             *) echo "::error::${{ matrix.lib }} blocked AF_UNIX; --no-net must block the NETWORK, not every socket (got: $out)"; exit 1 ;;
           esac
 
+  calculators:
+    # calculators/ is the pure Rust copy of the plain calculators. differential.py
+    # holds it to the Python ones field by field, so it has to run when EITHER side
+    # changes. `on:` has no path filter (the jobs above always run), so the job
+    # asks git what changed and skips its own steps.
+    name: calculators (tests, clippy, python differential, wasm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # A push to main always runs: cancel-in-progress can cancel a calculators
+      # run, and the next push, diffed against that one, would skip itself. A
+      # pull request is diffed against its base, and a base git cannot diff
+      # against makes `git diff` fail, which reads as "changed".
+      - name: did either side change?
+        id: changes
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "push" ] && git diff --quiet "$BASE" HEAD -- calculators codecalc \
+               executor/rust-toolchain.toml .github/actions/setup-rust \
+               .github/workflows/ci-rust.yml; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: ./.github/actions/setup-rust
+        if: steps.changes.outputs.run == 'true'
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.changes.outputs.run == 'true'
+        with:
+          workspaces: calculators
+      # 3.13 exactly: differential.py compares CPython's own wording and limits.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.changes.outputs.run == 'true'
+        with:
+          python-version: '3.13'
+      - name: cargo test
+        if: steps.changes.outputs.run == 'true'
+        working-directory: calculators
+        run: cargo test --locked
+      - name: cargo clippy
+        if: steps.changes.outputs.run == 'true'
+        working-directory: calculators
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # Forged results the comparison once accepted. It has to reject them all
+      # before a pass from it means anything.
+      - name: the comparison rejects forged results
+        if: steps.changes.outputs.run == 'true'
+        working-directory: calculators
+        run: python3.13 tests/differential.py --self-test
+      - name: differential against the Python calculators
+        if: steps.changes.outputs.run == 'true'
+        working-directory: calculators
+        run: python3.13 tests/differential.py
+      - name: build the WASM module
+        if: steps.changes.outputs.run == 'true'
+        working-directory: calculators
+        run: cargo build --locked --release --lib --target wasm32-unknown-unknown
+      # node is the runner image's own; tests/run_wasm.mjs imports nothing else.
+      - name: differential against the WASM build
+        if: steps.changes.outputs.run == 'true'
+        working-directory: calculators
+        run: python3.13 tests/differential.py --wasm target/wasm32-unknown-unknown/release/codecalc_calculators.wasm
+
   cargo-machete:
     # Unused dependencies in executor/Cargo.toml. Nothing else catches a crate that is declared but
     # never referenced: cargo-deny checks licences and sources, and clippy only sees code that

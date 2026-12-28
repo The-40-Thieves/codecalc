@@ -33,6 +33,11 @@ behind it.
 
 ## [Unreleased]
 
+### Added
+
+- **The plain calculators as a Rust crate (`calculators/`):** exact arithmetic, percentages, statistics, bases, bits, dates and truth tables, with a WebAssembly build for the browser. The codecalc server does not use it yet, and it is not published or released. CI compares it with the Python calculators.
+
+
 ### Changed
 
 - **Rust code is now compiled as edition 2021 (`codecalc/registry.py`, `executor/src/main.rs`, THE-2163):** codecalc called `rustc` without an edition, which means 2015, so ordinary current Rust such as `async fn`, `n.try_into()` or `["a".to_string()].into_iter()` by value did not compile. Both the native executor and the Python fallback now pass `--edition=2021`. Code that is valid only in edition 2015 no longer compiles: for example a trait method with an unnamed parameter, `async` or `dyn` used as a name, or a `use` path that relies on 2015 rules.
