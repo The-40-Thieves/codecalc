@@ -3125,9 +3125,9 @@ def extract_function(code: Annotated[str, Field(description="Source containing t
     """Extract a named function (with its imports + referenced helpers) into a
     standalone program and run it in the sandbox.
 
-    python3 gets ast extraction; other languages best-effort block
-    extraction (`passed` null: no verdict). Returns the extracted
-    program and per-input runs.
+    python3 gets ast extraction (pass `call` to choose the call it runs);
+    other languages best-effort block extraction, not run. `passed` null means
+    no verdict. Returns the extracted program and per-input runs.
     """
     return optimization.extract_function(code, language, function_name,
                                          call=call, test_inputs=test_inputs)
