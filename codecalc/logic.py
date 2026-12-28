@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import functools
 import itertools
-import re
 import threading
 
 from . import errors
@@ -370,10 +369,6 @@ def truth_table(expression: str) -> dict:
     }
 
 
-#: Comments and whitespace, which carry no assertions.
-_SMT_NOISE = re.compile(r";[^\n]*|\s+")
-
-
 #: z3py renders every object to text through one module-wide printer that keeps
 #: its output buffer on itself, so two threads formatting at once mix their text.
 #: Held around the formatting only, never around solving.
@@ -393,13 +388,6 @@ def z3_check(smt2: str, timeout_ms: int = 5000) -> dict:
     refusal = screen_smt(smt2 or "")
     if refusal is not None:
         return refusal
-    if not _SMT_NOISE.sub("", smt2 or ""):
-        return {"ok": False, "error": "empty SMT-LIB2 script: nothing to check. "
-                                      "An empty script is trivially satisfiable, "
-                                      "which is not an answer to any question."}
-    if "check-sat" not in smt2:
-        return {"ok": False, "error": "script has no (check-sat); z3 would report "
-                                      "the state of an unchecked solver, not a verdict"}
     try:
         z3 = IsolatedZ3(require("z3"))  # own context: calls run on several threads
         solver = z3.Solver()

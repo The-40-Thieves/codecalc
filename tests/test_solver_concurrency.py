@@ -20,6 +20,7 @@ Standalone script, not pytest -- see tests/conftest.py.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import pathlib
 import subprocess
 import sys
@@ -100,8 +101,16 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         FAILS.append(name)
 
 
-#: Written to by the file-writing scripts below if they ever run.
-CANARY = pathlib.Path(tempfile.gettempdir()) / "codecalc_smt_canary"
+#: Stands in the scripts below for the file they would write if they ever ran.
+OUT = "@OUT@"
+
+
+@contextlib.contextmanager
+def _private(line: str):
+    """`line` aimed at a file in a directory of its own, and that file's path."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = pathlib.Path(folder) / "written"
+        yield line.replace(OUT, str(path)), path
 
 #: Lines that, put in front of a good script, must be refused -- and must leave
 #: the next calls in the same process exactly as they were.
@@ -113,8 +122,8 @@ BAD = {
     "error-behavior": "(set-option :error-behavior immediate-exit)(assert nope)",
     "verbosity": "(set-option :verbosity 10)",
     "print-warning": "(set-option :print-warning false)",
-    "regular channel": f'(set-option :regular-output-channel "{CANARY}")',
-    "diagnostic channel": f'(set-option :diagnostic-output-channel "{CANARY}")',
+    "regular channel": f'(set-option :regular-output-channel "{OUT}")',
+    "diagnostic channel": f'(set-option :diagnostic-output-channel "{OUT}")',
     "quoted head": "(|set-option| :rlimit 5)",
     "after an error": "(assert nope)(set-option :rlimit 5)",
     "nested": "(assert (and (set-option :rlimit 5)))",
@@ -122,8 +131,8 @@ BAD = {
     "after a block comment": "#| ; |#(set-option :rlimit 5)",
     "after a quoted symbol": "(declare-const |;| Int)(set-option :rlimit 5)",
     "no space": "(set-option:rlimit 5)",
-    "tactic writing a file": f'(apply (using-params sat :drat.file "{CANARY}"))',
-    "check-sat-using": f'(check-sat-using (using-params smt :smt2_log "{CANARY}"))',
+    "tactic writing a file": f'(apply (using-params sat :drat.file "{OUT}"))',
+    "check-sat-using": f'(check-sat-using (using-params smt :smt2_log "{OUT}"))',
     "NUL byte": "; a\x00\n(assert false)",
     "DIMACS": "p cnf 1 1\n1 0\n",
     "push count": "(push 1001)",
@@ -159,6 +168,90 @@ def _still_answers(alone: dict) -> bool:
             and all(answer(name, call()) == alone[name] for name, call in CALLS.items()))
 
 
+#: Declarations for the whole scripts below.
+DECLS = "(declare-const p Bool)(declare-const x Int)"
+
+#: Scripts that one check of the final state cannot answer as written, each with
+#: words its refusal must contain.
+UNANSWERABLE = {
+    "check-sat-assuming": ("(assert p)(check-sat-assuming ((not p)))", "assert the assumption"),
+    "check-sat with assumptions": ("(assert p)(check-sat (not p))", "assert the assumption"),
+    "assert-soft": ("(assert-soft p)(check-sat)", "does not optimize"),
+    "maximize": ("(assert (< x 10))(maximize x)(check-sat)", "does not optimize"),
+    "minimize": ("(assert (> x 0))(minimize x)(check-sat)", "does not optimize"),
+    "get-objectives": ("(check-sat)(get-objectives)", "does not optimize"),
+    "two check-sat": ("(assert p)(check-sat)(check-sat)", "one script per question"),
+    **{f"{name} after check-sat": (f"(assert false)(check-sat){line}", words) for words, lines in (
+        ("remove it and everything after it", ("(push)", "(pop)", "(reset)", "(reset-assertions)")),
+        ("otherwise send it in a separate script", ("(assert p)",)),
+        ("move it before (check-sat)", (
+            "(declare-const y Int)", "(declare-fun f (Int) Int)", "(declare-sort S 0)",
+            "(declare-datatype C ((c)))", "(declare-datatypes ((D 0)) (((d))))",
+            "(declare-type-var T)", "(define-const z Int 1)", "(define-fun g () Int 1)",
+            "(define-fun-rec h ((n Int)) Int n)", "(define-funs-rec ((i ((n Int)) Int)) (n))",
+            "(define-sort W () Int)")),
+    ) for line in lines for name in [line.split()[0].strip("()")]},
+    "assert-soft advice": ("(assert-soft p)(check-sat)", "use (assert ...) if it must hold, or remove it"),
+    **{name: (f"(assert p)(check-sat)({name})", "remove it")
+       for name in ("labels", "get-assignment", "get-assertions")},
+    **{f"set-logic after {what}": (f"{line}(set-logic QF_LIA)(check-sat)", "move it to the top")
+       for what, line in (
+           ("an assertion", "(assert p)"), ("a declaration", "(declare-const y Int)"),
+           ("a definition", "(define-fun g () Int 1)"), ("a push", "(push)"),
+           ("reset-assertions", "(assert p)(reset-assertions)"))},
+    "exit before the end": ("(exit)(assert false)(check-sat)", "last command"),
+    "exit then check-sat": ("(assert false)(exit)(check-sat)", "last command"),
+    "exit without check-sat": ("(assert false)(exit)", "last command"),
+    "two exits": ("(check-sat)(exit)(exit)", "last command"),
+    "no check-sat": ("(assert p)", "end the script with (check-sat)"),
+    "check-sat in a comment": ("(assert false) ; (check-sat)", "has no (check-sat)"),
+    "check-sat in a block comment": ("(assert false) #| (check-sat) |#", "has no (check-sat)"),
+    "check-sat in a string": ('(assert false)(echo "(check-sat)")', "has no (check-sat)"),
+    "check-sat as a name": ("(declare-const |(check-sat)| Int)", "has no (check-sat)"),
+    "only a block comment": ("#| nothing |#", "empty SMT-LIB2 script"),
+    "only a comment": ("; (check-sat)", "empty SMT-LIB2 script"),
+}
+
+#: Whole scripts that must still be answered, with the verdict.
+ANSWERABLE = {
+    "reading after check-sat": (
+        ("(set-option :produce-unsat-cores true)(assert (! false :named a))(check-sat)"
+         '(get-unsat-core)(get-info :name)(get-option :produce-models)(echo "done")'
+         "(set-info :status unsat)"), "unsat"),
+    "model commands after check-sat": ("(assert (> x 0))(check-sat)(get-model)(get-value (x))", "sat"),
+    "exit at the end": ("(assert p)(check-sat)(exit)", "sat"),
+    "exit at the end, then a comment": ("(assert false)(check-sat)(get-info :name)(exit) ; end\n", "unsat"),
+    "set-logic after a reset": ("(assert false)(reset)(set-logic QF_LIA)(check-sat)", "sat"),
+    "state changes before check-sat": ("(push)(assert false)(pop)(assert p)(check-sat)", "sat"),
+}
+
+
+def check_one_answer() -> None:
+    """A script is answered only if checking its final state answers it."""
+    for label, (body, words) in UNANSWERABLE.items():
+        r = logic.z3_check(DECLS + body if not label.startswith("only") else body)
+        check(f"z3_check refuses: {label}",
+              r.get("ok") is False and "result" not in r and words in str(r.get("error")), f"-> {r}")
+    for label, (body, verdict) in ANSWERABLE.items():
+        r = logic.z3_check(DECLS + body)
+        check(f"z3_check answers: {label}", r.get("ok") is True and r.get("result") == verdict, f"-> {r}")
+
+
+def check_advice() -> None:
+    """Doing what a refusal says must not change the answer to the question."""
+    false = "(declare-const p Bool)(push 1)(assert (and p (not p)))(check-sat)"
+    for name, script in (("pop", false + "(pop 1)"), ("push", false + "(push)"),
+                         ("reset", false + "(reset)"), ("reset-assertions", false + "(reset-assertions)")):
+        text = str(logic.z3_check(script).get("error"))
+        kept = script[:script.rindex(f"({name}")]  # the command and everything after it go
+        r = logic.z3_check(kept)
+        check(f"following the advice for {name} keeps the answer",
+              "remove it and everything after it" in text and r.get("result") == "unsat", f"-> {text} / {r}")
+    moved = "(set-logic QF_LIA)(declare-const x Int)(assert (< x x))(check-sat)"
+    r = logic.z3_check(moved)
+    check("a set-logic moved to the top is answered", r.get("result") == "unsat", f"-> {r}")
+
+
 def _refused(result: dict) -> bool:
     return result.get("ok") is False and result.get("code") in (
         "permission_denied", "validation", "resource_exhausted")
@@ -179,7 +272,10 @@ def _run_limits() -> int:
     thread.start()
     thread.join()
     print([str(r)[:150] for r in results])
-    logic.z3_check("(reset)(push)(check-sat)")
+    after = logic.z3_check("(reset)(push)(check-sat)")
+    print(str(after)[:150])
+    if not (isinstance(after, dict) and isinstance(after.get("ok"), bool)):
+        return 4
     return 0 if [r.get("result") for r in results] == ["sat", "sat"] else 3
 
 
@@ -209,15 +305,15 @@ def check_messages() -> None:
 
 def _run_bad(label: str) -> int:
     """One bad script in a fresh process, then the good calls again."""
-    CANARY.unlink(missing_ok=True)
     alone = {name: answer(name, call()) for name, call in CALLS.items()}
-    result = logic.z3_check(BAD[label] + SMT)
-    if not _still_answers(alone):
-        print(f"later calls changed; the script returned {result}")
-        return 3
-    if CANARY.exists():
-        print("the script wrote a file")
-        return 4
+    with _private(BAD[label]) as (line, written):
+        result = logic.z3_check(line + SMT)
+        if not _still_answers(alone):
+            print(f"later calls changed; the script returned {result}")
+            return 3
+        if written.exists():
+            print("the script wrote a file")
+            return 4
     if not _refused(result):
         print(f"not refused: {result}")
         return 5
@@ -380,16 +476,16 @@ async def check_server(rounds: int = 10) -> None:
         check(f"server: {rounds} rounds of concurrent solver calls all give the single-call answer",
               finished == rounds and not wrong, f"-> {len(wrong)} wrong {wrong[:1]}")
 
-        CANARY.unlink(missing_ok=True)
         leaked: list[str] = []
-        for label, line in BAD.items():
-            refused = await call("z3_check", {"smt2": line + SMT})
-            after = [answer(tool, await call(tool, args)) for tool, args in solver_calls]
-            if not _refused(refused) or after != alone:
-                leaked.append(f"{label}: {str(refused)[:100]}")
-                break
+        for label, bad in BAD.items():
+            with _private(bad) as (line, written):
+                refused = await call("z3_check", {"smt2": line + SMT})
+                after = [answer(tool, await call(tool, args)) for tool, args in solver_calls]
+                if not _refused(refused) or after != alone or written.exists():
+                    leaked.append(f"{label}: {str(refused)[:100]}")
+                    break
         check("server: every bad script is refused and later calls are unchanged",
-              not leaked and not CANARY.exists(), f"-> {leaked}")
+              not leaked, f"-> {leaked}")
 
         ran = await call("session_run", {"session_id": session_id, "entry_file": "main.py"})
         check("server: the session still runs afterwards", "42" in str(ran.get("stdout")), f"-> {ran}")
@@ -408,6 +504,8 @@ def main() -> int:
     check("harmless options work and change nothing later", child("harmless") == 0)
     check("scripts at the limits run on a 512 KB thread stack", child("limits") == 0)
     check_messages()
+    check_one_answer()
+    check_advice()
     check_wrapper_names()
 
     check_answers()

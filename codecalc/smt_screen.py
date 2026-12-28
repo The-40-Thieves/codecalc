@@ -1,4 +1,4 @@
-"""Refuse the parts of an SMT-LIB2 script that reach beyond its own call.
+"""Refuse the SMT-LIB2 scripts z3_check must not run or cannot answer.
 
 WHY. z3 runs a script's commands, not only its assertions, and some of them act
 on the whole process: most `set-option`s write z3's global parameters (every
@@ -11,7 +11,14 @@ someone has checked it. The script is read with z3's own token rules, so a
 comment, string or |quoted symbol| neither hides a command nor looks like one.
 Those rules are checked against the z3 versions pyproject.toml allows.
 
-Scope counts and parenthesis depth are limited too.
+z3 loads the whole script and z3_check then checks the final state once, so a
+script is also refused when that one check would not answer it: assumptions,
+optimization, a second `check-sat`, a change of state after `check-sat`, an
+`exit` before the end, or no `check-sat` at all.
+
+Scope counts and parenthesis depth are limited too. A quoted |push| or |pop|
+followed by a number is read as the command even inside an expression: a rare
+refusal, on the safe side.
 """
 
 from __future__ import annotations
@@ -21,17 +28,28 @@ from collections.abc import Iterator
 
 from . import errors
 
-#: Commands that stay inside the call's own parser context. The last four are
-#: unknown to z3 on this path and skipped by it; scripts often carry them.
+#: Commands that stay inside the call's own parser context and can be answered.
 _COMMANDS = frozenset({
-    "assert", "check-sat", "check-sat-assuming", "declare-const", "declare-datatype",
+    "assert", "check-sat", "declare-const", "declare-datatype",
     "declare-datatypes", "declare-fun", "declare-sort", "declare-type-var", "define-const",
     "define-fun", "define-fun-rec", "define-funs-rec", "define-sort", "echo", "exit",
-    "get-assertions", "get-assignment", "get-info", "get-model", "get-option", "get-proof",
-    "get-unsat-assumptions", "get-unsat-core", "get-value", "labels", "pop", "push",
+    "get-info", "get-model", "get-option", "get-proof", "get-unsat-assumptions",
+    "get-unsat-core", "get-value", "pop", "push",
     "reset", "reset-assertions", "set-info", "set-logic", "set-option",
-    "assert-soft", "get-objectives", "maximize", "minimize",
 })
+
+#: z3 skips these on this path, so the answer would pass for an optimum.
+_OPTIMIZATION = frozenset({"assert-soft", "get-objectives", "maximize", "minimize"})
+#: z3 raises an error on these on this path, which fails the whole call.
+_FAILING = frozenset({"get-assertions", "get-assignment", "labels"})
+#: Commands that open, close or drop scopes.
+_SCOPES = frozenset({"pop", "push", "reset", "reset-assertions"})
+
+_ASSUMPTIONS = ("assumptions are not supported: assert the assumption with (assert ...) "
+                "and end the script with (check-sat)")
+_ONE_QUESTION = "z3_check answers once, for the final state: send one script per question"
+_EXIT = ("(exit) is allowed only as the last command, after (check-sat), because z3 stops "
+         "reading there: remove it or move it to the end")
 
 #: Options z3 keeps on the script's own context. Every other one is either
 #: written to the process-wide parameters, opens a file, or changes how errors are
@@ -98,6 +116,46 @@ def _refuse_option(key: str, value: str) -> dict:
     return errors.error_result(errors.PERMISSION_DENIED, f"{what} is not allowed: {advice}")
 
 
+def _unsupported(why: str) -> dict:
+    return errors.error_result(errors.PERMISSION_DENIED, why)
+
+
+def _screen_command(name: str, checked: bool, stated: bool) -> dict | None:
+    """Check a top-level command by name. `checked` once `check-sat` has been read;
+    `stated` once something has been asserted, declared, defined or pushed.
+    """
+    if name == "check-sat-assuming":
+        return _unsupported(f"the command {name!r} is not supported by z3_check; {_ASSUMPTIONS}")
+    if name in _OPTIMIZATION:
+        return _unsupported(
+            f"the command {name!r} is not supported: z3_check does not optimize. " + (
+                "use (assert ...) if it must hold, or remove it" if name == "assert-soft" else
+                "Remove it, and to ask whether a better value exists, assert that bound and "
+                "check again"))
+    if name in _FAILING:
+        return _unsupported(f"the command {name!r} is not supported by z3_check: remove it")
+    if name not in _COMMANDS:
+        return _unsupported(f"the command {name!r} is not supported by z3_check")
+    if checked and name == "check-sat":
+        return _unsupported(f"a second (check-sat) is not supported; {_ONE_QUESTION}")
+    # Moving a scope command before the check could change the verdict.
+    if checked and name in _SCOPES:
+        return _unsupported(
+            f"{name!r} after (check-sat) is not supported: remove it and everything after it, "
+            "and send later questions as separate scripts")
+    if checked and name == "assert":
+        return _unsupported(
+            "'assert' after (check-sat) is not supported: if it belongs to this question, "
+            "move it before (check-sat); otherwise send it in a separate script")
+    if checked and name.startswith(("declare-", "define-")):
+        return _unsupported(
+            f"{name!r} after (check-sat) is not supported: move it before (check-sat); "
+            f"{_ONE_QUESTION}")
+    if stated and name == "set-logic":
+        return _unsupported("'set-logic' is not supported here: move it to the top")
+    return None
+
+
 def _screen_option(tokens: Iterator[tuple[str, str]]) -> dict | None:
     """Check `:key value )`, the rest of a `set-option`."""
     none = ("", "")
@@ -110,7 +168,7 @@ def _screen_option(tokens: Iterator[tuple[str, str]]) -> dict | None:
 
 
 def screen(script: str) -> dict | None:
-    """The error result for a script that must not run, or None if it may."""
+    """The error result for a script z3_check must not answer, or None if it may."""
     if "\x00" in script:  # z3 stops reading here, so the rest would go unchecked
         return _invalid("it contains a NUL byte")
     if script.startswith("p c"):  # z3 switches to its DIMACS parser on this prefix
@@ -118,6 +176,7 @@ def screen(script: str) -> dict | None:
     depth = 0
     head = False
     counted = ""  # "push" or "pop" while the next token may be its count
+    commands = checked = stated = False
     tokens = _tokens(script)
     try:
         for kind, text in tokens:
@@ -141,13 +200,28 @@ def screen(script: str) -> dict | None:
                 if depth == 1:
                     if kind != "symbol":
                         raise ValueError(f"expected a command name after '(', got {text!r}")
-                    if text not in _COMMANDS:
-                        return errors.error_result(
-                            errors.PERMISSION_DENIED,
-                            f"the command {text!r} is not supported by z3_check")
+                    refusal = _screen_command(text, checked, stated)
+                    if refusal:
+                        return refusal
+                    if text in ("assert", "push") or text.startswith(("declare-", "define-")):
+                        stated = True
+                    elif text == "reset":
+                        stated = False
+                    if text in ("check-sat", "exit"):
+                        end = next(tokens, ("", ""))[0]
+                        if not end:
+                            raise ValueError("unbalanced parentheses: the script ends inside a command")
+                        if text == "check-sat":
+                            if end != "close":  # z3 drops what `check-sat` is given
+                                return _unsupported(f"(check-sat) takes no arguments here; {_ASSUMPTIONS}")
+                            checked = True
+                        elif not (checked and end == "close" and next(tokens, None) is None):
+                            return _unsupported(_EXIT)
+                        depth -= 1  # the closing paren is consumed
+                        continue
             if kind == "open":
                 depth += 1
-                head = True
+                head = commands = True
                 if depth > _MAX_NESTING:
                     return _over_limit("the script is nested too deeply")
             elif kind == "close":
@@ -160,4 +234,12 @@ def screen(script: str) -> dict | None:
             raise ValueError("unbalanced parentheses: the script ends inside a command")
     except ValueError as exc:
         return _invalid(str(exc))
+    if not commands:
+        return {"ok": False, "error": "empty SMT-LIB2 script: nothing to check. "
+                                      "An empty script is trivially satisfiable, "
+                                      "which is not an answer to any question."}
+    if not checked:
+        return {"ok": False, "error": "script has no (check-sat); z3 would report "
+                                      "the state of an unchecked solver, not a verdict: "
+                                      "end the script with (check-sat)"}
     return None
