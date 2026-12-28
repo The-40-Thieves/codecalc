@@ -15,6 +15,8 @@ tool's own schema check) needs network access (`npx`) and is not run here.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import re
@@ -234,7 +236,8 @@ check("run() attempts a semantic failure exactly once (no retry)", calls["n"] ==
 fake, calls = _fake_subprocess_run(always_fail=True)
 build_mcpb.subprocess.run = fake
 try:
-    build_mcpb.retry_run(["npx", "-y", "@anthropic-ai/mcpb@2.1.2", "--version"])
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        build_mcpb.retry_run(["npx", "-y", "@anthropic-ai/mcpb@2.1.2", "--version"])
     check("retry_run() raises once retries are exhausted", False, "-> no exception raised")
 except subprocess.CalledProcessError:
     check("retry_run() raises once retries are exhausted", True)
@@ -246,7 +249,8 @@ check(f"retry_run() attempts exactly ATTEMPTS ({build_mcpb.ATTEMPTS}) times",
 fake, calls = _fake_subprocess_run(always_fail=False, fail_count=build_mcpb.ATTEMPTS - 1)
 build_mcpb.subprocess.run = fake
 try:
-    build_mcpb.retry_run(["npx", "-y", "@anthropic-ai/mcpb@2.1.2", "--version"])
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        build_mcpb.retry_run(["npx", "-y", "@anthropic-ai/mcpb@2.1.2", "--version"])
     check("retry_run() recovers once the transient failure clears", True)
 except subprocess.CalledProcessError as exc:
     check("retry_run() recovers once the transient failure clears", False, f"-> {exc}")

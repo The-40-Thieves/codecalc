@@ -8,6 +8,7 @@ most of these are a failure, or an absence, encoded as a valid-looking result.
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 import math
 import os
@@ -276,11 +277,11 @@ check("benchmark: a timed-out run aborts instead of being recorded",
 before = {"sizes": [100, 200, 400], "durations_ms": [50.0, 100.0, 200.0]}
 after = {"sizes": [100, 200, 400], "durations_ms": [0, 10.0, 20.0]}
 try:
-    r = optimization._speedup(before, after,
-                              comparable=optimization._comparable_positions(before, after)[0])
+    optimization._speedup(before, after,
+                          comparable=optimization._comparable_positions(before, after)[0])
     ok = True
 except ZeroDivisionError:
-    ok, r = False, {}
+    ok = False
 check("_speedup: a 0ms optimized run does not raise", ok)
 
 before = {"sizes": [100, 200, 400, 800], "durations_ms": [0.5, 100.0, 200.0, 400.0]}
@@ -676,7 +677,7 @@ else:
 # binaries. A source checkout still keeps built binaries at <repo>/bin, so both
 # roots are searched; package-local must come FIRST so an installed artifact
 # wins over anything lying in a working copy.
-import codecalc as _cc
+_cc = importlib.import_module("codecalc")
 
 _pkg = pathlib.Path(_cc.__file__).resolve().parent
 _cands = [pathlib.Path(c) for c in executor._binary_candidates()]
@@ -832,6 +833,7 @@ if _ex._rust and os.name != "nt":
                 try:
                     _f.chmod(0o000)
                 except OSError:
+                    # Best-effort chmod probe teardown; file may not exist on all platforms.
                     pass
 
         _t = _th.Thread(target=_lock_output, daemon=True)
@@ -856,6 +858,7 @@ if _ex._rust and os.name != "nt":
             try:
                 _f.chmod(0o644)
             except OSError:
+                # Best-effort permission restore before temp directory removal.
                 pass
         _shutil.rmtree(_w, ignore_errors=True)
 else:
@@ -865,59 +868,57 @@ else:
 # safe_expr screens reach and bounds the shapes known to explode. Both are
 # denylists. This asserts the property a denylist cannot have: an expression
 # the screen has no opinion about is still stopped.
+from codecalc import errors as _errors_78
 from codecalc import guarded as _guarded
+from codecalc.safe_expr import reject_unsafe as _screen
 
-if _guarded.CAN_FORK:
-    # Chosen by MEASUREMENT, not by intuition. A first attempt used a semiprime
-    # whose two factors were ~7919 apart, which Fermat's method factors
-    # instantly — it returned in 0.01s and proved nothing. These two run past
-    # 25s unguarded, with the screen raising no objection to either.
-    #
-    # The first case USED to be a bare literal (`factorint(<62-digit
-    # product>)`) -- #326 finding 4 (round 7, Codex) gave `factorint` its
-    # own token-level digit-count cap (`_FACTOR_ARG_FUNCTIONS`, 25 digits),
-    # which now correctly refuses that literal outright (a strict
-    # improvement -- tested separately, above). To keep testing what THIS
-    # block exists to test (a shape the screen still has no opinion on),
-    # the factors are now COMPUTED `nextprime(...)` calls in the source
-    # text instead of pre-computed Python literals: neither `10**30` nor
-    # `3*10**31` is a bare NUMBER token (each is a small Pow/Mul of
-    # small-digit tokens), so the digit-count screen -- literal-only by
-    # design, same scope as `_heavy_call_violation` -- has no opinion on
-    # either, even though `nextprime` still evaluates each eagerly, and
-    # `factorint` still evaluates the resulting product eagerly, during
-    # the very first (`evaluate=False`) parse.
-    from codecalc.safe_expr import reject_unsafe as _screen
+_UNBOUNDED = [
+    ("factorint(nextprime(10**30)*nextprime(3*10**31))",
+     ("factorint of a COMPUTED 62-digit semiprime with far-apart factors "
+      "-- neither factor is a bare literal token")),
+    ("nextprime(10**2000)", "primality testing above a 2000-digit number"),
+]
+for _expr, _why in _UNBOUNDED:
+    check(f"the screen has no opinion on this ({_why})",
+          _screen(_expr) is None, f"-> {_screen(_expr)!r}")
+    _t0 = time.time()
+    _r = _logic.evaluate_expression(_expr)
+    _elapsed = time.time() - _t0
+    check("  ...and it is KILLED anyway",
+          _r.get("ok") is False, f"-> ok={_r.get('ok')}")
+    check("  ...naming the limit that stopped it",
+          "limit" in (_r.get("error") or ""), f"-> {(_r.get('error') or '')[:70]!r}")
+    # The ceilings are CPU 10s and wall 15s. A bound that only holds after
+    # a minute is not the bound this claims to be.
+    check("  ...within its stated budget", _elapsed < 30,
+          f"-> {_elapsed:.1f}s")
 
-    _UNBOUNDED = [
-        ("factorint(nextprime(10**30)*nextprime(3*10**31))",
-         ("factorint of a COMPUTED 62-digit semiprime with far-apart factors "
-          "-- neither factor is a bare literal token")),
-        ("nextprime(10**2000)", "primality testing above a 2000-digit number"),
-    ]
-    for _expr, _why in _UNBOUNDED:
-        check(f"the screen has no opinion on this ({_why})",
-              _screen(_expr) is None, f"-> {_screen(_expr)!r}")
-        _t0 = time.time()
-        _r = _logic.evaluate_expression(_expr)
-        _elapsed = time.time() - _t0
-        check("  ...and it is KILLED anyway",
-              _r.get("ok") is False, f"-> ok={_r.get('ok')}")
-        check("  ...naming the limit that stopped it",
-              "limit" in (_r.get("error") or ""), f"-> {(_r.get('error') or '')[:70]!r}")
-        # The ceilings are CPU 10s and wall 15s. A bound that only holds after
-        # a minute is not the bound this claims to be.
-        check("  ...within its stated budget", _elapsed < 30,
-              f"-> {_elapsed:.1f}s")
+# The guard must not change what a correct expression answers.
+for _expr, _want in (("2+2", "4"), ("sin(x)**2 + cos(x)**2", "1")):
+    _r = _logic.evaluate_expression(_expr)
+    check(f"guarded evaluation still answers {_expr!r} correctly",
+          _r.get("ok") is True and _r.get("simplified") == _want,
+          f"-> {_r.get('simplified')!r}")
 
-    # The guard must not change what a correct expression answers.
-    for _expr, _want in (("2+2", "4"), ("sin(x)**2 + cos(x)**2", "1")):
-        _r = _logic.evaluate_expression(_expr)
-        check(f"guarded evaluation still answers {_expr!r} correctly",
-              _r.get("ok") is True and _r.get("simplified") == _want,
-              f"-> {_r.get('simplified')!r}")
-else:
-    print("SKIP guarded-evaluation probes — this platform cannot fork")
+
+def _verify_spawn_worker_burn() -> None:
+    """GH #392: structural burner is killed and parent stays responsive on ALL platforms."""
+    _burner = "integrate(1/(x**9 - x - 1), x)"
+    _t0_b = time.time()
+    _burn = _guarded._run_spawned(_logic._evaluate_expression, (_burner,), {}, 2, 2048, 2)
+    _dt_b = time.time() - _t0_b
+    check("GH #392 spawn worker kills structural burner within 2s budget",
+          _burn.get("ok") is False
+          and _burn.get("code") in (_errors_78.TIMEOUT, _errors_78.RESOURCE_EXHAUSTED)
+          and _dt_b < 10.0 and _guarded._SPAWN_WORKER is None,
+          f"-> burn={_burn} dt={_dt_b:.2f}s worker={_guarded._SPAWN_WORKER}")
+    _after = _guarded._run_spawned(_logic._evaluate_expression, ("2+2",), {}, 10, 2048, 10)
+    check("GH #392 ...and parent stays responsive on the next call",
+          _after.get("ok") is True and _after.get("value", {}).get("simplified") == "4",
+          f"-> {_after}")
+
+
+_verify_spawn_worker_burn()
 
 # Some SymPy functions return plain Python objects, not expressions. The result
 # builder assumed `.is_number` and `sp.simplify`, so ordinary number-theory
@@ -1004,27 +1005,27 @@ for _label, _pub, _priv, _args in _PAIRS:
           _without_guard_marker(_g) == _without_guard_marker(_u),
           f"-> guarded={str(_g)[:60]}")
     _marked = _guarded.UNENFORCED_NO_FORK in (_g.get("unenforced") or [])
-    check("  ...and reports the bound as unenforced iff it could not apply it",
-          _marked == (not _guarded.CAN_FORK),
-          f"-> can_fork={_guarded.CAN_FORK} marked={_marked}")
+    check("  ...and enforces the bound for public symbolic tools on ALL platforms",
+          _marked is False, f"-> can_fork={_guarded.CAN_FORK} marked={_marked}")
 
-if _guarded.CAN_FORK:
-    # A COMPUTED product of two far-apart primes, not a pre-computed bare
-    # literal -- same reasoning as the #78 block above (round 7, #326
-    # finding 4 gave `factorint` a literal-only digit-count screen, which
-    # has no opinion on a computed argument like this one).
-    _payload = "factorint(nextprime(10**30)*nextprime(3*10**31))"
-    for _label, _call in (("exact.simplify_expression",
-                           lambda: _exact.simplify_expression(_payload)),
-                          ("logic.solve_linear",
-                           lambda: _logic.solve_linear(f"{_payload} = 0", "x"))):
-        _t0 = time.time()
-        _r = _call()
-        check(f"{_label}: a screen-defeating payload is killed",
-              _r.get("ok") is False and "limit" in (_r.get("error") or ""),
-              f"-> ok={_r.get('ok')} {str(_r.get('error'))[:56]!r}")
-        check("  ...within its stated budget", time.time() - _t0 < 30,
-              f"-> {time.time() - _t0:.1f}s")
+_closure_res = _guarded.run_guarded(lambda: {"ok": True})
+_closure_marked = _guarded.UNENFORCED_NO_FORK in (_closure_res.get("unenforced") or [])
+check("  ...and a non-spawnable closure still reports UNENFORCED_NO_FORK iff cannot fork",
+      _closure_marked == (not _guarded.CAN_FORK),
+      f"-> can_fork={_guarded.CAN_FORK} marked={_closure_marked}")
+
+_payload = "factorint(nextprime(10**30)*nextprime(3*10**31))"
+for _label, _call in (("exact.simplify_expression",
+                       lambda: _exact.simplify_expression(_payload)),
+                      ("logic.solve_linear",
+                       lambda: _logic.solve_linear(f"{_payload} = 0", "x"))):
+    _t0 = time.time()
+    _r = _call()
+    check(f"{_label}: a screen-defeating payload is killed",
+          _r.get("ok") is False and "limit" in (_r.get("error") or ""),
+          f"-> ok={_r.get('ok')} {str(_r.get('error'))[:56]!r}")
+    check("  ...within its stated budget", time.time() - _t0 < 30,
+          f"-> {time.time() - _t0:.1f}s")
 
 # ── three screen bypasses found by an external audit ──────────────────────
 # All three defeated guards added earlier the same day, which is the point:
@@ -1954,7 +1955,7 @@ check("  ...promptly", _nontrivial_base_elapsed < 2.0, f"-> {_nontrivial_base_el
 # `_NumericTooLarge` / `_SUBTREE_BIT_BUDGET` / `_SAFE_RECONSTRUCT_DIGITS`
 # were all dead code by round 5 (nothing in `reject_explosive`'s call graph
 # reached them anymore) -- deleted rather than documented as retained.
-import codecalc.safe_expr as _se5
+_se5 = importlib.import_module("codecalc.safe_expr")
 
 for _dead_name in ("_safe_multiset_rational", "_bounded_numeric_value",
                    "_NumericTooLarge", "_SUBTREE_BIT_BUDGET", "_SAFE_RECONSTRUCT_DIGITS"):
@@ -3287,7 +3288,7 @@ _CRASH_343R3_INPUT = ("breakpoint()!!z!al^aZ!al^zaa!az!al^jalZZZZZZZZZZZZZZZZZZZ
                       "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
                       "^jtal^jaa!az!al^aZ!al^jaa!az!exceptal^jal^jt")
 try:
-    _crash_v, _crash_e = _se5.classify_unsafe(_CRASH_343R3_INPUT), None
+    _se5.classify_unsafe(_CRASH_343R3_INPUT)
     _crash_v, _crash_e = _boundary_parse(_CRASH_343R3_INPUT)
     _crash_raised = False
 except Exception as _crash_exc:
@@ -3756,11 +3757,10 @@ for _expr in _R5_REFUSE_SHAPES:
 for _expr in ("factorial(cos(y)) - factorial(cos(y))",
               "2*factorial(cos(y)) - factorial(cos(y))"):
     try:
-        _v, _e = _boundary_parse(_expr)
+        _boundary_parse(_expr)
         _raised = False
     except Exception as _exc:
         _raised = True
-        _v = _e = None
     check(f"THE-1095 round-3-follow-up #2: {_expr!r} (a table call over a "
           "symbolic, non-numeric argument, combined additively) never "
           "raises",
@@ -5276,7 +5276,6 @@ for _expr in _SPECIAL_FUNCTION_NESTED_HANGS:
 _t0_sp = time.time()
 import sympy as _sp15
 
-_x15 = _sp15.Symbol("x")
 _euler_gamma15 = 0.5772156649015329  # the Euler-Mascheroni constant
 
 # THE-1095 round 17 (grok issue 1, `verify-1095-r16-grok.log`): the

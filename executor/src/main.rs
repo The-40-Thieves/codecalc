@@ -300,10 +300,12 @@ const LANGS: &[Lang] = &[
     // rust's `mod helper;` has no search-path flag equivalent to C's `-I` —
     // see registry.py's comment on this same entry for the documented,
     // un-fixable behaviour change this implies for multi-file rust.
+    // `--edition` is explicit because rustc's default is 2015 (THE-2163).
+    // Keep it equal to registry.py's.
     Lang {
         name: "rust",
         ext: "rs",
-        compile: Some(&["rustc", "-O", "-o", "{exe}", "{file}"]),
+        compile: Some(&["rustc", "--edition=2021", "-O", "-o", "{exe}", "{file}"]),
         run: &["{exe}"],
     },
     Lang {
@@ -410,7 +412,7 @@ fn canonical(name: &str) -> Option<&'static Lang> {
         .iter()
         .find(|l| l.name == n)
         .or_else(|| match n.as_str() {
-            "python" | "py" | "python3.14" | "python3.12" => {
+            "python" | "py" | "python3.12" | "python3.13" | "python3.14" | "python3.15" => {
                 LANGS.iter().find(|l| l.name == "python3")
             }
             "js" | "javascript" | "nodejs" => LANGS.iter().find(|l| l.name == "node"),
@@ -489,6 +491,12 @@ fn first_cmd(template: &[&'static str]) -> &'static str {
         .unwrap_or("")
 }
 
+/// The command `probe` checks first: the compile tool when there is a compile
+/// step, otherwise the runtime `run` launches. `secondary_cmd` is the second.
+fn probe_cmd(lang: &Lang) -> &'static str {
+    first_cmd(lang.compile.unwrap_or(lang.run))
+}
+
 /// A SECOND executable `lang`'s plan needs, beyond the compile tool that
 /// decides whether it resolves at all — or None when there isn't one.
 /// Mirrors `codecalc/registry.py`'s `secondary_command` (see its docstring
@@ -523,12 +531,7 @@ fn probe() -> serde_json::Value {
         let available = if let Some(tool) = wrapped_tool(lang.name) {
             plan_supported(lang.name, cfg!(windows)) && on_path(tool) && on_path("bash")
         } else {
-            // Compiled languages have all-placeholder run templates ({exe});
-            // their real runtime is the compile command's first binary.
-            let cmd = match first_cmd(lang.run) {
-                "" => first_cmd(lang.compile.unwrap_or(&[])),
-                c => c,
-            };
+            let cmd = probe_cmd(lang);
             let primary_available = if cmd.is_empty() || cmd == "bash" || cmd == "sh" {
                 on_path(if cmd.is_empty() { "bash" } else { cmd })
             } else {
@@ -935,6 +938,22 @@ struct StepEnv<'a> {
 /// named parameter for every future one. Both live on one `StepEnv` rather
 /// than as two more bare arguments to this function, which clippy's
 /// `too_many_arguments` already flagged once at 8.
+fn strict_profile_active() -> bool {
+    let strict_container = std::env::var("CODECALC_STRICT_CONTAINER").as_deref() == Ok("1");
+    #[cfg(windows)]
+    {
+        strict_container
+            || matches!(
+                std::env::var("CODECALC_WIN_APPCONTAINER").as_deref(),
+                Ok("1" | "true" | "True")
+            )
+    }
+    #[cfg(not(windows))]
+    {
+        strict_container
+    }
+}
+
 fn run_step(
     argv: &[String],
     io_dir: &Path,
@@ -1034,6 +1053,8 @@ fn run_step(
 
     cmd.env("PATH", runtime_path()) // always the sandbox PATH, not the host's
         .env("PYTHONUNBUFFERED", "1")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONPATH", pythonpath); // see this fn's doc comment
     for (key, val) in extra_env {
         cmd.env(key, val);
@@ -1107,6 +1128,9 @@ fn run_step(
             // read as "network blocked" when nothing was.
             unenforced.push("no_net_requested_but_no_shim_available");
         }
+    }
+    if !strict_profile_active() {
+        unenforced.push("strict_profile_not_requested");
     }
 
     // Both files are read first and split once, against one combined budget, so
@@ -1741,6 +1765,10 @@ fn execute(
                 // --timeout 10 request, a 10.5s compile used to still get a
                 // guaranteed extra second for the run, pushing the total to
                 // ~11.5s.
+                let mut timeout_unenforced: Vec<&'static str> = Vec::new();
+                if !strict_profile_active() {
+                    timeout_unenforced.push("strict_profile_not_requested");
+                }
                 let result = json!({
                     "ok": false, "language": lang.name, "phase": "run",
                     "stdout": "", "stderr": "<killed: exceeded wall-clock timeout>",
@@ -1749,7 +1777,7 @@ fn execute(
                     "total_ms": elapsed_ms,
                     "cpu_ms": 0, "peak_memory_kb": 0,
                     "timed_out": true, "verdict": "TLE",
-                    "unenforced": Vec::<&str>::new(),
+                    "unenforced": timeout_unenforced,
                     // This return carries a `verdict`, so it IS a full envelope
                     // by the contract's own discrimination rule, and it was
                     // missing four of the envelope's fields — two of them
@@ -2133,6 +2161,14 @@ mod tests {
             Some("java"),
             "kotlin's run step launches java directly; kotlinc resolving says nothing about it"
         );
+    }
+
+    #[test]
+    fn kotlin_is_probed_from_its_compiler_first() {
+        // With `run`'s `java` checked first, the second check was `java` again
+        // and nothing ever looked for `kotlinc`.
+        let kotlin = canonical("kotlin").expect("kotlin is registered");
+        assert_eq!(probe_cmd(kotlin), "kotlinc");
     }
 
     #[test]

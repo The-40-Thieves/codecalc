@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import sys
-import tempfile
 from pathlib import Path
+
+from _helpers import run_state_dir
 
 from codecalc import doctor, execution_service, providers, run_supervisor
 
@@ -203,7 +204,7 @@ def test_execution_service_supervises_and_cleans_remote_strict_run() -> None:
     )
     registry = providers.ProviderRegistry(default_provider_id="macos-strict")
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-service-runs-") as root:
+    with run_state_dir("codecalc-service-runs-") as root:
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         service = execution_service.ExecutionService(registry, supervisor=supervisor)
         result = service.execute(
@@ -241,7 +242,7 @@ def test_execution_service_reports_cleanup_failure_without_secret() -> None:
     )
     registry = providers.ProviderRegistry(default_provider_id="macos-strict")
     registry.register(provider)
-    with tempfile.TemporaryDirectory(prefix="codecalc-service-runs-") as root:
+    with run_state_dir("codecalc-service-runs-") as root:
         supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
         service = execution_service.ExecutionService(registry, supervisor=supervisor)
         result = service.execute(providers.ComputationSpec("python3", "pass"))

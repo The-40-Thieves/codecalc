@@ -32,7 +32,7 @@ ENFORCEMENT_CONTROLS = (
 _DIGEST_IMAGE = re.compile(r"^[^\s]+@sha256:[0-9a-fA-F]{64}$")
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 # This is the container's private, bounded tmpfs mount point, not a host temp path.
-_TMP_DIRECTORY = "/tmp"  # noqa: S108
+_TMP_DIRECTORY = "/tmp"  # noqa: S108  # NOSONAR -- container guest tmpfs mount path, never host temp
 #: Guest path program stdin is bind-mounted to. Fixed and deliberately
 #: NOT under `_TMP_DIRECTORY`: that mount is the workload's own noexec/nosuid
 #: tmpfs, and stacking a caller-controlled read-only bind on top of it would
@@ -324,6 +324,7 @@ class DockerGVisorRuntime:
             f"--memory={memory_mb}m",
             f"--cpus={cpu_count:g}",
             "--tmpfs", f"{_TMP_DIRECTORY}:rw,noexec,nosuid,nodev,size={self.config.tmpfs_mb}m",
+            "-e", "CODECALC_STRICT_CONTAINER=1",
             *mount_args,
             "--interactive",
             self.config.image,
@@ -356,6 +357,11 @@ class DockerGVisorRuntime:
                     raise StrictRuntimeUnavailable("strict container returned invalid JSON") from exc
                 if not isinstance(result, dict):
                     raise StrictRuntimeUnavailable("strict container result must be an object")
+                unenforced = result.get("unenforced")
+                if isinstance(unenforced, list) and "strict_profile_not_requested" in unenforced:
+                    result["unenforced"] = [
+                        u for u in unenforced if u != "strict_profile_not_requested"
+                    ]
                 result["strict_receipt"] = {
                     "verified": True,
                     "isolation_profile": ISOLATION_PROFILE,

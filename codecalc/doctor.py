@@ -116,6 +116,7 @@ from . import (
     executor,
     landlock,
     optional,
+    prefetch,
     providers,
     registry,
     strict_runtime,
@@ -300,9 +301,7 @@ def _grammar_cache() -> dict:
                 "detail": "the 'parsing' extra is not installed; "
                           "analyze_complexity uses the regex fallback"}
     try:
-        from tree_sitter_language_pack import cache_dir as _cache_dir
-
-        path = str(_cache_dir())
+        path = prefetch._resolve_cache_dir()
     except Exception as exc:
         return {"extra_installed": True, "cached": False, "path": None,
                 "grammars": 0,
@@ -540,7 +539,9 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
                     row["detail"] = (probe.get("error")
                                      or (probe.get("stderr") or "")[:200]
                                      or f"verdict={probe.get('verdict')}")
-            elif probe_error:
+            elif probe_error and (
+                probe_hard_failure or (not probe_timed_out and cmd in _VERSION_FLAG)
+            ):
                 # No hello program to arbitrate, so this is the only signal
                 # there is — and it is trusted ONLY when it is real evidence
                 # of brokenness, not a guessed flag this runtime never spoke,
@@ -581,16 +582,15 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
                 #   `_VERSION_FLAG` entries existed were exactly this, and
                 #   demoting them was reporting a failure this code's own
                 #   wrong guess manufactured.
-                if probe_hard_failure or (not probe_timed_out and cmd in _VERSION_FLAG):
-                    row["status"] = "unhealthy"
-                    row["detail"] = f"version probe failed: {probe_error}"
-                # else: leave `status` at `installed`. Two shapes land here
-                # now: a nonzero exit on an UNCONFIRMED flag (unchanged,
-                # #282), and ANY timeout (new — confirmed flag or not, a
-                # timeout is never trusted on its own). `version` already
-                # stayed None (see _probe_version) — "not measured", not "no
-                # version" — and `probe_error` is still recorded above for a
-                # human to see WHY, without it driving `status` on a guess.
+                row["status"] = "unhealthy"
+                row["detail"] = f"version probe failed: {probe_error}"
+            # else: leave `status` at `installed`. Two shapes land here
+            # now: a nonzero exit on an UNCONFIRMED flag (unchanged,
+            # #282), and ANY timeout (new — confirmed flag or not, a
+            # timeout is never trusted on its own). `version` already
+            # stayed None (see _probe_version) — "not measured", not "no
+            # version" — and `probe_error` is still recorded above for a
+            # human to see WHY, without it driving `status` on a guess.
         runtimes.append(row)
 
     deep_elapsed_ms = (time.monotonic() - deep_start) * 1000 if deep else None
@@ -639,6 +639,7 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
                             if r["tier"] == "tested" and r["status"] == "unhealthy"})
     healthy = (bool(workspace["writable"]) and backend in ("rust", "python")
                and not tested_broken)
+    strict_report = strict_runtime.check_prerequisites(deep=deep)
 
     return {
         # Under the result contract's version and policy rather than a third
@@ -669,7 +670,7 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
         # genuinely ran under runsc. Fail-closed: an unmet prerequisite makes
         # `available` false and names the reason, which is what a host WITHOUT
         # runsc reports — a fact about the host, so it never fails the install.
-        "strict_runtime": strict_runtime.check_prerequisites(deep=deep),
+        "strict_runtime": strict_report,
         "install_sandbox": {
             "landlock_abi": abi,
             "confined": bool(abi),
@@ -702,7 +703,11 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
         "tier_summary": tier_summary,
         "workspace": workspace,
         "skill_file": _skill_path(),
-        "remedies": _remedies(backend, extras, runtimes, workspace),
+        "remedies": _remedies(
+            backend, extras, runtimes, workspace,
+            strict_runtime_report=strict_report,
+            execution_providers=execution_providers,
+        ),
         # The --deep budget, disclosed. `deep_budget_s` is None unless --deep
         # ran; the other three are always present so a reader never branches
         # on a key's existence.
@@ -1074,23 +1079,21 @@ def _skill_path() -> str | None:
     return str(p) if p.is_file() else None
 
 
-def _remedies(backend: str, extras: list, runtimes: list, workspace: dict) -> list[str]:
-    """What to do about it, in the order it matters."""
+def _strict_remedy(strict_runtime_report: dict | None,
+                   execution_providers: list[dict] | None) -> str | None:
+    if strict_runtime_report is None or strict_runtime_report.get("available"):
+        return None
+    if any(p.get("strict") and p.get("ready") is True for p in (execution_providers or [])):
+        return None
+    return (
+        "default local execution uses rlimits only (no fs/net/syscall "
+        "boundary) — configure CODECALC_STRICT_URL (gVisor) or "
+        "CODECALC_WIN_APPCONTAINER=1 (Windows) for strict isolation"
+    )
+
+
+def _runtime_remedies(runtimes: list) -> list[str]:
     out = []
-    if not workspace["writable"]:
-        out.append(f"workspace {workspace['path']} is not writable "
-                   f"({workspace['error']}) — nothing can execute until it is; "
-                   f"set TMPDIR to a writable directory")
-    if backend != "rust":
-        out.append("build the native executor (`cargo build --release` in "
-                   "executor/, then copy it to bin/) or install a platform "
-                   "wheel — the fallback cannot enforce no_net")
-    for e in extras:
-        if e["remedy"]:
-            out.append(e["remedy"])
-    # `probe_error` rows failed a REAL measurement (nonzero exit / timeout) —
-    # named separately from a plain permission-mode `unhealthy` because the
-    # fix is different: install a working runtime, not `chmod +x`.
     probed_broken = [r for r in runtimes
                      if r["status"] == "unhealthy" and r.get("probe_error")]
     probed_broken_names = {r["name"] for r in probed_broken}
@@ -1098,14 +1101,6 @@ def _remedies(backend: str, extras: list, runtimes: list, workspace: dict) -> li
         out.append(f"{r['name']}: resolved on PATH ({r['command']}) but its "
                    f"own probe failed ({r['probe_error'][:100]}) — install a "
                    f"working {r['name']} runtime")
-    # A row that stayed `installed` despite a `probe_error` was DELIBERATELY
-    # not trusted as broken — no confirmed `_VERSION_FLAG` entry (or
-    # `_HELLO` run) backs the nonzero exit, so it may just be a wrong flag
-    # guess rather than a broken runtime (see report()'s conservative rule).
-    # That combination used to be disclosed in the JSON row only — nothing
-    # here or in the text renderer named it — so an operator reading the
-    # prose had no way to learn the probe even ran. Named separately from
-    # `probed_broken` above and phrased so it is never read as "broken".
     for r in runtimes:
         if r["status"] == "installed" and r.get("probe_error"):
             out.append(f"{r['name']}: version probe failed; the runtime may "
@@ -1115,13 +1110,31 @@ def _remedies(backend: str, extras: list, runtimes: list, workspace: dict) -> li
     if unhealthy:
         out.append(f"resolved but not runnable: {', '.join(unhealthy)} — "
                    f"check the file mode and the runtime PATH")
-    # A language whose compile tool resolved but whose run step needs a
-    # SECOND tool that did not (kotlin: kotlinc without java) reports
-    # `supported`, not `unhealthy` — nothing about it is broken, it is simply
-    # half-installed. Named here rather than folded into the generic
-    # `supported` case because `detail` already has the exact missing binary.
     half_installed = [r for r in runtimes
                       if r["status"] == "supported" and "run step also needs" in (r.get("detail") or "")]
     for r in half_installed:
         out.append(f"{r['name']}: {r['detail']}")
+    return out
+
+
+def _remedies(backend: str, extras: list, runtimes: list, workspace: dict, *,
+              strict_runtime_report: dict | None = None,
+              execution_providers: list[dict] | None = None) -> list[str]:
+    """What to do about it, in the order it matters."""
+    out = []
+    if not workspace["writable"]:
+        out.append(f"workspace {workspace['path']} is not writable "
+                   f"({workspace['error']}) — nothing can execute until it is; "
+                   f"set TMPDIR to a writable directory")
+    strict_hint = _strict_remedy(strict_runtime_report, execution_providers)
+    if strict_hint:
+        out.append(strict_hint)
+    if backend != "rust":
+        out.append("build the native executor (`cargo build --release` in "
+                   "executor/, then copy it to bin/) or install a platform "
+                   "wheel — the fallback cannot enforce no_net")
+    for e in extras:
+        if e["remedy"]:
+            out.append(e["remedy"])
+    out.extend(_runtime_remedies(runtimes))
     return out

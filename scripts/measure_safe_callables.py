@@ -79,11 +79,13 @@ on is caught rather than silently trusted.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import pathlib
-import random
 import subprocess
 import sys
+import tempfile
 import textwrap
 from datetime import UTC, datetime
 
@@ -929,7 +931,10 @@ def resample_check(sample_size: int) -> bool:
     """
     data = json.loads(DATA_PATH.read_text())
     names = data["allowlist"]
-    sample = random.Random(0).sample(names, min(sample_size, len(names)))  # noqa: S311 — deterministic sampling, not crypto
+    sample = sorted(
+        names,
+        key=lambda n: hashlib.sha256(n.encode("utf-8")).digest(),
+    )[: min(sample_size, len(names))]
     ok = True
     for name in sample:
         result = measure_name(name)
@@ -1073,6 +1078,20 @@ def shard_check(num_shards: int = NUM_SHARDS) -> list[str]:
     return regressions
 
 
+def _safe_cli_path(raw: pathlib.Path) -> pathlib.Path:
+    if "\x00" in str(raw):
+        raise ValueError(f"invalid path containing NUL byte: {raw!r}")
+    resolved = raw.resolve(strict=False)
+    roots = [REPO_ROOT.resolve(), pathlib.Path.cwd().resolve(), pathlib.Path(tempfile.gettempdir()).resolve()]
+    if os.name != "nt":
+        roots.append((pathlib.Path("/") / "tmp").resolve())
+    if runner_temp := os.environ.get("RUNNER_TEMP"):
+        roots.append(pathlib.Path(runner_temp).resolve())
+    if not any(resolved.is_relative_to(r) for r in roots):
+        raise ValueError(f"refusing path outside allowed roots: {resolved}")
+    return resolved
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true",
@@ -1109,7 +1128,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.refresh_names:
-        target_file = pathlib.Path(args.refresh_names)
+        target_file = _safe_cli_path(pathlib.Path(args.refresh_names))
         if not target_file.exists():
             if not args.min_positional_args:
                 print(f"{target_file} does not exist and --min-positional-args "

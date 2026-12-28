@@ -177,8 +177,8 @@ for _line in _requests:
         with contextlib.redirect_stdout(sys.stdout), contextlib.redirect_stderr(sys.stderr):
             exec(compile(code, "<session>", "exec"), ns)
         ok, err = True, ""
-    except BaseException:
-        # BaseException, not Exception: sys.exit() in a session line must end
+    except (Exception, SystemExit, KeyboardInterrupt):
+        # Also catch SystemExit/KeyboardInterrupt: sys.exit() in a session line must end
         # that line, not the worker.
         ok, err = False, traceback.format_exc()
     finally:

@@ -53,10 +53,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+
+
+def _safe_cli_path(raw: Path) -> Path:
+    if "\x00" in str(raw):
+        raise SystemExit(f"check_opengrep_baseline: invalid path containing NUL byte: {raw!r}")
+    resolved = raw.resolve(strict=False)
+    roots = [REPO.resolve(), Path.cwd().resolve(), Path(tempfile.gettempdir()).resolve()]
+    if os.name != "nt":
+        roots.append((Path("/") / "tmp").resolve())
+    if runner_temp := os.environ.get("RUNNER_TEMP"):
+        roots.append(Path(runner_temp).resolve())
+    if not any(resolved.is_relative_to(r) for r in roots):
+        raise SystemExit(f"check_opengrep_baseline: refusing path outside allowed roots: {resolved}")
+    return resolved
 
 #: Accepted findings, keyed (rule id, repo-relative path). Line numbers are
 #: deliberately NOT part of the key: they move on every edit above the site, and
@@ -156,10 +172,11 @@ def load_findings(path: Path) -> list[dict]:
     Every branch here exists because its failure mode otherwise looks like a
     clean scan.
     """
-    if not path.is_file():
-        fail(f"findings file {path} does not exist — nothing to compare against")
+    safe_path = _safe_cli_path(path)
+    if not safe_path.is_file():
+        fail(f"findings file {safe_path} does not exist — nothing to compare against")
 
-    raw = path.read_text(encoding="utf-8")
+    raw = safe_path.read_text(encoding="utf-8")
     if not raw.strip():
         fail(
             f"findings file {path} is empty. An empty file is not a clean scan; "

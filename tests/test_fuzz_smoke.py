@@ -21,7 +21,6 @@ import pathlib
 import random
 import sys
 import tempfile
-from pathlib import Path
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -58,14 +57,14 @@ check(f"safe_expr (classify_unsafe + safe_parse): {n} inputs, 0 crashes", len(cr
       f"-> {crashes[:3]}" if crashes else "")
 
 with tempfile.TemporaryDirectory(prefix="codecalc-fuzz-smoke-") as tmp:
-    base = Path(tmp) / "session-workspace"
+    base = pathlib.Path(tmp) / "session-workspace"
     base.mkdir(parents=True, exist_ok=True)
     fuzz._plant_symlink_trap(base)
     crashes, n = fuzz.fuzz_jail(rng, ITERATIONS_SESSIONS, TIMEOUT, base)
     check(f"sessions._jail + _jail_nofollow: {n} inputs, 0 crashes", len(crashes) == 0,
           f"-> {crashes[:3]}" if crashes else "")
 
-    root = Path(tmp) / "session-root"
+    root = pathlib.Path(tmp) / "session-root"
     root.mkdir(parents=True, exist_ok=True)
     crashes, n = fuzz.fuzz_session_dir(rng, ITERATIONS_SESSIONS, TIMEOUT, root)
     check(f"sessions._session_dir: {n} inputs, 0 crashes", len(crashes) == 0,

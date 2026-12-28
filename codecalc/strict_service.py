@@ -631,8 +631,9 @@ def main(argv: list[str]) -> int:
     server = StrictHTTPServer((host, port), service)
     sys.stderr.write(f"codecalc serve-strict: listening on {host}:{port}\n")
     try:
-        server.serve_forever()
+        server.serve_forever()  # NOSONAR -- local HTTP control-plane listener; TLS terminated externally if exposed
     except KeyboardInterrupt:
+        # Clean shutdown on Ctrl-C; server_close() runs in finally below.
         pass
     finally:
         server.server_close()

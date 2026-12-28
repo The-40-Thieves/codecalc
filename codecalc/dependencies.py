@@ -40,18 +40,16 @@ the sandbox; a dependency fetch is a SEPARATE, unsandboxed side-channel that
 grant was never written to reason about, so this stays fail-closed rather than
 inheriting an escalation meant for a different step.
 
-THE IMPLICIT TRIGGER IS WORTH NAMING OUT LOUD. A PEP 723 block is read from
-`code` whether or not the caller ALSO passed an explicit `dependencies`
-argument — so source text alone, with no `dependencies` argument at all, can
-start a confined-but-real subprocess and real network egress the moment
-`execute_code`/`session_run` is called, wherever the network refusal above does
-not apply. `resolve()` reports this as `Resolution.implicit`, and every caller
-audits it (`audit.DEPENDENCY_INSTALL_IMPLICIT`) the same way `packages.install`
-audits a denied install — so an implicit, source-driven install is
-distinguishable from an operator explicitly calling `install_package` or
-passing `dependencies=[...]`. See SECURITY.md and the README's network-boundary
-table for the caller-facing statement of this, and how to disable it
-(`no_net=True`, or a `deny-network`/`strict` capability policy).
+THE IMPLICIT TRIGGER IS WORTH NAMING OUT LOUD. A PEP 723 block in `code`
+with no explicit `dependencies` argument would otherwise start a confined-but-
+real subprocess and network egress from source text alone. `resolve()` refuses
+implicit PEP 723 installs by default (`IMPLICIT_DEPENDENCIES_NOT_ALLOWED`,
+`allow_implicit_dependencies=False`) before any broker or install step; when
+explicitly allowed via `allow_implicit_dependencies=True`, callers audit it
+(`audit.DEPENDENCY_INSTALL_IMPLICIT`, `decision="allowed"`) and surface a
+top-level `warnings` entry on the result. Refused attempts are also audited
+(`decision="refused"`). Passing explicit `dependencies=[...]` or enabling
+`no_net=True` / `deny-network` / `strict` remains enforced as before.
 
 TWO BUDGETS, NOT ONE. The sandboxed step already has `timeout` — a wall-clock
 ceiling on THE CODE. Installing dependencies first, unbounded, would let
@@ -131,6 +129,7 @@ DEFAULT_DEPENDENCY_INSTALL_BUDGET_SECONDS = 120
 #: own specific refusals under `errors.PERMISSION_DENIED`).
 DEPENDENCY_INSTALL_BUDGET_EXCEEDED = "dependency_install_budget_exceeded"
 DEPENDENCY_WORKDIR_QUOTA_EXCEEDED = "dependency_workdir_quota_exceeded"
+IMPLICIT_DEPENDENCIES_NOT_ALLOWED = "implicit_dependencies_not_allowed"
 
 
 class Resolution(NamedTuple):
@@ -153,6 +152,12 @@ class DependencyBlockError(ValueError):
     """
 
 
+def has_pep723_block(source: str) -> bool:
+    """Return True when `source` carries a `# ///` metadata block (CRLF-safe)."""
+    normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    return bool(PEP723_REGEX.search(normalized))
+
+
 def parse_pep723_block(source: str) -> dict[str, Any] | None:
     """Return the parsed `# /// script` metadata block in `source`, or None.
 
@@ -161,8 +166,9 @@ def parse_pep723_block(source: str) -> dict[str, Any] | None:
     reference `read()` function: strip the `# `/`#` comment prefix from every
     content line, then hand the joined text to `tomllib`.
     """
+    normalized = source.replace("\r\n", "\n").replace("\r", "\n")
     matches = [
-        m for m in PEP723_REGEX.finditer(source) if m.group("type") == "script"
+        m for m in PEP723_REGEX.finditer(normalized) if m.group("type") == "script"
     ]
     if len(matches) > 1:
         raise DependencyBlockError(
@@ -211,8 +217,35 @@ def merge_dependencies(block_deps: list[str], explicit_deps: list[str] | None) -
     return list(merged.values())
 
 
+def implicit_refusal_result(block_deps: list[str]) -> dict:
+    """Stable coded refusal when source carries PEP 723 metadata without opt-in."""
+    count = len(block_deps)
+    noun = "dependency" if count == 1 else "dependencies"
+    return errors.error_result(
+        errors.PERMISSION_DENIED,
+        f"submitted python3 code declares {count} implicit PEP 723 {noun} "
+        "which would install before the sandbox step; pass "
+        "allow_implicit_dependencies=True to allow source-triggered installs "
+        "or pass explicit dependencies=[...] instead",
+        provider_error=IMPLICIT_DEPENDENCIES_NOT_ALLOWED,
+        implicit_dependency_count=count,
+    )
+
+
+def implicit_install_warning(specs: list[str]) -> str:
+    """Human-readable warning surfaced when implicit PEP 723 install ran."""
+    preview = ", ".join(specs[:5])
+    if len(specs) > 5:
+        preview += f", +{len(specs) - 5} more"
+    return (
+        f"implicit PEP 723 dependencies installed before the sandbox step "
+        f"({len(specs)}: {preview}) because allow_implicit_dependencies=True"
+    )
+
+
 def resolve(language: str, code: str,
-            dependencies: list[str] | None) -> Resolution:
+            dependencies: list[str] | None, *,
+            allow_implicit_dependencies: bool = False) -> Resolution:
     """Parse + merge one run's declared dependencies.
 
     Returns `Resolution([], None, False)` when nothing was declared — the
@@ -220,20 +253,14 @@ def resolve(language: str, code: str,
     refusal check, and installation entirely: no `dependencies` field is added
     to the result, matching today's behaviour byte for byte. Returns
     `Resolution([], error_result, False)` on a malformed PEP 723 block, stamped
-    `validation` — never silently dropped. Otherwise returns the merged,
-    deduped spec list.
+    `validation` — never silently dropped.
 
-    `implicit` is True exactly when a PEP 723 block supplied at least one
-    dependency and the caller passed NO explicit `dependencies` argument — the
-    case the module docstring's "IMPLICIT TRIGGER" section names: source text
-    alone, unaccompanied by any tool argument a caller had to type, is what
-    started the install. A block merged WITH an explicit argument, or an
-    explicit argument alone, is not implicit — the caller asked, in the call
-    itself, for dependencies to be installed.
-
-    Only python3 reads a PEP 723 block from `code`; every other language's
-    dependencies come from the `dependencies` argument alone (there is nothing
-    else to merge with).
+    `implicit` is True when a PEP 723 block supplied at least one dependency and
+    the caller passed NO explicit `dependencies` argument. By default
+    (`allow_implicit_dependencies=False`), an implicit block is refused before
+    any broker or install step (`Resolution([], refusal, True)`). Pass
+    `allow_implicit_dependencies=True` or explicit `dependencies=[...]` to run
+    the install.
     """
     lang = registry.canonical(language) or language
     block_deps: list[str] = []
@@ -248,6 +275,8 @@ def resolve(language: str, code: str,
     else:
         specs = list(dependencies or [])
     implicit = bool(block_deps) and not dependencies
+    if implicit and not allow_implicit_dependencies:
+        return Resolution([], implicit_refusal_result(block_deps), True)
     return Resolution(specs, None, implicit)
 
 

@@ -15,9 +15,14 @@
 # docker/executor-image.lock, which digest-pins an image THIS repo builds
 # and controls).
 # hadolint ignore=DL3006
+# Note: ClusterFuzzLite's build_fuzzers stage invokes $SRC/build.sh (pip3 install
+# and writes into $OUT) as root inside this OSS-Fuzz builder image.
 FROM gcr.io/oss-fuzz-base/base-builder-python
 
-COPY . $SRC/codecalc
+COPY pyproject.toml README.md LICENSE hatch_build.py $SRC/codecalc/
+COPY codecalc/ $SRC/codecalc/codecalc/
+COPY fuzz/ $SRC/codecalc/fuzz/
+COPY scripts/fuzz.py $SRC/codecalc/scripts/fuzz.py
 WORKDIR $SRC/codecalc
 
 # scripts/fuzz.py (NOT part of the installed `codecalc` package — it is a

@@ -680,6 +680,7 @@ def _can_symlink() -> bool:
         try:
             probe.unlink()
         except OSError:
+            # Best-effort cleanup of the symlink probe file.
             pass
         shutil.rmtree(probe_dir, ignore_errors=True)
 
@@ -1138,6 +1139,7 @@ def _test_delete_file_parent_swap_toctou():
             if not (base / "d").exists() and (base / "d.real").is_dir():
                 (base / "d.real").rename(base / "d")
         except OSError:
+            # Best-effort restoration before stop() cleans up the workspace.
             pass
         sessions.stop(sid)
         shutil.rmtree(outside_dir, ignore_errors=True)
@@ -1223,6 +1225,7 @@ def _test_delete_file_nested_parent_swap_toctou():
             if not (base / "a").exists() and (base / "a.real").is_dir():
                 (base / "a.real").rename(base / "a")
         except OSError:
+            # Best-effort restoration before stop() cleans up the workspace.
             pass
         sessions.stop(sid)
         shutil.rmtree(outside_dir, ignore_errors=True)

@@ -331,11 +331,14 @@ network-blocking shim. Each has a security-relevant design decision:
     corrected under item 8 applied here too: a sub-noise-floor optimization
     whose only gate was correctness could be accepted on the strength of both
     versions crashing. Same fix, same tests.
-12. **extract_function**: python3 extraction is ast-exact (no regex on code);
-    the generated runner only reads stdin and prints the function result —
-    no eval of user strings beyond the already-sandboxed execution path. The
-    `call` override is inserted into the generated program, which runs only
-    inside the sandbox.
+12. **extract_function**: python3 is read from its syntax tree (no regex on
+    code), then the extraction and the original are both run and compared (a
+    default input on which neither one completes, and they do not fail
+    differently, is set aside and named);
+    other languages are extracted and not run. The harness that runs them is a
+    program text holding `exec`/`eval` of the caller's own source and `call`;
+    it runs only inside the sandbox, like the program a caller would submit.
+    Nothing is evaluated in the server process (`scripts/check_no_eval.py`).
 13. **MCP resources + image delivery**: session files are served via a
     `codecalc://session/...` resource template with a jail check on every
     read (resolve-prefix), so the resource surface can't escape the session

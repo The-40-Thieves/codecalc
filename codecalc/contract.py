@@ -51,7 +51,7 @@ from . import errors, grades
 #: each component is allowed to change — the short form is that MAJOR is the
 #: only one that may break a reader, and it carries a twelve-month deprecation
 #: window before anything is removed.
-CONTRACT_VERSION = "1.20.0"
+CONTRACT_VERSION = "1.22.0"
 
 # THE `$schema` AND `$id` URIs ARE NOT HERE ON PURPOSE.
 #
@@ -201,6 +201,24 @@ def _dependencies_property() -> dict:
     }
 
 
+def _warnings_property() -> dict:
+    """The optional `warnings` field: 1.21.0's MINOR addition.
+
+    Surfaces caller-visible warnings when a side-effecting opt-in ran
+    (for instance, an implicit PEP 723 dependency install enabled via
+    `allow_implicit_dependencies=True`). Absent when there is nothing to warn
+    about.
+    """
+    return {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": (
+            "Present when an opted-in side effect warrants an explicit warning "
+            "(such as an implicit PEP 723 install before execution)."
+        ),
+    }
+
+
 def _comparison_row_properties() -> dict:
     """A `compare_execution` result's per-language `results[]` row.
 
@@ -275,7 +293,7 @@ def _edge_case_run_properties() -> dict:
     """
     return {
         "type": "object",
-        "required": ["ok", "stdout", "stdout_raw", "verdict", "stderr"],
+        "required": ["ok", "stdout", "stdout_raw", "verdict", "stderr", "output_truncated"],
         "properties": {
             "ok": {"type": ["boolean", "null"]},
             "stdout": {"type": "string"},
@@ -285,6 +303,10 @@ def _edge_case_run_properties() -> dict:
                 "description": "null when nothing ran (e.g. an unknown language).",
             },
             "stderr": {"type": "string"},
+            "output_truncated": {
+                "type": "boolean",
+                "description": "This run's output went over the cap, so only its first part exists.",
+            },
             **{k: v for k, v in _error_properties().items() if k != "ok"},
         },
     }
@@ -336,6 +358,7 @@ def _translation_side_properties() -> dict:
 #: two are not the same schema.
 TRANSLATION_EVIDENCE_KEYS = (
     "ok", "passed", "reason", "matched", "mismatched", "inconclusive", "total", "cases",
+    "output_truncated",
 )
 
 
@@ -417,6 +440,13 @@ def _translation_evidence_properties() -> dict:
         "inconclusive": {"type": "integer", "minimum": 0},
         "total": {"type": "integer", "minimum": 0},
         "cases": {"type": "array", "items": case},
+        "output_truncated": {
+            "type": "integer", "minimum": 0,
+            "description": (
+                "How many test inputs had output over the cap on either side. "
+                "Any at all means passed is false."
+            ),
+        },
     }
 
 
@@ -804,6 +834,7 @@ def _execution_envelope_properties() -> dict:
         },
         "workdir": {"type": "string"},
         "dependencies": _dependencies_property(),
+        "warnings": _warnings_property(),
         # `code`/`error`/`remedy`/`code_inferred` on an envelope
         # that DID reach a runtime, not just on the short
         # `rejected` shape below: a spawn failure (a missing
@@ -1439,6 +1470,7 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                     "output_truncated": {"type": "boolean"},
                     "unenforced": {"type": "array", "items": {"type": "string"}},
                     "dependencies": _dependencies_property(),
+                    "warnings": _warnings_property(),
                     **{k: v for k, v in _error_properties().items() if k != "ok"},
                 },
             },
@@ -1487,6 +1519,8 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                     "exit_code": {"type": ["integer", "null"]},
                     "unenforced": {"type": "array", "items": {"type": "string"}},
                     "output_error": {"type": ["string", "null"]},
+                    "dependencies": _dependencies_property(),
+                    "warnings": _warnings_property(),
                     **{k: v for k, v in _error_properties().items() if k != "ok"},
                 },
             },
@@ -1641,12 +1675,24 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                 ),
                 "type": "object",
                 "required": ["ok", "inputs", "languages", "divergence_count",
-                             "results", "divergences"],
+                             "results", "divergences", "output_truncated",
+                             "inconclusive_inputs"],
                 "properties": {
                     "ok": {"type": "boolean"},
                     "inputs": {"type": "array", "items": {"type": "string"}},
                     "languages": {"type": "array", "items": {"type": "string"}},
                     "divergence_count": {"type": "integer", "minimum": 0},
+                    "output_truncated": {
+                        "type": "integer", "minimum": 0,
+                        "description": "How many inputs had at least one run's output over the cap.",
+                    },
+                    "inconclusive_inputs": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": (
+                            "The inputs, in full, that were not fully compared. Their absence "
+                            "from divergences is not agreement."
+                        ),
+                    },
                     "results": {
                         "type": "array",
                         "items": {
@@ -1670,12 +1716,28 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                             "properties": {
                                 "input": {"type": "string"},
                                 "languages": {"type": "array", "items": {"type": "string"}},
+                                "differs_at": {
+                                    "type": "integer", "minimum": 0,
+                                    "description": (
+                                        "Present when outputs that look the same in their "
+                                        "shown part differ later: the character offset "
+                                        "where they first do."
+                                    ),
+                                },
+                                "excerpts": {
+                                    "type": "object",
+                                    "description": "Present with differs_at: language -> its output from there.",
+                                    "additionalProperties": {"type": "string"},
+                                },
                                 "kind": {
-                                    "type": "string", "enum": ["content", "order"],
+                                    "type": "string", "enum": ["content", "order", "undetermined"],
                                     "description": (
                                         "content: the output (or ok-status) "
                                         "itself differs · order: same lines, "
-                                        "same ok-status, different order."
+                                        "same ok-status, different order · "
+                                        "undetermined: certainly different, but "
+                                        "output was cut and which of the two "
+                                        "cannot be told."
                                     ),
                                 },
                                 "runs": {

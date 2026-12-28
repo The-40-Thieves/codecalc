@@ -325,7 +325,7 @@ with _isolated_root() as (root, tmp):
           by_id2["python3-liveworker"]["eligible"] is True,
           f"-> {by_id2.get('python3-liveworker')}")
 
-    write_rep2 = ops.cleanup(write=True, include_unmarked=True)
+    ops.cleanup(write=True, include_unmarked=True)
     check("once the lock's pid is confirmed dead, --write --include-unmarked "
           "DOES reclaim the directory",
           not locked_dir.exists())

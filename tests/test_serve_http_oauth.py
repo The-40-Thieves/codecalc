@@ -672,6 +672,64 @@ finally:
     jwt.jwks_client.time = _real_jwks_time
 
 
+# ═══ THE-1503: failed JWKS fetches back off without blocking cached keys ════
+def _exercise_outage_backoff(verifier, outage_srv, outage_iss: str, known_token: str, now: list[float]) -> None:
+    orig_do_get = outage_srv.RequestHandlerClass.do_GET
+    hits = [0]
+
+    def _failing_get(handler):
+        if handler.path == "/jwks.json":
+            hits[0] += 1
+            handler.send_response(500)
+            handler.end_headers()
+            return
+        orig_do_get(handler)
+
+    outage_srv.RequestHandlerClass.do_GET = _failing_get
+    try:
+        unknown_tok = _mint(issuer=outage_iss, audience=AUDIENCE, key=rsa_key_3, kid="rsa-missing")
+        for idx in range(5):
+            now[0] = 2000.0 + idx
+            check(f"outage backoff: unknown-kid attempt {idx + 1} refused", not _accepts(verifier, unknown_tok))
+        check("outage backoff: 5 unknown-kid calls triggered at most 1 JWKS fetch", hits[0] <= 1, f"-> hits={hits[0]}")
+        check("outage backoff: cached known-kid token still verifies during outage", _accepts(verifier, known_token))
+        check("outage backoff: known-kid hit 0 extra fetches", hits[0] <= 1, f"-> hits={hits[0]}")
+    finally:
+        outage_srv.RequestHandlerClass.do_GET = orig_do_get
+
+
+def _run_jwks_outage_backoff_checks() -> None:
+    outage_srv, outage_iss = _fresh_issuer()
+    now = [2000.0]
+    real_jwks_time = jwt.jwks_client.time
+
+    class _Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return now[0]
+
+    jwt.jwks_client.time = _Clock
+    try:
+        verifier = JWTTokenVerifier(
+            issuer=outage_iss, audience=AUDIENCE, jwks_url=f"{outage_iss}/jwks.json",
+            jwks_refresh_cooldown_s=30.0, jwks_failure_backoff_s=30.0, _clock=_Clock.monotonic,
+        )
+        known_token = _mint(issuer=outage_iss, audience=AUDIENCE, kid="rsa-1")
+        check("outage backoff setup: known kid warms cache", _accepts(verifier, known_token))
+        _exercise_outage_backoff(verifier, outage_srv, outage_iss, known_token, now)
+        outage_srv.keys = {"keys": [RSA_JWK, rsa_jwk_3]}
+        now[0] = 2035.0
+        rotated_tok = _mint(issuer=outage_iss, audience=AUDIENCE, key=rsa_key_3, kid="rsa-3")
+        check("outage backoff: after backoff expires, recovered issuer key is fetched and accepted",
+              _accepts(verifier, rotated_tok))
+    finally:
+        jwt.jwks_client.time = real_jwks_time
+        outage_srv.shutdown()
+
+
+_run_jwks_outage_backoff_checks()
+
+
 print(f"\n=== {len(FAILS)} FAILURE(S) ===" if FAILS else
       "\n=== serve-http --oauth-issuer: all scenarios pass ===")
 sys.exit(1 if FAILS else 0)

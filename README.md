@@ -1,5 +1,7 @@
 # codecalc — universal code & logic calculator for AI models
 
+[![codecalc project overview](https://the40thieves.dev/og/card/codecalc.svg?v=glass-1)](https://the40thieves.dev/codecalc/)
+
 <!-- mcp-name: io.github.The-40-Thieves/codecalc -->
 
 [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/The-40-Thieves/codecalc?utm_source=badge)
@@ -22,9 +24,12 @@ Three things nobody else offers together cleanly:
   runtime-update tools, executed code unless `no_net`, and a one-time
   in-process grammar download on first `analyze_complexity` — full breakdown
   in the network-boundary table below).
-- **Safe execution of untrusted code** — an opt-in *strict* isolation
-  boundary (gVisor+Docker on Linux, AppContainer on Windows) layered above
-  the default rlimit sandbox, fail-closed and attested.
+- **Sandboxed & opt-in strict execution** — default local execution applies
+  resource limits and a scrubbed environment only (no filesystem, network,
+  or syscall boundary, disclosed via `strict_profile_not_requested` in
+  `unenforced`). Opt-in *strict* isolation (gVisor+Docker on Linux,
+  AppContainer on Windows) adds a fail-closed, attested containment boundary
+  above the default executor.
 - **Verification tools** — `verify_translation` proves a port to another
   language behaves identically, `verify_optimization` proves an optimization
   preserved behavior, and `z3_check` proves or refutes logic with an SMT
@@ -102,7 +107,7 @@ server stays exactly as it was) and backs up the original to
 | GitHub Releases | wheels for every platform, the executor binaries, the `.mcpb` bundle, an SBOM, and `SHA256SUMS` | [github.com/The-40-Thieves/codecalc/releases](https://github.com/The-40-Thieves/codecalc/releases) |
 | MCP registry (official) | the `io.github.The-40-Thieves/codecalc` server entry `server.json` publishes to | [registry.modelcontextprotocol.io](https://registry.modelcontextprotocol.io/v0/servers?search=codecalc) |
 | Smithery | hosted listing and one-click client config | [smithery.ai/servers/@The-40-Thieves/codecalc](https://smithery.ai/servers/@The-40-Thieves/codecalc) |
-| Glama | hosted listing and the score badge above | [glama.ai/mcp/servers/The-40-Thieves/codecalc](https://glama.ai/mcp/servers/The-40-Thieves/codecalc) |
+| Glama | hosted listing and server quality score | [glama.ai/mcp/servers/The-40-Thieves/codecalc](https://glama.ai/mcp/servers/The-40-Thieves/codecalc) |
 | MCPB (Claude Desktop) | the drag-and-drop bundle, attached to every GitHub Release | see GitHub Releases, above |
 | Docker MCP Catalog | the `mcp/codecalc` image Docker builds from this repo's `docker/mcp-server.Dockerfile`, for Docker Desktop's MCP Toolkit (`docker mcp server enable codecalc`) | submitted as [docker/mcp-registry#5025](https://github.com/docker/mcp-registry/pull/5025); listed at [hub.docker.com/mcp/server/codecalc](https://hub.docker.com/mcp/server/codecalc) once merged |
 
@@ -169,7 +174,7 @@ tool that appears to exist and doesn't work.
 |---|---|---|
 | **Full** | `uvx 'codecalc[full]'` / `pip install 'codecalc[full]'` | The recommended local product: the native (Rust) executor, symbolic tools (`evaluate_expression`, `symbolic`, `z3_check`, …), and parsing (`analyze_complexity`). Everything this README documents actually runs. |
 | **Core** | `uvx codecalc` / `pip install codecalc` | Execution + non-symbolic tools only — the base install in the table above. Every symbolic/parsing tool is still *listed* by `tools/list` (MCP doesn't support per-install schemas), but calling one returns `dependency_missing` naming the extra, before any other work happens. |
-| **Docker** | `docker build -f docker/mcp-server.Dockerfile .` | The MCP server itself, packaged to run as an ordinary container. Core-shaped **by default**: ships `python3`/`node`/`ruby`/`php`/`perl`/`gawk`/`lua`/`c`/`cpp`/`jq`/`sqlite3` and the default rlimit sandbox — symbolic/parsing are absent by design (no `[full]` in the base image; see the Dockerfile's own comment for why, including an arm64 z3-solver wheel gap). `--build-arg CODECALC_EXTRA=full` adds them. This image cannot nest the Strict Host boundary below inside itself (no privileged docker-in-docker), and `codecalc doctor` inside it says so rather than claiming a boundary it doesn't have. |
+| **Docker** | `docker build -f docker/mcp-server.Dockerfile .` | The MCP server itself, packaged to run as an ordinary container. Core-shaped **by default**: ships `python3`/`node`/`ruby`/`php`/`perl`/`gawk`/`lua`/`c`/`cpp`/`jq`/`sqlite3` and the default rlimit executor (resource limits and scrubbed env only — no fs/net/syscall containment) — symbolic/parsing are absent by design (no `[full]` in the base image; see the Dockerfile's own comment for why, including an arm64 z3-solver wheel gap). `--build-arg CODECALC_EXTRA=full` adds them. This image cannot nest the Strict Host boundary below inside itself (no privileged docker-in-docker), and `codecalc doctor` inside it says so rather than claiming a boundary it doesn't have. |
 | **Strict Host** | opt-in; `CODECALC_STRICT_URL` (client) or the gVisor+Docker host itself (server) — see [`docs/deployment/README.md`](docs/deployment/README.md) | Not an install, a *boundary*: the gVisor `runsc` sandbox on Linux, or AppContainer hardening on Windows, layered above whichever install above is already running. Fails closed — no digest pinned, no fallback to unenforced local execution. |
 
 `codecalc doctor` reports which of these you're actually running (backend,
@@ -342,32 +347,29 @@ difference is worth stating rather than leaving a reader to discover:
 | configured Piston provider | **Yes, explicitly.** Calls only the operator-supplied `CODECALC_PISTON_URL`; credentials stay in its authorization header and are redacted from results |
 | `install_package` | **Yes, by design.** It runs uv / npm / gem / cargo, which fetch from their registries. Installer hooks also run *outside* the sandbox — see [SECURITY.md](SECURITY.md) |
 | `runtimes_status`, `update_runtimes` | **Yes.** They shell out to mise / rustup / swiftly / npm, which check remote versions |
-| code you execute | **Yes, unless `no_net=True`** — and that guarantee needs the native executor (seccomp-bpf where the Linux kernel supports it, a symbol shim otherwise; see the guarantee table below), so the pure-Python fallback reports it in `unenforced` instead of applying it. Set `CODECALC_REQUIRE_NATIVE=1` to turn "fallback in use" into a startup failure instead of a result you have to notice by reading `unenforced` |
-| `execute_code` / `session_run` / `execute_code_stream` / `run_submit` with declared `dependencies` | **Yes, before the sandboxed step, through the confined `install_package` path.** A PEP 723 block (python3) or the `dependencies` argument is installed BEFORE the code runs — never inside the sandbox — and refused (`capability_not_requested`, no fetch attempted) when `no_net=True` was requested or the capability policy denies or strictly limits network. `run_submit`'s install runs on its own background worker, same as the code that follows it — the call itself still returns a run_id immediately |
+| code you execute | **Yes, by default — rlimits are not isolation.** Default local execution applies resource ceilings and a scrubbed env only: **no filesystem egress restriction** (payloads can read files outside the temp workdir), `RLIMIT_NPROC` is **uid-wide / shared-pool**, and `no_net` is **opt-in** (in-kernel seccomp-bpf only on supporting Linux kernels; bypassable symbol shim elsewhere; unavailable on Windows — non-strict runs disclose `strict_profile_not_requested` in `unenforced`). Set `CODECALC_REQUIRE_NATIVE=1` to fail startup when the native executor is absent, and configure `CODECALC_STRICT_URL` (gVisor) or `CODECALC_WIN_APPCONTAINER=1` (Windows) for containment |
+| `execute_code` / `session_run` / `execute_code_stream` / `run_submit` with declared `dependencies` | **Yes when explicitly opted in, before the sandboxed step, through the confined `install_package` path.** An explicit `dependencies` argument — or a Python PEP 723 block with `allow_implicit_dependencies=True` — installs BEFORE the code runs, never inside the sandbox, and is refused (`capability_not_requested`, no fetch attempted) when `no_net=True` or the capability policy denies or strictly limits network. Implicit PEP 723 blocks without opt-in are refused (`implicit_dependencies_not_allowed`). `run_submit`'s install runs on its own background worker |
 
 These distinctions are stated precisely on purpose: a guarantee described more
 broadly than it is enforced is exactly the failure mode this project works to
 avoid, so "offline-core" is scoped to what the structural test can actually
 support rather than claimed as a blanket "no network calls".
 
-**A PEP 723 block alone, with no `dependencies` argument, can trigger the
-install above.** `execute_code`/`session_run` read the block out of the source
-text itself — a caller who passes no `dependencies` argument at all still gets
-a confined `uv`/`npm` subprocess and real egress if the code they submit
-happens to carry a `# /// script` block, whenever the refusal rule above does
-not apply. This is logged distinctly (`dependency_install_implicit` in the
-audit trail, alongside `install_denied`) so an operator can tell "source text
-alone triggered this" from an explicit `install_package`/`dependencies=` call.
-To disable it: `no_net=True` on the call, or a `deny-network`/`strict`
-`CODECALC_CAPABILITY_POLICY` — either one refuses before any fetch, block or
-no block. `execute_code_stream` and `run_submit` read the block the same way
-`execute_code` does. `compare_execution` is the one holdout: it fans out
-across several languages with no per-language install plumbing behind it, so
-it REJECTS an explicit `dependencies` argument with a `validation` error
-rather than approximating one, and DISCLOSES rather than silently drops an
-inline PEP 723 block it finds in a snippet — that row's result carries
-`dependencies: {"status": "unsupported", "reason": ...}` instead of
-installing from it.
+**PEP 723 blocks require explicit opt-in (`allow_implicit_dependencies=True` or
+explicit `dependencies=[...]`).** `execute_code`, `execute_code_stream`,
+`run_submit`, and `session_run` refuse a Python `# /// script` block by default
+(`permission_denied` / `implicit_dependencies_not_allowed`, audited as
+`dependency_install_implicit` with `decision="refused"`) before any broker or
+fetch step, so submitted source text alone never triggers an unsandboxed
+package install. Pass `allow_implicit_dependencies=True` (which surfaces a
+top-level `warnings` entry on the result and logs `decision="allowed"`) or pass
+explicit `dependencies=[...]` to run the confined `uv`/`npm` install beforehand.
+Setting `no_net=True` or a `deny-network`/`strict` `CODECALC_CAPABILITY_POLICY`
+still refuses all per-run installs (`capability_not_requested`).
+`compare_execution` never installs dependencies, REJECTS an explicit
+`dependencies` argument with a `validation` error, and surfaces an
+**advisory-only** `dependencies: {"status": "unsupported", "reason": ...}`
+note on any Python row carrying an unparsed PEP 723 block.
 
 **Two ceilings govern a dependency-bearing run, not one.** The run's own
 `timeout` bounds the sandboxed step; it says nothing about installing
@@ -542,7 +544,7 @@ analysis, binary64 introspection.
 | `install_package` | Install packages (uv pip/npm/gem/go/cargo...) into a session or shared cache |
 | `verify_translation` | **Prove a port is equivalent**: you write the translation, the executor runs both versions on the same inputs and reports match / diverged / inconclusive per input. A pass is graded `cross_checked` (see [Grade vocabulary](#grade-vocabulary)) |
 | `verify_optimization` | **Prove an optimisation**: you write the candidate, the executor confirms it still agrees with the original AND times both — accepted only if equivalent and measurably faster. Accepted is graded `cross_checked` |
-| `extract_function` | Pull a named function + its dependency closure (imports, referenced helpers) into a standalone program and run it (ast-exact for python3, best-effort elsewhere) |
+| `extract_function` | Pull a named function and what it needs into a standalone program. python3 is read from its syntax tree, then run beside the original and passed only if both agree on every input compared; other languages are extracted only, not run |
 | `compare_edge_cases` | Run the same logic in N languages on edge-case inputs (empty, zero, negative, float precision) and flag behavioral divergence |
 | `convert_units` | Dimensional unit conversion via sympy: length, mass, time, speed, energy, power, force, pressure, temperature (°C/°F/K), volume, area, data, frequency |
 | `physical_constants` | 22 physical constants with values (c, h, N_A, k_B, G, g, m_e, R, ...) |
@@ -786,7 +788,7 @@ All optional. codecalc runs with none of these set.
 | `CODECALC_PISTON_AUTHORIZATION` | *(unset)* | Exact value for Piston's `Authorization` header. It is scoped to the Piston transport and redacted from normalized results, descriptors, health, and receipts. |
 | `CODECALC_STRICT_URL` | *(unset)* | Activate the current OS's `<host>-strict` provider as an authenticated client of the Linux strict execution service. Without it, strict selection fails closed. The adapter verifies the remote enforcement handshake before sending source. |
 | `CODECALC_STRICT_AUTHORIZATION` | *(unset)* | Exact value for the strict service's `Authorization` header. It is never published in descriptors, doctor output, errors, or receipts. |
-| `CODECALC_RUN_STATE_DIR` | `~/.codecalc/runs` | Durable metadata-only journal backing `run_submit`/`run_inspect`/`run_cancel`, for every provider (not only managed strict runs). Source, stdin, output, and credentials are never written there. On restart, recorded orphan runs are cancelled and cleaned through their owning provider where it supports that; where it does not (the built-in `local` provider), there is nothing to signal and the record is simply marked recovered. |
+| `CODECALC_RUN_STATE_DIR` | `~/.codecalc/runs` | Durable metadata-only journal backing `run_submit`/`run_inspect`/`run_cancel`, for every provider (not only managed strict runs). Source, stdin, output, and credentials are never written there. Several servers can share it: each locks a file under `owners/` while it lives. When a server starts, runs whose owner is gone are cancelled and cleaned through their owning provider where it supports that; where it does not (the built-in `local` provider), there is nothing to signal and the record is simply marked recovered. |
 | `CODECALC_MAX_ACTIVE_RUNS` | `64` | Admission cap for `run_submit`: how many runs may be running/cancelling at once before further submissions are refused with a `resource_exhausted` error. Bounds the in-memory run table and its thread pool against an unbounded burst or a caller that never inspects/cancels what it starts. An empty, non-numeric or non-positive value falls back to `64` with a message on stderr — a set-but-empty variable is a shell and compose-file commonplace, and it used to abort the server's import. |
 | `CODECALC_ALLOW_RUNTIME_APPLY` | *(unset)* | Permit `update_runtimes(apply=True)` to run the **elevated** update commands (apt, via `sudo`). Unset, they are skipped with `ok: false` naming this variable, and the unprivileged managers still run. Deliberately an environment variable rather than a tool argument: `apply` is something a connected model can flip, and this is not. Accepts `1`/`true`/`yes`/`on`; an empty value is not consent. |
 | `CODECALC_SESSION_ROOT` | `~/.codecalc/sessions` | Where session workspaces live. **Keep this codecalc-private.** `codecalc cleanup --write --include-unmarked` removes plain, session-shaped subdirectories under it on a heuristic (name shape + age) that is a loose filter, not a strong one — never point it at a directory anything else writes into. |
@@ -810,12 +812,13 @@ and an explicitly registered gVisor `runsc` runtime. Its executor image must be
 pinned by `@sha256:` digest on the execution path. That image is published to
 GHCR (`ghcr.io/the-40-thieves/codecalc-exec`, multi-arch amd64+arm64) by the
 `publish-executor-image` workflow, which an operator dispatches
-(`workflow_dispatch`); the workflow commits the immutable digest into
-`docker/executor-image.lock`, and `published_strict_image()` resolves it as the
-production default. Until that first dispatch no digest is pinned and the
-execution path **fails closed** — it never falls back to the mutable local
-diagnostic tag (`codecalc-exec:strict`), which `doctor` and the conformance
-suite keep using. The default `systrap` platform works without KVM, so the same
+on `main`. Use the run summary to open a PR for the signed digest update.
+A retry only reuses a signed branch based on the current main with the
+expected digest change. Check the image digest, DCO and CLA results before merging. After merge,
+`published_strict_image()` reads the new pin from `docker/executor-image.lock`. If the
+lock file is ever absent or unpinned, the execution path **fails closed** — it
+never falls back to the mutable local diagnostic tag (`codecalc-exec:strict`),
+which `doctor` and the conformance suite keep using. The default `systrap` platform works without KVM, so the same
 authenticated service can be used from Linux, macOS, and Windows; strict clients
 never fall back to native local execution.
 
@@ -1090,7 +1093,7 @@ PYTHONPATH=. .venv/bin/python tests/test_mcp_all.py         # every tool over MC
 PYTHONPATH=. .venv/bin/python tests/test_executor_sweep.py  # sandbox regressions
 ```
 
-76 test files and 19 CI-invoked scripts, **2453 assertions**. "CI-invoked"
+83 test files and 19 CI-invoked scripts, **2453 assertions**. "CI-invoked"
 means referenced by path (`scripts/<name>.py`) from a job in
 `.github/workflows/*.yml` — `scripts/check_claims.py` derives the count that
 way and gates it, so a script wired into a workflow without this sentence

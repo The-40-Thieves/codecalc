@@ -226,6 +226,35 @@ check("normal program: analyze_complexity unaffected by the depth cap",
       normal_result.get("ok") is True and normal_result.get("estimate") == "O(n^2)",
       f"-> {normal_result}")
 
+# ── 14. GH #395 fallback regex accuracy (no-grammar / unparsed path) ────────
+for _lbl, _src, _want in (
+    ("string literal keywords", 'msg = "for each item, while you wait"\nprint(msg)\n', (0, 0)),
+    ("trailing comment keywords", "x = 1  # for the record, while testing\ny = 2\n", (0, 0)),
+    ("identifier loop = 5 / format / inform", "loop = 5\nformatted = format(value)\ninform(x)\n", (0, 0)),
+    ("chained .map/.filter/.reduce", "const out = xs.map(f).filter(g).reduce(h);\n", (1, 1)),
+    ("single-line brace nesting", "for(a){for(b){}}\n", (2, 2)),
+    ("same-indent brace nesting", "for (int i=0; i<n; i++) {\nfor (int j=0; j<n; j++) {\n}\n}\n", (2, 2)),
+    ("bare map() / reduce()", "res = list(map(f, data))\n", (1, 1)),
+    ("nested comprehension on one line", "pairs = [[y for y in r] for r in m]\n", (2, 2)),
+):
+    _got = complexity._count_loops(_src)
+    check(f"GH #395 fallback loops ({_lbl}): {_got} == {_want}", _got == _want, f"-> {_got}")
+
+for _lbl, _src, _want_rec in (
+    ("docstring self-mention", 'def fact(n):\n    """e.g. fact(n)"""\n    return n\n', False),
+    ("mutual recursion", "def is_even(n):\n    return True if n == 0 else is_odd(n - 1)\ndef is_odd(n):\n    return False if n == 0 else is_even(n - 1)\n", True),
+    ("lambda self-call", "g = lambda n: 1 if n <= 1 else n * g(n - 1)\n", True),
+):
+    _rec, _fn = complexity._detect_recursion(_src)
+    check(f"GH #395 fallback recursion ({_lbl}): {_rec} == {_want_rec}",
+          _rec is _want_rec, f"-> rec={_rec} fn={_fn!r}")
+
+_fb = complexity.analyze("const out = xs.map(f).filter(g).reduce(h);\n", "unknown-lang")
+check("GH #395 fallback via analyze(unknown-lang): chained pipeline is O(n) / 1 loop",
+      _fb.get("ok") is True and _fb.get("analysis") == "regex-fallback"
+      and _fb.get("loops") == 1 and _fb.get("method") == "static-estimate",
+      f"-> {_fb}")
+
 print(f"\n=== {len(FAILS)} FAILURE(S) ===" if FAILS else
       "\n=== TREE-SITTER BEATS THE REGEX ON EVERY DIVERGENT CASE ===")
 sys.exit(1 if FAILS else 0)

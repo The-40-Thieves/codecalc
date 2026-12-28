@@ -169,9 +169,9 @@ def test_committed_lock_resolves_to_none_or_a_wellformed_digest() -> None:
     # mutable tag or malformed value. (It ships published today: the image was
     # dispatched to GHCR and the digest committed.)
     resolved = published_strict_image({})
-    check("the committed lock resolves to None or a well-formed ghcr digest",
-          resolved is None
-          or bool(re.fullmatch(r"ghcr\.io/[^\s@]+@sha256:[0-9a-f]{64}", resolved)))
+    check("the committed lock resolves to a well-formed ghcr digest",
+          resolved is not None
+          and bool(re.fullmatch(r"ghcr\.io/[^\s@]+@sha256:[0-9a-f]{64}", resolved)))
 
 
 if __name__ == "__main__":

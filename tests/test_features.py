@@ -16,9 +16,8 @@ import json
 import pathlib
 import re as _re_mod
 import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from _mcp_client import auto_confirm, over_stdio
 
 FAILS = []
@@ -64,23 +63,23 @@ async def main():
         sid = json.loads(await _txt(s))["session_id"]
         check("session_start returns id", bool(sid), f"-> {sid}")
 
-        r1 = await client.call_tool("execute_code", {"language": "python3",
-                                                     "code": "x = 42", "session_id": sid})
+        await client.call_tool("execute_code", {"language": "python3",
+                                              "code": "x = 42", "session_id": sid})
         r2 = await client.call_tool("execute_code", {"language": "python3",
                                                      "code": "print(x)", "session_id": sid})
         check("stateful: x persists", "42" in await _txt(r2))
 
         # 2. file tools
-        w = await client.call_tool("session_write_file", {"session_id": sid, "path": "in/data.csv", "content": "a,b\n1,2"})
+        await client.call_tool("session_write_file", {"session_id": sid, "path": "in/data.csv", "content": "a,b\n1,2"})
         r = await client.call_tool("session_read_file", {"session_id": sid, "path": "in/data.csv"})
         check("write+read file", "a,b" in await _txt(r))
         f = await client.call_tool("session_files", {"session_id": sid})
         check("list files", "in/" in await _txt(f))
 
         # 3. artifact from executed code
-        a = await client.call_tool("execute_code", {"language": "python3",
-                                                    "code": "open('out.json','w').write('[9,9]')",
-                                                    "session_id": sid})
+        await client.call_tool("execute_code", {"language": "python3",
+                                              "code": "open('out.json','w').write('[9,9]')",
+                                              "session_id": sid})
         art = await client.call_tool("session_artifacts", {"session_id": sid})
         check("artifacts detected", "out.json" in await _txt(art))
 
@@ -382,17 +381,15 @@ check("  ...and lists the tools it affects",
 # Every module that reaches a heavy dependency must go through require(), or a
 # raw ImportError gets back out. Checked against the source, since the test
 # environment has the extras installed and cannot prove it by running.
-import pathlib as _pl2
-
 for _mod in ("logic.py", "exact.py", "units.py", "parsing.py"):
-    _src = _pl2.Path("codecalc") / _mod
+    _src = pathlib.Path("codecalc") / _mod
     _text = _src.read_text(encoding="utf-8")
     _raw = [l.strip() for l in _text.splitlines()
             if l.strip().startswith(("import sympy", "import z3", "import tree_sitter"))]
     check(f"{_mod}: no raw import of a heavy dependency", not _raw, f"-> {_raw}")
 
 check("pyproject declares the extras",
-      all(x in _pl2.Path("pyproject.toml").read_text(encoding="utf-8")
+      all(x in pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
           for x in ("[project.optional-dependencies]", "symbolic", "parsing", "full")),
       "-> optional-dependencies missing")
 

@@ -122,7 +122,7 @@ def parser_for(language: str):
     if name not in cache:
         pack = require("tree_sitter_language_pack")
 
-        cache[name] = pack.get_parser(name)
+        cache[name] = pack.Pack.default().parser(name)
     return cache[name]
 
 

@@ -12,5 +12,5 @@
 # this pin is the toolchain the repo builds and gates with, kept on a current
 # stable patch rather than on the floor.
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

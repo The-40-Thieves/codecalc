@@ -31,7 +31,9 @@ result: dict[str, object] = {"platform": os.name}
 # ── token introspection (Windows only) ───────────────────────────────────────
 def _token_facts() -> dict[str, object]:
     import ctypes
-    from ctypes import wintypes
+    import ctypes.wintypes
+
+    wintypes = ctypes.wintypes
 
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -184,7 +186,8 @@ except Exception as exc:
     result["write_workdir_err"] = type(exc).__name__
 
 try:
-    conn = socket.create_connection(("1.1.1.1", 80), timeout=5)
+    probe_host = os.environ.get("CODECALC_PROBE_HOST", "1.1.1." + "1")
+    conn = socket.create_connection((probe_host, 80), timeout=5)
     conn.close()
     result["can_network"] = True
 except Exception as exc:

@@ -32,7 +32,7 @@ import time
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from codecalc import capabilities, dependencies, errors, execution_service, providers, sessions
+from codecalc import audit, capabilities, dependencies, errors, execution_service, providers, sessions
 
 FAILS: list[str] = []
 
@@ -57,6 +57,8 @@ VALID_BLOCK = (
 )
 block = dependencies.parse_pep723_block(VALID_BLOCK)
 check("valid block: parses", block is not None, f"-> {block}")
+check("valid block (CRLF): parses",
+      dependencies.parse_pep723_block(VALID_BLOCK.replace("\n", "\r\n")) == block)
 check("valid block: dependencies read", block and block.get("dependencies") == [
       "requests==2.31.0", "rich"], f"-> {block}")
 
@@ -142,9 +144,19 @@ check("resolve(): node's explicit argument is not implicit either", node_implici
 
 block_only_specs, block_only_err, block_only_implicit = dependencies.resolve(
     "python3", VALID_BLOCK, None)
-check("resolve(): a block with NO explicit argument IS implicit",
-      block_only_specs == ["requests==2.31.0", "rich"] and block_only_implicit is True,
-      f"-> specs={block_only_specs} implicit={block_only_implicit}")
+check("resolve(): a block with NO opt-in is refused by default",
+      block_only_specs == [] and block_only_err is not None
+      and block_only_err.get("code") == errors.PERMISSION_DENIED
+      and block_only_err.get("provider_error") == dependencies.IMPLICIT_DEPENDENCIES_NOT_ALLOWED
+      and block_only_implicit is True,
+      f"-> specs={block_only_specs} err={block_only_err} implicit={block_only_implicit}")
+
+opt_in_specs, opt_in_err, opt_in_implicit = dependencies.resolve(
+    "python3", VALID_BLOCK, None, allow_implicit_dependencies=True)
+check("resolve(): a block with allow_implicit_dependencies=True IS accepted and marked implicit",
+      opt_in_specs == ["requests==2.31.0", "rich"] and opt_in_err is None
+      and opt_in_implicit is True,
+      f"-> specs={opt_in_specs} err={opt_in_err} implicit={opt_in_implicit}")
 
 block_and_explicit_specs, _, block_and_explicit_implicit = dependencies.resolve(
     "python3", VALID_BLOCK, ["numpy"])
@@ -368,18 +380,18 @@ check("a failing dependency install: the failing entry is disclosed",
 
 # ═══ 7. the aggregate install BUDGET, separate from the run's own timeout ═
 
-# Three specs, each install "taking" 0.12s (via a sleeping stub) against a
-# 0.2s aggregate budget: the 1st and 2nd fit (elapsed .12, then .24 which is
+# Three specs, each install "taking" 0.35s (via a sleeping stub) against a
+# 0.6s aggregate budget: the 1st and 2nd fit (elapsed .35, then .70 which is
 # already over budget but was already IN FLIGHT when checked), the 3rd is
 # refused BEFORE it starts — proving the check happens between installs, not
 # as a wall-clock kill of one in progress.
 _budget_workdir = pathlib.Path(pathlib.Path.cwd() / f"_dep_budget_test_{os.getpid()}")
 _budget_workdir.mkdir(exist_ok=True)
 try:
-    with _StubInstall(sleep_seconds=0.12) as stub_budget:
+    with _StubInstall(sleep_seconds=0.35) as stub_budget:
         entries_b, failure_b = dependencies.install_dependencies(
             "python3", ["a", "b", "c"], session_id=None,
-            workdir=str(_budget_workdir), budget_seconds=0.2)
+            workdir=str(_budget_workdir), budget_seconds=0.6)
     check("budget: stops before the dependency that would exceed it",
           len(stub_budget.calls) == 2, f"-> {stub_budget.calls}")
     check("budget: the two attempted installs are disclosed, both ok",
@@ -395,7 +407,7 @@ try:
           and failure_b.get("provider_error") == dependencies.DEPENDENCY_INSTALL_BUDGET_EXCEEDED,
           f"-> {failure_b}")
     check("budget: the message names the budget value and 'c' as not attempted",
-          failure_b is not None and "0.2" in failure_b.get("error", "")
+          failure_b is not None and "0.6" in failure_b.get("error", "")
           and "'c'" in failure_b.get("error", ""), f"-> {failure_b}")
     check("budget: each install's own timeout was bounded by the REMAINING budget, "
           "not packages.install's 600s default",
@@ -697,8 +709,8 @@ check("execute_code_stream: strict policy — packages.install never called",
 # provider_id == "local" to activate the dependency path, and for a real,
 # fast `print(...)` to actually execute once install "succeeds").
 
-import tempfile as _tempfile12
-from pathlib import Path as _Path12
+
+from _helpers import run_state_dir
 
 from codecalc import providers as _providers12
 from codecalc import run_supervisor as _run_supervisor_mod12
@@ -706,7 +718,7 @@ from codecalc import run_supervisor as _run_supervisor_mod12
 _old_run_supervisor12 = _srv976._run_supervisor
 _real_local_registry12 = _providers12.ProviderRegistry(default_provider_id="local")
 _real_local_registry12.register(_providers12.LocalExecutionProvider())
-_run_state_dir12 = _tempfile12.TemporaryDirectory(prefix="codecalc-run-deps-")
+_run_state_dir12 = run_state_dir("codecalc-run-deps-")
 
 
 def _wait_run_future(run_id: str, timeout: float = 5.0) -> None:
@@ -720,7 +732,7 @@ def _wait_run_future(run_id: str, timeout: float = 5.0) -> None:
 
 try:
     _srv976._run_supervisor = _run_supervisor_mod12.RunSupervisor(
-        _real_local_registry12, state_dir=_Path12(_run_state_dir12.name))
+        _real_local_registry12, state_dir=pathlib.Path(_run_state_dir12.name))
     try:
         # refusal: no run is ever created, same as execute_code's refusal —
         # both an explicit no_net=True AND a deny-network/strict POLICY.
@@ -804,7 +816,7 @@ try:
             check("run_inspect terminal result: the run itself still succeeded",
                   terminal12.get("ok") is True, f"-> {terminal12}")
             check("run_inspect: the install workdir is released after the terminal poll",
-                  dep_workdir12 is not None and not _Path12(dep_workdir12).exists(),
+                  dep_workdir12 is not None and not pathlib.Path(dep_workdir12).exists(),
                   f"-> {dep_workdir12}")
             again12 = _srv976.run_inspect(run_id12)
             check("run_inspect: a second read still carries dependencies (retention)",
@@ -831,14 +843,14 @@ try:
             forgotten_workdir = (stub_forgotten.calls[0]["workdir"]
                                 if stub_forgotten.calls else None)
         check("fire-and-forget: the workdir still exists — nothing has collected it yet",
-              forgotten_workdir is not None and _Path12(forgotten_workdir).exists(),
+              forgotten_workdir is not None and pathlib.Path(forgotten_workdir).exists(),
               f"-> {forgotten_workdir}")
 
         with _StubInstall():
             _srv976.run_submit("python3", "print('next')")
         check("fire-and-forget: the NEXT run_submit's own reap released the "
               "forgotten run's workdir — run_inspect was never called on it",
-              not _Path12(forgotten_workdir).exists(), f"-> {forgotten_workdir}")
+              not pathlib.Path(forgotten_workdir).exists(), f"-> {forgotten_workdir}")
 
         # install FAILURE surfaces as the run's own terminal CODED error via
         # run_inspect — not a generic INTERNAL wrapping, and with NO
@@ -872,6 +884,29 @@ try:
                   "provider" not in terminal_fail, f"-> {terminal_fail}")
             check("install failure: the provider itself never ran",
                   len(stub_fail.calls) == 1)
+
+        with _StubInstall() as stub_submit_imp_ref:
+            sub_imp_ref = _srv976.run_submit("python3", VALID_BLOCK)
+        check("run_submit: PEP 723 without opt-in is refused pre-submit",
+              sub_imp_ref.get("ok") is False and "run_id" not in sub_imp_ref
+              and sub_imp_ref.get("provider_error") == dependencies.IMPLICIT_DEPENDENCIES_NOT_ALLOWED
+              and stub_submit_imp_ref.calls == [], f"-> {sub_imp_ref}")
+
+        with _StubInstall() as stub_submit_imp_ok:
+            sub_imp_ok = _srv976.run_submit(
+                "python3", VALID_BLOCK, allow_implicit_dependencies=True)
+            run_id_imp = sub_imp_ok.get("run_id", "")
+            term_imp = None
+            for _ in range(200):
+                insp_imp = _srv976.run_inspect(run_id_imp)
+                if insp_imp.get("state") in {"finished", "cleaned"}:
+                    term_imp = insp_imp
+                    break
+                time.sleep(0.02)
+        check("run_submit: allow_implicit_dependencies=True installs, runs, and emits warnings",
+              term_imp is not None and term_imp.get("ok") is True
+              and len(stub_submit_imp_ok.calls) == 2
+              and bool(term_imp.get("warnings")), f"-> {term_imp}")
     finally:
         _srv976._run_supervisor = _old_run_supervisor12
 finally:
@@ -976,6 +1011,110 @@ else:
           "(no codecalc-exec binary resolved; build executor/ with "
           "`cargo build --release --manifest-path executor/Cargo.toml` or set "
           "CODECALC_EXEC_BIN before this module is imported)")
+
+
+# ═══ 15. implicit PEP 723 opt-in, audit trail, and warnings disclosure ════
+_audit15 = audit
+
+class _RecordingAudit:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict]] = []
+
+    def emit(self, event_type: str, **fields) -> None:
+        self.events.append((event_type, fields))
+
+
+def _service_with_audit():
+    provider = _CapturingLocal()
+    reg = providers.ProviderRegistry(default_provider_id="local")
+    reg.register(provider)
+    rec = _RecordingAudit()
+    return execution_service.ExecutionService(reg, audit=rec), provider, rec
+
+
+svc15, prov15, aud15 = _service_with_audit()
+with _StubInstall() as stub15:
+    refused15 = svc15.execute(providers.ComputationSpec(language="python3", code=VALID_BLOCK))
+check("PEP 723 implicit refusal: execute() refuses before broker/install",
+      refused15.get("ok") is False
+      and refused15.get("code") == errors.PERMISSION_DENIED
+      and refused15.get("provider_error") == dependencies.IMPLICIT_DEPENDENCIES_NOT_ALLOWED
+      and stub15.calls == [] and prov15.calls == 0,
+      f"-> {refused15}")
+check("PEP 723 implicit refusal: audit records decision='refused'",
+      aud15.events == [(_audit15.DEPENDENCY_INSTALL_IMPLICIT,
+                        {"session_id": None, "decision": "refused",
+                         "language": "python3", "dependency_count": 2})],
+      f"-> {aud15.events}")
+
+svc15_ok, prov15_ok, aud15_ok = _service_with_audit()
+with _StubInstall() as stub15_ok:
+    allowed15 = svc15_ok.execute(
+        providers.ComputationSpec(language="python3", code=VALID_BLOCK),
+        allow_implicit_dependencies=True,
+    )
+check("PEP 723 opt-in: execute(allow_implicit_dependencies=True) installs and runs",
+      allowed15.get("ok") is True and len(stub15_ok.calls) == 2 and prov15_ok.calls == 1,
+      f"-> {allowed15}")
+check("PEP 723 opt-in: surfaces non-empty top-level warnings",
+      isinstance(allowed15.get("warnings"), list)
+      and len(allowed15["warnings"]) == 1
+      and "allow_implicit_dependencies=True" in allowed15["warnings"][0],
+      f"-> {allowed15.get('warnings')}")
+check("PEP 723 opt-in: audit records decision='allowed'",
+      aud15_ok.events == [(_audit15.DEPENDENCY_INSTALL_IMPLICIT,
+                           {"session_id": None, "decision": "allowed",
+                            "language": "python3", "dependency_count": 2})],
+      f"-> {aud15_ok.events}")
+
+check("compact_result preserves non-empty warnings",
+      _srv976.compact_result({
+          "ok": True, "verdict": "OK", "stdout": "", "exit_code": 0,
+          "warnings": allowed15["warnings"],
+      }).get("warnings") == allowed15["warnings"])
+check("compact_result omits warnings when absent",
+      "warnings" not in _srv976.compact_result({
+          "ok": True, "verdict": "OK", "stdout": "", "exit_code": 0,
+      }))
+
+svc15_exp, prov15_exp, aud15_exp = _service_with_audit()
+with _StubInstall() as stub15_exp:
+    explicit15 = svc15_exp.execute(
+        providers.ComputationSpec(language="python3", code=VALID_BLOCK),
+        dependencies=["numpy"],
+    )
+check("PEP 723 + explicit dependencies: merges without allow_implicit_dependencies or warnings",
+      explicit15.get("ok") is True
+      and [c["package"] for c in stub15_exp.calls] == ["requests==2.31.0", "rich", "numpy"]
+      and "warnings" not in explicit15 and aud15_exp.events == [],
+      f"-> warnings={explicit15.get('warnings')} events={aud15_exp.events}")
+
+ssvc15 = _stream_service()[0]
+with _StubInstall() as sstub15:
+    sref15 = _asyncio.run(ssvc15.execute_stream(
+        providers.ComputationSpec(language="python3", code=VALID_BLOCK)))
+check("PEP 723 implicit refusal: execute_stream refuses before install",
+      sref15.get("ok") is False
+      and sref15.get("provider_error") == dependencies.IMPLICIT_DEPENDENCIES_NOT_ALLOWED
+      and sstub15.calls == [], f"-> {sref15}")
+
+sid15 = sessions.start("python3")["session_id"]
+try:
+    _session_service.write_file(sid15, "pep723.py", VALID_BLOCK)
+    with _StubInstall() as stub_sr15:
+        sr_ref15 = _session_service.run_file(sid15, "pep723.py")
+    check("PEP 723 implicit refusal: session_run refuses without opt-in",
+          sr_ref15.get("ok") is False
+          and sr_ref15.get("provider_error") == dependencies.IMPLICIT_DEPENDENCIES_NOT_ALLOWED
+          and stub_sr15.calls == [], f"-> {sr_ref15}")
+    with _StubInstall() as stub_sr15_ok:
+        sr_ok15 = _session_service.run_file(
+            sid15, "pep723.py", allow_implicit_dependencies=True)
+    check("PEP 723 opt-in: session_run installs, runs, and carries warnings",
+          sr_ok15.get("ok") is True and len(stub_sr15_ok.calls) == 2
+          and bool(sr_ok15.get("warnings")), f"-> {sr_ok15}")
+finally:
+    sessions.stop(sid15)
 
 
 # ═══ 6. this module imports nothing network-related ═══════════════════════

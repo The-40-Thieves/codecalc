@@ -247,9 +247,9 @@ def _http_auth(*, oauth_issuer: str | None = None, oauth_audience: str | None = 
 
     if os.environ.get(HTTP_TOKEN_ENV, ""):
         print(
-            f"codecalc serve-http: both {OAUTH_ISSUER_ENV} and {HTTP_TOKEN_ENV} "
+            "codecalc serve-http: both CODECALC_OAUTH_ISSUER and CODECALC_HTTP_TOKEN "
             "are set. The issuer wins — only a JWT that verifies against it is "
-            f"accepted, and the static {HTTP_TOKEN_ENV} value is REJECTED like "
+            "accepted, and the static CODECALC_HTTP_TOKEN value is REJECTED like "
             "any other invalid bearer token. Unset one to silence this warning.",
             file=sys.stderr,
         )
@@ -360,7 +360,16 @@ _max_active_runs = _positive_int_env("CODECALC_MAX_ACTIVE_RUNS", 64)
 _run_supervisor = run_supervisor.RunSupervisor(
     _provider_registry, state_dir=_run_state_dir, max_active_runs=_max_active_runs
 )
-_run_supervisor.recover_orphans()
+
+
+def _recover_on_start() -> list[str]:
+    """Recover runs whose owner died. Called by `main()` when a server is about
+    to run, never on import: `codecalc status`, a test, or any other importer
+    is not a restart and must not touch the journal."""
+    if _run_supervisor is None:
+        return []
+    return _run_supervisor.recover_orphans()
+
 
 # one append-only audit sink for broker decisions and security-relevant
 # side effects (denied capability, refused install, cleanup). Defaults to
@@ -627,6 +636,7 @@ def _notify_resources_changed(ctx: Context) -> None:
     try:
         anyio.from_thread.run(ctx.notify_resources_changed)
     except Exception:
+        # Notification is best-effort; caller session does not depend on client ACK.
         pass
 
 
@@ -636,6 +646,7 @@ def _notify_resource_updated(ctx: Context, uri: str) -> None:
     try:
         anyio.from_thread.run(ctx.notify_resource_updated, uri)
     except Exception:
+        # Notification is best-effort; caller session does not depend on client ACK.
         pass
 
 
@@ -656,6 +667,7 @@ def _sync_progress(ctx: Context):
         try:
             anyio.from_thread.run(ctx.report_progress, float(done), float(total), message)
         except Exception:
+            # Progress reporting is best-effort; do not interrupt computation.
             pass
 
     return _progress
@@ -1260,7 +1272,7 @@ _COMPACT_ALWAYS = ("ok", "verdict", "stdout", "exit_code")
 _COMPACT_DISCLOSURE = (
     "unenforced", "output_error", "provider",
     "stdout_spill", "stderr_spill", "stdout_spill_capped", "stderr_spill_capped",
-    "artifacts_created", "truncated_inline", "dependencies",
+    "artifacts_created", "truncated_inline", "dependencies", "warnings",
     "code", "error", "remedy", "code_inferred",
 )
 
@@ -1388,6 +1400,7 @@ def execute_code(
     compact: Annotated[bool, Field(description="Drop diagnostic fields (timings, workdir, platform) from the result; safety disclosures are always kept, and stderr is kept whenever the run did not succeed — dropped only on a clean successful run (ok=true, exit_code 0, verdict OK)")] = False,
     provider: Annotated[str | None, Field(description="Execution backend id to use (see list_execution_providers); default picks automatically")] = None,
     dependencies: Annotated[list[str] | None, Field(description="Packages to install before running, e.g. ['requests==2.31.0']; merged with any PEP 723 block")] = None,
+    allow_implicit_dependencies: Annotated[bool, Field(description="Opt in to installing packages declared only in a Python PEP 723 '# /// script' block before the sandbox step; default False refuses implicit source-driven installs")] = False,
     ctx: Context = None,
 ) -> dict[str, Any]:
     """Execute `code` in `language` in a sandbox. Use this, not
@@ -1416,16 +1429,18 @@ def execute_code(
       no-seccomp kernel: best-effort symbol shim, disclosed in `unenforced`
       when that's the only guarantee that held. See SECURITY.md.
     - `compact`: never drops `unenforced`, `output_error`,
-      `artifacts_created`, or `dependencies` — if a guarantee you asked for
-      was not applied, or a declared install failed, a compact result still
-      says so.
+      `artifacts_created`, `dependencies`, or `warnings` — if a guarantee you
+      asked for was not applied, or a declared install failed/warned, a compact
+      result still says so.
     - `dependencies`: merged with a PEP 723 `# /// script` block for
       python3, deduped by normalized name with this argument winning; the
-      only source for node. A block ALONE, with no
-      `dependencies` argument, is enough to trigger an install — see
-      SECURITY.md. Installed BEFORE the sandboxed step, through the same
-      confined `install_package` path — never inside the sandbox — and
-      refused (`capability_not_requested`) without installing anything when
+      only source for node. A PEP 723 block ALONE (with no explicit
+      `dependencies` argument) is refused by default unless
+      `allow_implicit_dependencies=True` is passed, and implicit installs
+      emit a `warnings` entry alongside the audit event — see SECURITY.md.
+      Installed BEFORE the sandboxed step, through the same confined
+      `install_package` path — never inside the sandbox — and refused
+      (`capability_not_requested`) without installing anything when
       `no_net=True` or the capability policy denies or strictly limits
       network. Bounded by a fixed install-time budget separate from
       `timeout` (120s aggregate across every dependency;
@@ -1474,12 +1489,15 @@ def execute_code(
         result = _execution_service.execute_session(
             _session_service, session_id, spec, provider_id=provider,
             dependencies=dependencies,
+            allow_implicit_dependencies=allow_implicit_dependencies,
         )
         if result.get("ok"):
             _notify_resources_changed(ctx)
     else:
-        result = _execution_service.execute(spec, provider_id=provider,
-                                            dependencies=dependencies)
+        result = _execution_service.execute(
+            spec, provider_id=provider, dependencies=dependencies,
+            allow_implicit_dependencies=allow_implicit_dependencies,
+        )
     if compact:
         # `ensure_code` BEFORE `compact_result`, not after: `compact_result`
         # builds a fresh dict naming only `_COMPACT_ALWAYS`/
@@ -1685,6 +1703,7 @@ async def install_package(language: Annotated[str, Field(description="Language w
         try:
             await ctx.notify_resources_changed()
         except Exception:
+            # Notification is best-effort; return the execution result regardless.
             pass
     return result
 
@@ -1701,6 +1720,7 @@ async def execute_code_stream(
     no_net: Annotated[bool, Field(description="Block outbound network access for this run; best-effort on platforms without seccomp")] = False,
     provider: Annotated[str | None, Field(description="Execution backend id to use (see list_execution_providers); default picks automatically")] = None,
     dependencies: Annotated[list[str] | None, Field(description="Packages to install before running, e.g. ['requests==2.31.0']; merged with any PEP 723 block")] = None,
+    allow_implicit_dependencies: Annotated[bool, Field(description="Opt in to installing packages declared only in a Python PEP 723 '# /// script' block before the sandbox step; default False refuses implicit source-driven installs")] = False,
     ctx: Context = None,
 ) -> dict[str, Any]:
     """Execute code and STREAM progress + partial output as it runs. Use
@@ -1742,10 +1762,12 @@ async def execute_code_stream(
                 progress=float(value), total=None, message=message
             )
         except Exception:
+            # Progress notification is best-effort; keep streaming stdout/stderr.
             pass
 
     return await _execution_service.execute_stream(
         spec, provider_id=provider, dependencies=dependencies,
+        allow_implicit_dependencies=allow_implicit_dependencies,
         on_progress=report_progress
     )
 
@@ -1873,6 +1895,7 @@ def run_submit(
     no_net: Annotated[bool, Field(description="Block outbound network access for this run; best-effort on platforms without seccomp")] = False,
     provider: Annotated[str | None, Field(description="Execution backend id to use (see list_execution_providers); default picks automatically")] = None,
     dependencies: Annotated[list[str] | None, Field(description="Packages to install before running, e.g. ['requests==2.31.0']; merged with any PEP 723 block")] = None,
+    allow_implicit_dependencies: Annotated[bool, Field(description="Opt in to installing packages declared only in a Python PEP 723 '# /// script' block before the sandbox step; default False refuses implicit source-driven installs")] = False,
 ) -> dict[str, Any]:
     """Submit code for BACKGROUND execution; returns a run_id immediately.
     Use this, not execute_code/execute_code_stream/session_run, when you do
@@ -1934,17 +1957,13 @@ def run_submit(
         )
 
     # Same parse/merge as execute_code's sessionless path, before brokering —
-    # a malformed PEP 723 block is a validation refusal regardless of policy.
-    dep_specs, dep_parse_error, dep_implicit = dependencies_module.resolve(
-        spec.language, spec.code, dependencies)
+    # a malformed or unopted implicit PEP 723 block is refused regardless of policy.
+    dep_specs, dep_parse_error, dep_implicit = execution_service.resolve_and_audit_dependencies(
+        _audit_log, spec.language, spec.code, dependencies,
+        allow_implicit_dependencies=allow_implicit_dependencies,
+    )
     if dep_parse_error is not None:
         return dep_parse_error
-    if dep_specs and dep_implicit:
-        _audit_log.emit(
-            audit_module.DEPENDENCY_INSTALL_IMPLICIT,
-            decision="detected", language=spec.language,
-            dependency_count=len(dep_specs),
-        )
 
     run_spec, decision, rejection = execution_service.broker_run(
         spec, provider_obj, policy=capabilities.policy_from_env(), audit=_audit_log)
@@ -2003,10 +2022,12 @@ def run_submit(
                 # `CodedRunFailure` (the ALREADY-coded failure, verbatim) and
                 # never calls attach_receipt: a receipt claims "this ran",
                 # which this did not.
-                raise run_supervisor.CodedRunFailure({**failure, "dependencies": entries})
+                failed_payload = execution_service.attach_dependency_metadata(
+                    dict(failure), entries, dep_specs, dep_implicit=dep_implicit)
+                raise run_supervisor.CodedRunFailure(failed_payload)
             result = dict(provider_obj.execute(_run_spec))
-            result["dependencies"] = entries
-            return result
+            return execution_service.attach_dependency_metadata(
+                result, entries, dep_specs, dep_implicit=dep_implicit)
 
         runner = _install_then_execute
 
@@ -2025,13 +2046,18 @@ def run_submit(
             "wait for one to finish, then retry",
             active_runs=exc.active, limit=exc.limit,
         )
+    except run_supervisor.RunStateUnavailable as exc:
+        if dep_workdir is not None and os.path.lexists(dep_workdir):
+            executor._rmtree_checked(dep_workdir, dep_workdir_identity)
+        return exc.as_result()
     except Exception:
         # ANY OTHER failure between creating the workdir and a run record
         # actually owning it (LOW, cross-vendor review) leaves nothing else
         # to release it — `start()` raising here means no `_Run` was ever
         # inserted, so neither `_collect()` nor `recover_orphans()` will
-        # ever see this directory.
-        if dep_workdir is not None:
+        # ever see this directory. Unless `start()` got as far as owning it:
+        # then it has released it itself.
+        if dep_workdir is not None and os.path.lexists(dep_workdir):
             executor._rmtree_checked(dep_workdir, dep_workdir_identity)
         raise
     return {
@@ -2215,7 +2241,9 @@ def z3_check(smt2: Annotated[str, Field(description="SMT-LIB2 script to check fo
     """Use z3_check, not symbolic(op="solve"), for satisfiability over
     inequalities, boolean combinations, or several variables at once: sat/
     unsat/unknown plus a model. Example:
-    '(declare-const x Int)(assert (> x 5))(check-sat)'.
+    '(declare-const x Int)(assert (> x 5))(check-sat)'. It takes SMT-LIB2 only
+    (no DIMACS) and limits push counts and nesting. A script gets one
+    (check-sat), with no assumptions or optimization.
 
     `unsat` is graded `solver_proven` — see `grade_basis` for the engine
     version and timeout bound it was decided within. `sat` is graded
@@ -2247,7 +2275,7 @@ def matrix(rows: Annotated[list[list[int | float | str]], Field(description="Row
 @mcp.tool(group="analysis")
 def analyze_complexity(code: Annotated[str, Field(description="Source code snippet to analyze structurally for its asymptotic time complexity")],
                        language: Annotated[str, Field(description="Language `code` is written in; default 'python3'")] = "python3") -> dict[str, Any]:
-    """Estimate the asymptotic (Big-O) time complexity of a code snippet via structural analysis."""
+    """Estimate the asymptotic (Big-O) time complexity of a code snippet via static heuristic structural analysis (unmeasured; use benchmark for empirical runtime measurement)."""
     return complexity.analyze(code, language)
 
 
@@ -2294,8 +2322,8 @@ def compare_execution(snippets: Annotated[dict[str, str], Field(description="Lan
     This tool fans out across every language with no per-language install
     plumbing behind it; use `install_package`/`execute_code(dependencies=...)`
     beforehand instead. A `# /// script` block in a snippet is likewise never
-    installed, but is DISCLOSED, not dropped: a python3 row that carries one
-    gets `dependencies: {"status": "unsupported", "reason": ...}`.
+    installed, but is DISCLOSED (advisory-only), not dropped: a python3 row
+    that carries one gets `dependencies: {"status": "unsupported", "reason": ...}`.
     """
     # Progress not documented in the docstring above — same reasoning as
     # benchmark's own comment just above it: the docstring feeds
@@ -2576,6 +2604,7 @@ def session_run(session_id: Annotated[str, Field(description="Id of the session 
                 stdin: Annotated[str, Field(description="Text piped to the program's standard input; empty means no input")] = "",
                 timeout: Annotated[int, Field(description="Wall-clock seconds before the run is killed")] = 30,
                 dependencies: Annotated[list[str] | None, Field(description="Packages to install before running, e.g. ['requests==2.31.0']")] = None,
+                allow_implicit_dependencies: Annotated[bool, Field(description="Opt in to installing packages declared only in a Python PEP 723 '# /// script' block before the sandbox step; default False refuses implicit source-driven installs")] = False,
                 ctx: Context = None):
     """Run a multi-file program already written into a session workspace
     (via session_write_file). Use this, not
@@ -2615,6 +2644,7 @@ def session_run(session_id: Annotated[str, Field(description="Id of the session 
     result = _session_service.run_file(
         session_id, entry_file, language=language, stdin=stdin, timeout=timeout,
         dependencies=dependencies,
+        allow_implicit_dependencies=allow_implicit_dependencies,
     )
     if result.get("ok"):
         _notify_resources_changed(ctx)
@@ -3042,7 +3072,8 @@ def compare_edge_cases(snippets: Annotated[dict[str, str], Field(description="La
     Default inputs cover empty, zero, negative, and float-precision cases:
     ['', '0', '1', '-1', '10', '100', '0.1\\n0.2']. Returns a per-input
     matrix plus a divergences list where languages disagree on identical
-    input.
+    input. Inputs listed in `inconclusive_inputs` were not fully compared, so
+    divergence_count 0 alone is not agreement.
     """
     return translation.compare_edge_cases(snippets, inputs=inputs)
 
@@ -3087,15 +3118,16 @@ def verify_optimization(original: Annotated[str, Field(description="Baseline pro
 
 @mcp.tool(group="analysis")
 def extract_function(code: Annotated[str, Field(description="Source containing the function to extract, plus its imports and helpers")],
-                     language: Annotated[str, Field(description="Language `code` is written in; python3 gets exact ast extraction, others best-effort block extraction")],
+                     language: Annotated[str, Field(description="Language `code` is written in; python3 gets ast extraction, others best-effort block extraction")],
                      function_name: Annotated[str, Field(description="Name of the function within `code` to extract into a standalone program")],
-                     call: Annotated[str | None, Field(description="Call expression to invoke the extracted function; required for non-python3 languages")] = None,
-                     test_inputs: Annotated[list[str] | None, Field(description="Inputs to run the extracted program with, one run per input")] = None) -> dict[str, Any]:
+                     call: Annotated[str | None, Field(description="Call expression to invoke the extracted function; python3 only, other languages are not run")] = None,
+                     test_inputs: Annotated[list[str] | None, Field(description="Inputs to run the extracted python3 program with, one run per input")] = None) -> dict[str, Any]:
     """Extract a named function (with its imports + referenced helpers) into a
     standalone program and run it in the sandbox.
 
-    python3 gets exact ast extraction; other languages best-effort block
-    extraction (pass `call` to execute non-python). Returns the extracted
+    python3 gets ast extraction (pass `call` to choose the call it runs);
+    other languages best-effort block extraction, not run. `passed` null means
+    no verdict, true that it matched the original. Returns the extracted
     program and per-input runs.
     """
     return optimization.extract_function(code, language, function_name,
@@ -3256,7 +3288,6 @@ def _doctor(as_json: bool = False, deep: bool = False) -> int:
     is the MCP transport, so anything printed during a normal run corrupts the
     protocol stream. This path never starts the server.
     """
-    import json
     import shutil
     import sys
 
@@ -3478,8 +3509,6 @@ def _status(as_json: bool = False) -> int:
     this path never starts the MCP server, so nothing is corrupting the
     stdio transport.
     """
-    import json
-
     rep = ops.status_report()
     if as_json:
         print(json.dumps(rep, indent=2, sort_keys=True))
@@ -3702,8 +3731,8 @@ def main() -> None:
         if not loopback and not os.environ.get(HTTP_TOKEN_ENV) and not oauth_issuer_effective:
             print(
                 f"codecalc serve-http: refusing to bind {host}: it is not a "
-                f"loopback address and neither {HTTP_TOKEN_ENV} nor "
-                f"{OAUTH_ISSUER_ENV}/--oauth-issuer is set. An unauthenticated "
+                "loopback address and neither CODECALC_HTTP_TOKEN nor "
+                "CODECALC_OAUTH_ISSUER/--oauth-issuer is set. An unauthenticated "
                 "bind on a routable interface would expose every execution "
                 "tool to that network. Configure one and restart, or bind "
                 "127.0.0.1.",
@@ -3731,7 +3760,7 @@ def main() -> None:
         transport_security = TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=[f"{host_for_header}:*"],
-            allowed_origins=[f"http://{host_for_header}:*"],
+            allowed_origins=[f"http://{host_for_header}:*"],  # NOSONAR -- loopback-only bind validated above
         )
         # Reassigning `mcp.settings.auth`/`mcp._token_verifier` ONLY happens
         # in this `if`, and ONLY when an issuer is actually configured. The
@@ -3759,14 +3788,20 @@ def main() -> None:
                 )
                 _apply_oauth_auth(mcp, auth_kwargs)
             except (ValueError, OSError, RuntimeError) as exc:
+                hint = (
+                    " -- --oauth-issuer must use https:// for non-loopback hosts"
+                    if isinstance(exc, ValueError) and "https://" in str(exc)
+                    else ""
+                )
                 print(
-                    f"codecalc serve-http: could not configure OAuth against "
-                    f"{oauth_issuer_effective!r}: {exc}. Refusing to start — a "
+                    f"codecalc serve-http: could not configure OAuth against the configured issuer "
+                    f"({type(exc).__name__}{hint}). Refusing to start — a "
                     "server no token could ever pass is worse than one that "
                     "fails at the command line.",
                     file=sys.stderr,
                 )
                 raise SystemExit(2) from exc
+        _recover_on_start()
         mcp.run(
             transport="streamable-http",
             host=host,
@@ -3776,6 +3811,7 @@ def main() -> None:
             transport_security=transport_security,
         )
         return
+    _recover_on_start()
     mcp.run(transport="stdio")
 
 

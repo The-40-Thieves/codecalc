@@ -35,8 +35,10 @@ and exit 0.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -45,6 +47,20 @@ LLMS_TXT = REPO / "llms.txt"
 #: docstring — so this path only ever exists as a gitignored scratch file or
 #: inside a CI runner's ephemeral workspace.
 OUTPUT = REPO / "llms-full.txt"
+
+
+def _safe_cli_path(raw: Path) -> Path:
+    if "\x00" in str(raw):
+        raise SystemExit(f"build_llms_full: invalid path containing NUL byte: {raw!r}")
+    resolved = raw.resolve(strict=False)
+    roots = [REPO.resolve(), Path.cwd().resolve(), Path(tempfile.gettempdir()).resolve()]
+    if os.name != "nt":
+        roots.append((Path("/") / "tmp").resolve())
+    if runner_temp := os.environ.get("RUNNER_TEMP"):
+        roots.append(Path(runner_temp).resolve())
+    if not any(resolved.is_relative_to(r) for r in roots):
+        raise SystemExit(f"build_llms_full: refusing output path outside allowed roots: {resolved}")
+    return resolved
 
 #: `[title](url)` markdown links, one per file list entry. `re.M` is not
 #: needed — a link never spans a newline in llms.txt's own format.
@@ -121,10 +137,11 @@ def main() -> int:
     if len(text) < 1000:
         raise SystemExit(f"build_llms_full: produced only {len(text)} bytes — "
                           "too small to be the real doc set, refusing to write it")
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(text, encoding="utf-8")
+    out_path = _safe_cli_path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(text, encoding="utf-8")
     n_files = len(extract_entries(LLMS_TXT.read_text(encoding="utf-8")))
-    print(f"wrote {args.output} ({len(text)} bytes from {n_files} files)")
+    print(f"wrote {out_path} ({len(text)} bytes from {n_files} files)")
     return 0
 
 

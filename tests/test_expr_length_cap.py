@@ -88,8 +88,9 @@ for _label, _thunk in _CASES:
 
 # The floor is only meaningful if the cap's message is actually distinct from the
 # backstop's — assert the two mechanisms cannot be confused.
+_stack_msg = "Stack overflow (used 8144 kB) during compilation"
 check("the cap message and the stack-overflow backstop are distinguishable",
-      "too long" not in "Stack overflow (used 8144 kB) during compilation"
+      "too long" not in _stack_msg
       and errors._from_message("Stack overflow during compilation") == errors.RESOURCE_EXHAUSTED)
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else

@@ -113,7 +113,9 @@ def retry_run(args: list[str]) -> None:
                       f"exit {exc.returncode}); retrying in {wait}s")
                 time.sleep(wait)
     print(f"::error::{args[0]} failed after {ATTEMPTS} attempts")
-    raise last_exc
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"{args[0]} failed after {ATTEMPTS} attempts")
 
 
 def main() -> int:

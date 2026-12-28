@@ -1108,6 +1108,10 @@ check("...and the published schema accepts a null version",
 # degrades to regex-fallback rather than after.
 
 _gc = rep["grammar_cache"]
+check("doctor remedies includes strict-isolation hint when strict runtime is unavailable",
+      rep["strict_runtime"]["available"]
+      or any("rlimits only" in r and "CODECALC_STRICT_URL" in r for r in rep["remedies"]),
+      f"-> {rep['remedies']}")
 check("doctor reports the grammar cache", isinstance(_gc, dict),
       f"-> {_gc!r}"[:80])
 for _k in ("extra_installed", "cached", "path", "grammars", "detail"):
@@ -1126,15 +1130,17 @@ check("cached is derived from a grammar COUNT, not directory existence",
 # An empty-but-present cache directory must read as COLD.
 _empty = pathlib.Path(_d) / "empty-grammar-cache"
 _empty.mkdir(exist_ok=True)
-_saved_have = doctor.optional.have
 try:
-    import tree_sitter_language_pack as _tslp
-    _saved_cd = _tslp.cache_dir
-    _tslp.cache_dir = lambda: str(_empty)
+    import tree_sitter_language_pack as _tslp  # noqa: F401
+
+    from codecalc import prefetch as _prefetch
+
+    _saved_cd = _prefetch._resolve_cache_dir
+    _prefetch._resolve_cache_dir = lambda: str(_empty)
     try:
         _cold = doctor._grammar_cache()
     finally:
-        _tslp.cache_dir = _saved_cd
+        _prefetch._resolve_cache_dir = _saved_cd
     check("an EMPTY cache directory reports cold, not warm",
           _cold["cached"] is False and _cold["grammars"] == 0,
           f"-> {_cold['cached']} / {_cold['grammars']}")

@@ -39,6 +39,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+from _helpers import run_state_dir
 from _mcp_client import data, over_stdio
 from jsonschema import Draft202012Validator
 
@@ -251,7 +252,6 @@ _EOL_BYTES = 2 if sys.platform.startswith("win") else 1
 _EXPECTED_BYTES = 200000 + _EOL_BYTES
 
 _saved4 = executor._rust
-_byte_cases = []
 _rust_trunc = executor.execute("python3", _BIG, max_output_kb=1)
 executor._rust = None
 try:
@@ -576,7 +576,6 @@ asyncio.run(main())
 # no verdict, no backend, no error. A stamped response the schema rejects is a
 # document the product fails, which is the exact defect this suite exists to
 # catch. The run lifecycle shape closes it.
-import tempfile as _tempfile
 import time as _time
 
 from codecalc import providers as _providers
@@ -585,7 +584,7 @@ from codecalc import run_supervisor as _run_supervisor_mod
 _run_reg = _providers.ProviderRegistry(default_provider_id="local")
 _run_reg.register(_providers.LocalExecutionProvider())
 _old_sup = server._run_supervisor
-with _tempfile.TemporaryDirectory(prefix="codecalc-contract-run-") as _run_root:
+with run_state_dir("codecalc-contract-run-") as _run_root:
     server._run_supervisor = _run_supervisor_mod.RunSupervisor(
         _run_reg, state_dir=pathlib.Path(_run_root))
     try:
@@ -947,6 +946,28 @@ for _tlabel in ("rust", "python"):
               f"-> {errors_for(_forged_nonempty)[:2]}")
     finally:
         executor._rust = _saved_trace
+
+_warn_envelope = {
+    "ok": True, "contract_version": contract.CONTRACT_VERSION,
+    "language": "python3", "phase": "run", "backend": "python",
+    "platform": sys.platform, "stdout": "", "stderr": "",
+    "exit_code": 0, "timed_out": False, "verdict": "OK",
+    "output_truncated": False, "output_error": None,
+    "stdout_bytes": 0, "stderr_bytes": 0,
+    "duration_ms": 0, "compile_ms": 0, "total_ms": 0, "cpu_ms": 0,
+    "peak_memory_kb": None, "unenforced": ["strict_profile_not_requested"],
+    "workdir": "",
+    "warnings": ["implicit PEP 723 dependencies installed before sandbox step"],
+}
+check("envelope with warnings validates against result-v1 schema",
+      not errors_for(_warn_envelope), f"-> {errors_for(_warn_envelope)[:2]}")
+_warn_compact = {
+    "ok": True, "contract_version": contract.CONTRACT_VERSION,
+    "verdict": "OK", "stdout": "", "exit_code": 0,
+    "warnings": ["implicit PEP 723 dependencies installed before sandbox step"],
+}
+check("compact_result with warnings validates against result-v1 schema",
+      not errors_for(_warn_compact), f"-> {errors_for(_warn_compact)[:2]}")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else

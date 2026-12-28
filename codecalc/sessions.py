@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import errno
 import json
 import mimetypes
 import os
@@ -244,6 +245,10 @@ _LOCK_FILE_NAME = ".codecalc-session-lock"
 #: ever creates the scratch directory at all.
 _RUNNER_SCRATCH_DIRNAME = registry.RUN_SCRATCH_DIRNAME
 
+#: Internal scratch temp directory created by `_worker_env()` for worker temp
+#: files; excluded alongside `_SPILL_DIRNAME` and `_RUNNER_SCRATCH_DIRNAME`.
+_TMP_DIRNAME = ".tmp"
+
 
 #: A Windows 8.3 "short name" always carries a literal `~` immediately
 #: followed by a digit (`CODECA~1`, `LOCKFI~2.TXT`) — the generated
@@ -388,7 +393,9 @@ def _is_runner_internal(rel_parts: tuple[str, ...]) -> bool:
     """
     if not rel_parts:
         return False
-    if _normalized_component_matches(rel_parts[0], _SPILL_DIRNAME, _RUNNER_SCRATCH_DIRNAME):
+    if _normalized_component_matches(
+        rel_parts[0], _SPILL_DIRNAME, _RUNNER_SCRATCH_DIRNAME, _TMP_DIRNAME,
+    ):
         return True
     if (any(part.casefold() == "__pycache__" for part in rel_parts)
             or rel_parts[-1].casefold().endswith(".pyc")):
@@ -527,8 +534,13 @@ def _global_disk_usage() -> int:
         return 0
     total = 0
     for entry in root.iterdir():
-        if entry.is_dir():
-            total += sum(st.st_size for _, st in _iter_regular_files(entry))
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            continue
+        total += sum(fst.st_size for _, fst in _iter_regular_files(entry))
     return total
 
 
@@ -1138,6 +1150,7 @@ def _write_lock_file(d: Path) -> None:
     try:
         _write_nofollow(d / _LOCK_FILE_NAME, str(os.getpid()))
     except OSError:
+        # Lockfile write is best-effort; liveness still falls back to worker tracking.
         pass
 
 
@@ -1157,6 +1170,7 @@ def _remove_lock_file(session_id: str) -> None:
         d = _session_dir(session_id)
         (d / _LOCK_FILE_NAME).unlink(missing_ok=True)
     except (OSError, ValueError):
+        # Lockfile removal on teardown/reap is best-effort if the workspace is already gone.
         pass
 
 
@@ -1360,6 +1374,7 @@ def _write_expired_marker(session_id: str) -> None:
             f"reaped {time.time():.3f} (idle-expiry, {IDLE_TTL_ENV})\n",
             encoding="utf-8")
     except (OSError, ValueError):
+        # Expired marker write is best-effort; eviction still falls back to timestamp checks.
         pass
 
 
@@ -1652,7 +1667,15 @@ def list_sessions() -> dict:
         # workspace set aside for the moment between the two swap renames).
         if d.name == _SNAPSHOT_DIRNAME or d.name.startswith(_RESTORE_TMP_PREFIX):
             continue
-        if d.is_dir() and not any(s["session_id"] == d.name for s in out):
+        try:
+            st = d.lstat()
+        except OSError:
+            continue
+        if (
+            not stat.S_ISLNK(st.st_mode)
+            and stat.S_ISDIR(st.st_mode)
+            and not any(s["session_id"] == d.name for s in out)
+        ):
             out.append({"session_id": d.name, "language": "?", "stateful": False,
                         "workdir": str(d), "alive": False})
     return {"ok": True, "sessions": out}
@@ -1798,42 +1821,43 @@ def snapshot_save(session_id: str, *, label: str | None = None) -> dict:
     # checks in the same order `write_file` gets — rather than the total
     # snapshot cap above being the only thing standing between a save and a
     # full disk.
-    refusal = _disk_quota_refusal(session_id, raw_bytes)
-    if refusal is not None:
-        return refusal
-    snap_dir = _snapshot_session_dir(session_id)
-    existing = sorted(snap_dir.glob("*.json")) if snap_dir.is_dir() else []
-    max_count = _max_snapshots_per_session()
-    if len(existing) >= max_count:
-        return errors.error_result(
-            errors.RESOURCE_EXHAUSTED,
-            f"session '{session_id}' already has {len(existing)} snapshot(s), "
-            f"at the {max_count}-snapshot cap ({MAX_SNAPSHOTS_PER_SESSION_ENV})",
-            remedy=("delete an old snapshot first (session_snapshot "
-                    f"action=\"delete\"), or raise {MAX_SNAPSHOTS_PER_SESSION_ENV}"),
-            snapshot_count=len(existing), max_snapshots=max_count)
-    snap_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_id = uuid.uuid4().hex
-    tar_path, meta_path = _snapshot_paths(session_id, snapshot_id)
-    tmp_path = tar_path.with_suffix(tar_path.suffix + ".tmp")
-    try:
-        with tarfile.open(tmp_path, "w:gz") as tf:
-            for p, _st in to_archive:
-                tf.add(p, arcname=p.relative_to(d).as_posix(), recursive=False)
-        tmp_path.replace(tar_path)
-    except OSError as exc:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        return errors.error_result(errors.INTERNAL, f"failed to write snapshot: {exc}")
-    actual_bytes = tar_path.stat().st_size
-    created_at = _utcnow_iso()
     language = _session_language(session_id)
-    meta = {
-        "snapshot_id": snapshot_id, "session_id": session_id, "label": label,
-        "created_at": created_at, "bytes": actual_bytes, "files": len(to_archive),
-        "raw_bytes": raw_bytes, "language": language,
-    }
-    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with _disk_lock:
+        refusal = _disk_quota_refusal(session_id, raw_bytes)
+        if refusal is not None:
+            return refusal
+        snap_dir = _snapshot_session_dir(session_id)
+        existing = sorted(snap_dir.glob("*.json")) if snap_dir.is_dir() else []
+        max_count = _max_snapshots_per_session()
+        if len(existing) >= max_count:
+            return errors.error_result(
+                errors.RESOURCE_EXHAUSTED,
+                f"session '{session_id}' already has {len(existing)} snapshot(s), "
+                f"at the {max_count}-snapshot cap ({MAX_SNAPSHOTS_PER_SESSION_ENV})",
+                remedy=("delete an old snapshot first (session_snapshot "
+                        f"action=\"delete\"), or raise {MAX_SNAPSHOTS_PER_SESSION_ENV}"),
+                snapshot_count=len(existing), max_snapshots=max_count)
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        snapshot_id = uuid.uuid4().hex
+        tar_path, meta_path = _snapshot_paths(session_id, snapshot_id)
+        tmp_path = tar_path.with_suffix(tar_path.suffix + ".tmp")
+        try:
+            with tarfile.open(tmp_path, "w:gz") as tf:
+                for p, _st in to_archive:
+                    tf.add(p, arcname=p.relative_to(d).as_posix(), recursive=False)
+            tmp_path.replace(tar_path)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            return errors.error_result(errors.INTERNAL, f"failed to write snapshot: {exc}")
+        actual_bytes = tar_path.stat().st_size
+        created_at = _utcnow_iso()
+        meta = {
+            "snapshot_id": snapshot_id, "session_id": session_id, "label": label,
+            "created_at": created_at, "bytes": actual_bytes, "files": len(to_archive),
+            "raw_bytes": raw_bytes, "language": language,
+        }
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
     result = {"ok": True, "action": "save", "session_id": session_id,
               "snapshot_id": snapshot_id, "bytes": actual_bytes,
               "files": len(to_archive), "created_at": created_at, "label": label}
@@ -2351,26 +2375,25 @@ def _snapshot_restore_new(origin_session_id: str, tar_path: Path, plan: dict,
     where the SNAPSHOT lives; the new session gets its own fresh id and
     directory.
     """
-    # Checked against a session that does not exist yet: `_session_dir_
-    # size` (inside `_disk_quota_refusal`) reports 0 bytes for a directory
-    # that has not been created — exactly right here, since nothing exists
-    # at the eventual path until the rename below succeeds, and this way a
-    # refusal costs nothing (no temp directory created only to be deleted).
-    refusal = _disk_quota_refusal(origin_session_id, plan["total_bytes"])
-    if refusal is not None:
-        return refusal
-    materialized = _materialize_tar_plan(tar_path, plan, SESSION_ROOT)
-    if isinstance(materialized, dict):
-        return materialized
-    temp_dir = materialized
+    # Checked against a 0-byte baseline for the NEW session rather than
+    # `origin_session_id`'s existing workspace (GH #399), under `_disk_lock`
+    # across check + materialization + rename commit (GH #400).
     new_id = f"{language}-{uuid.uuid4().hex[:8]}"
     final_dir = SESSION_ROOT / new_id
-    try:
-        temp_dir.rename(final_dir)
-    except OSError as exc:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        return errors.error_result(
-            errors.INTERNAL, f"could not finalize the restored workspace: {exc}")
+    with _disk_lock:
+        refusal = _disk_quota_refusal(new_id, plan["total_bytes"], total_bytes=0)
+        if refusal is not None:
+            return refusal
+        materialized = _materialize_tar_plan(tar_path, plan, SESSION_ROOT)
+        if isinstance(materialized, dict):
+            return materialized
+        temp_dir = materialized
+        try:
+            temp_dir.rename(final_dir)
+        except OSError as exc:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return errors.error_result(
+                errors.INTERNAL, f"could not finalize the restored workspace: {exc}")
     with _lock:
         _SESSION_DIR_IDENTITY[new_id] = executor._dir_identity(final_dir)
     return _finish_restored_session(new_id, final_dir, language, plan, replaced=False)
@@ -2413,54 +2436,62 @@ def _snapshot_restore_replace(session_id: str, tar_path: Path, plan: dict,
             f"session '{session_id}' workspace identity could not be "
             "verified — refusing to replace it",
             remedy="use a session this server process started")
-    refusal = _disk_quota_refusal(session_id, plan["total_bytes"])
-    if refusal is not None:
-        return refusal
-    materialized = _materialize_tar_plan(tar_path, plan, SESSION_ROOT)
-    if isinstance(materialized, dict):
-        return materialized
-    temp_dir = materialized
-    # Re-checked immediately before the swap, not just at the top of this
-    # function: extraction just did real (bounded, but non-zero) work, and
-    # this is the LAST point before `d` itself is touched at all — the
-    # identity guarantee this whole path exists for is only as strong as
-    # the final check before the write it protects.
-    with _lock:
-        created_now = _SESSION_DIR_IDENTITY.get(session_id)
-    if created_now is None or executor._dir_identity(d) != created_now:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        return errors.error_result(
-            errors.PERMISSION_DENIED,
-            f"session '{session_id}' workspace identity changed during "
-            "restore — refusing to replace it",
-            remedy="use a session this server process started")
-    with _lock:
-        w = _workers.pop(session_id, None)
-        _LAST_ACTIVITY.pop(session_id, None)
-        _discard_expired_locked(session_id)
-    if w is not None:
-        w.close()
-        _remove_lock_file(session_id)
-    old_aside = d.with_name(f"{_RESTORE_TMP_PREFIX}old-{uuid.uuid4().hex}")
-    try:
-        d.rename(old_aside)
-    except OSError as exc:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        return errors.error_result(
-            errors.INTERNAL, f"could not set aside the existing workspace: {exc}")
-    try:
-        temp_dir.rename(d)
-    except OSError as exc:
-        # The one case where a failure must not leave the caller with
-        # NEITHER workspace: put the original back before giving up.
-        with contextlib.suppress(OSError):
-            old_aside.rename(d)
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        return errors.error_result(
-            errors.INTERNAL, f"could not finalize the restored workspace: {exc}")
-    shutil.rmtree(old_aside, ignore_errors=True)
-    with _lock:
-        _SESSION_DIR_IDENTITY[session_id] = executor._dir_identity(d)
+    with _disk_lock:
+        # The existing workspace will be deleted when replaced, so quota checks
+        # must evaluate the replacement size (`plan["total_bytes"]`) against the
+        # per-session cap and the net delta (`plan["total_bytes"] - current_bytes`)
+        # against the global cap (GH #399), under `_disk_lock` across check +
+        # swap commit (GH #400).
+        current_bytes = _session_dir_size(session_id)
+        net_delta = plan["total_bytes"] - current_bytes
+        refusal = _disk_quota_refusal(session_id, net_delta, total_bytes=current_bytes)
+        if refusal is not None:
+            return refusal
+        materialized = _materialize_tar_plan(tar_path, plan, SESSION_ROOT)
+        if isinstance(materialized, dict):
+            return materialized
+        temp_dir = materialized
+        # Re-checked immediately before the swap, not just at the top of this
+        # function: extraction just did real (bounded, but non-zero) work, and
+        # this is the LAST point before `d` itself is touched at all — the
+        # identity guarantee this whole path exists for is only as strong as
+        # the final check before the write it protects.
+        with _lock:
+            created_now = _SESSION_DIR_IDENTITY.get(session_id)
+        if created_now is None or executor._dir_identity(d) != created_now:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return errors.error_result(
+                errors.PERMISSION_DENIED,
+                f"session '{session_id}' workspace identity changed during "
+                "restore — refusing to replace it",
+                remedy="use a session this server process started")
+        with _lock:
+            w = _workers.pop(session_id, None)
+            _LAST_ACTIVITY.pop(session_id, None)
+            _discard_expired_locked(session_id)
+        if w is not None:
+            w.close()
+            _remove_lock_file(session_id)
+        old_aside = d.with_name(f"{_RESTORE_TMP_PREFIX}old-{uuid.uuid4().hex}")
+        try:
+            d.rename(old_aside)
+        except OSError as exc:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return errors.error_result(
+                errors.INTERNAL, f"could not set aside the existing workspace: {exc}")
+        try:
+            temp_dir.rename(d)
+        except OSError as exc:
+            # The one case where a failure must not leave the caller with
+            # NEITHER workspace: put the original back before giving up.
+            with contextlib.suppress(OSError):
+                old_aside.rename(d)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return errors.error_result(
+                errors.INTERNAL, f"could not finalize the restored workspace: {exc}")
+        shutil.rmtree(old_aside, ignore_errors=True)
+        with _lock:
+            _SESSION_DIR_IDENTITY[session_id] = executor._dir_identity(d)
     return _finish_restored_session(session_id, d, language, plan, replaced=True)
 
 
@@ -2694,8 +2725,17 @@ def _prune_spill(d: Path) -> None:
     workspace.
     """
     spill = _jail(d, _SPILL_DIRNAME)
-    files = sorted(spill.glob("*.bin"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for stale in files[_SPILL_RETENTION:]:
+    entries: list[tuple[float, Path]] = []
+    for p in spill.glob("*.bin"):
+        try:
+            st = p.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            continue
+        entries.append((st.st_mtime, p))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    for _, stale in entries[_SPILL_RETENTION:]:
         stale.unlink(missing_ok=True)
 
 
@@ -2851,8 +2891,19 @@ def write_file(session_id: str, path: str, content: str) -> dict:
         refusal = _write_guard(session_id, d, len(data), net_bytes, is_new_file=is_new)
         if refusal is not None:
             return refusal
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _write_nofollow(target, content)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _write_nofollow(target, content)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return errors.error_result(
+                    errors.PERMISSION_DENIED,
+                    f"refusing to follow symlink while writing {path!r}",
+                )
+            return errors.error_result(
+                errors.INTERNAL,
+                f"failed to write {path!r}: {exc}",
+            )
     # `.as_posix()` for the same protocol-path reason as artifacts(): the
     # returned path is a caller-facing identity that must read back the same
     # on Windows, where `str(relative_to)` would emit backslashes for a nested
@@ -2998,9 +3049,12 @@ def resource_read(session_id: str, path: str,
     Image files are served as image/png|jpeg|gif|webp so MCP clients render
     them inline; everything else as application/octet-stream.
     """
-    d = _session_dir(session_id)
-    _reap_then_note(session_id)  # F4: reap an expired worker, never revive it
-    target = _jail(d, path)
+    try:
+        d = _session_dir(session_id)
+        _reap_then_note(session_id)  # F4: reap an expired worker, never revive it
+        target = _jail(d, path)
+    except ValueError:
+        return None
     data = _read_nofollow(target, max_bytes)
     if data is None:
         return None
@@ -3663,6 +3717,7 @@ class Worker:
                 if len(self._stderr_log) > 200:
                     self._stderr_log.pop(0)
         except Exception:
+            # Pipe closes on worker exit; stop draining stderr silently.
             pass
 
     def _drain_stdout(self):
@@ -3673,6 +3728,7 @@ class Worker:
             for _ in self.proc.stdout:
                 pass
         except Exception:
+            # Pipe closes on worker exit; stop draining stdout silently.
             pass
 
     def stderr_tail(self, n: int = 5) -> str:
@@ -3768,37 +3824,6 @@ class Worker:
             if stream is not None:
                 with contextlib.suppress(Exception):
                     stream.close()
-
-
-_WORKER_BOOTSTRAP = r'''
-import sys, json, io, traceback, contextlib
-
-ns = {"__name__": "__main__", "__builtins__": __builtins__}
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        req = json.loads(line)
-    except Exception:
-        continue
-    code, stdin_data = req.get("code", ""), req.get("stdin", "")
-    out_buf, err_buf = io.StringIO(), io.StringIO()
-    prev_stdin, prev_out, prev_err = sys.stdin, sys.stdout, sys.stderr
-    try:
-        sys.stdin = io.StringIO(stdin_data)
-        sys.stdout, sys.stderr = out_buf, err_buf
-        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-            exec(compile(code, "<session>", "exec"), ns)
-        ok, err = True, ""
-    except BaseException:
-        ok, err = False, traceback.format_exc()
-    finally:
-        sys.stdin, sys.stdout, sys.stderr = prev_stdin, prev_out, prev_err
-    print(json.dumps({"ok": ok, "stdout": out_buf.getvalue(),
-                      "stderr": err_buf.getvalue() or err,
-                      "exit_code": 0 if ok else 1}), flush=True)
-'''
 
 
 #: Test seam: force the file-backed protocol channel on a platform that would
@@ -3971,7 +3996,7 @@ def _worker_env(workdir: Path) -> dict:
     calling `tempfile.mkstemp()` gets EACCES, because /tmp is not granted.
     """
     env = executor._env()
-    tmp = workdir / ".tmp"
+    tmp = workdir / _TMP_DIRNAME
     with contextlib.suppress(OSError):
         tmp.mkdir(parents=True, exist_ok=True)
     for key in ("TMPDIR", "TEMP", "TMP"):

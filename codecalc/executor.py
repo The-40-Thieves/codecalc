@@ -204,6 +204,10 @@ def _env(pythonpath: str | None = None, extra: dict[str, str] | None = None) -> 
         env = {k: v for k, v in os.environ.items() if k in _ENV_ALLOWLIST}
     env["PATH"] = registry.runtime_path()
     env["PYTHONUNBUFFERED"] = "1"
+    # Force UTF-8 stdio on Python subprocesses (Windows console code pages
+    # otherwise crash on non-ASCII writes via UnicodeEncodeError; THE-1012).
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     if pythonpath is not None:
         env["PYTHONPATH"] = pythonpath
     if extra:
@@ -302,6 +306,7 @@ def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0):
             resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         except (ValueError, OSError):
+            # Best-effort sandbox hardening; platform/parent rlimits may disallow setting caps.
             pass
 
     return _apply
@@ -335,6 +340,7 @@ def session_worker_limits():
             resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         except (ValueError, OSError):
+            # Best-effort session worker hardening; outer sandbox limits still apply.
             pass
 
     return _apply
@@ -376,6 +382,7 @@ def _kill_group(proc: subprocess.Popen) -> None:
             except subprocess.TimeoutExpired:
                 pass
         except (ProcessLookupError, PermissionError, OSError):
+            # Group may already have exited; fall through to unconditional SIGKILL below.
             pass
     if IS_WINDOWS:
         # /T kills the tree, /F forces it. Spawned with CREATE_NEW_PROCESS_GROUP
@@ -384,10 +391,12 @@ def _kill_group(proc: subprocess.Popen) -> None:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
+            # Fall back to direct proc.kill() below if taskkill fails or times out.
             pass
         try:
             proc.kill()
         except Exception:
+            # Process already terminated.
             pass
         return
     try:
@@ -396,6 +405,7 @@ def _kill_group(proc: subprocess.Popen) -> None:
         try:
             proc.kill()
         except Exception:
+            # Process already terminated.
             pass
 
 
@@ -434,11 +444,13 @@ def _reap_group(proc: subprocess.Popen) -> None:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
+            # Tree reap after exit is best-effort; child already terminated.
             pass
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
+        # Empty process group raises ProcessLookupError once already reaped.
         pass
 
 
@@ -561,11 +573,13 @@ def _feed_stdin(proc: subprocess.Popen, data: bytes) -> None:
         if data:
             proc.stdin.write(data)
     except (BrokenPipeError, OSError, ValueError):
+        # Child exited or closed stdin early; close write end in finally.
         pass
     finally:
         try:
             proc.stdin.close()
         except (OSError, ValueError):
+            # Stream already closed on early exit.
             pass
 
 
@@ -842,6 +856,12 @@ def _capped_streams(cap: int, out: bytes, err: bytes) -> tuple[str, str, bool]:
             truncated)
 
 
+def _over_cap(cap: int, seen: tuple[int | None, int | None]) -> bool:
+    """Whether the two streams' byte counts are over the combined cap. A count
+    that is None was not measured and proves nothing."""
+    return sum(count or 0 for count in seen) > cap
+
+
 def _fallback_verdict(rc: int, timed_out: bool, truncated: bool) -> str:
     """Same classification the Rust executor applies, in the same order.
 
@@ -932,6 +952,27 @@ _NO_RLIMITS_AT_ALL = "the Python fallback applies no {} ceiling on Windows"
 _MACOS_AS_IGNORED = (
     "max_memory_mb: setrlimit(RLIMIT_AS) is accepted and then ignored on macOS")
 
+STRICT_PROFILE_NOT_REQUESTED = "strict_profile_not_requested"
+
+
+def _strict_profile_requested() -> bool:
+    """Whether a strict OS-level isolation profile is active locally."""
+    return IS_WINDOWS and os.environ.get("CODECALC_WIN_APPCONTAINER", "") in {
+        "1", "true", "True",
+    }
+
+
+def _ensure_strict_profile_disclosure(result: dict) -> dict:
+    """Append `strict_profile_not_requested` on non-strict local envelopes."""
+    if not _strict_profile_requested() and "verdict" in result:
+        unenforced = result.get("unenforced")
+        if not isinstance(unenforced, list):
+            unenforced = []
+            result["unenforced"] = unenforced
+        if STRICT_PROFILE_NOT_REQUESTED not in unenforced:
+            unenforced.append(STRICT_PROFILE_NOT_REQUESTED)
+    return result
+
 
 def _unmeasured(max_memory_mb: int = 0, max_cpu: int = 0) -> list[str]:
     """`unenforced` entries for the pure-Python fallback, for THIS process.
@@ -962,6 +1003,7 @@ def _unmeasured(max_memory_mb: int = 0, max_cpu: int = 0) -> list[str]:
             out.append("max_cpu: " + _NO_RLIMITS_AT_ALL.format("CPU"))
     elif sys.platform == "darwin" and max_memory_mb > 0:
         out.append(_MACOS_AS_IGNORED)
+    out.append(STRICT_PROFILE_NOT_REQUESTED)
     return out
 
 
@@ -1436,6 +1478,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                                                    workdir, started, no_net)
             if to:
                 _, timeout_err, timeout_cut = _capped_streams(cap, b"", err)
+                timeout_cut = timeout_cut or _over_cap(cap, compile_seen)
                 return _fallback_compile_failure(
                     name, stdout="", stderr=timeout_err, exit_code=None,
                     timed_out=True, truncated=timeout_cut,
@@ -1497,6 +1540,9 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
         # the combined cap once, to the finished buffers, and decides the
         # truncation flag and the markers.
         run_out, run_err, truncated = _capped_streams(cap, out, err)
+        # A timeout hands back none of the output, so only the counts can say
+        # that it was over the cap. The Rust backend reports that cut too.
+        truncated = truncated or (to and _over_cap(cap, run_seen))
         # The documented return shape is the SAME on both backends. It was not:
         # this path omitted verdict, cpu_ms, peak_memory_kb, output_truncated,
         # unenforced, total_ms, compile_ms and platform — eight fields, one of
@@ -1652,6 +1698,7 @@ def _probe_no_net_kernel_enforcement(*, timeout: float = 15,
         try:
             proc.communicate(timeout=drain_timeout)
         except subprocess.TimeoutExpired:
+            # Grandchild may hold pipe fd open; treat probe as unsuccessful.
             pass
         return False
     if proc.returncode != 0:
@@ -1923,7 +1970,7 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                 # popped unconditionally (a no-op on an old binary, which
                 # never set it), whether or not the compat branch fired.
                 result.pop("spawn_error", None)
-                return result
+                return _ensure_strict_profile_disclosure(result)
             return {"ok": False, "error": f"executor produced invalid output: {err[:200]!r}"}
         except Exception as exc:
             return {"ok": False, "error": f"executor failed: {exc}"}
@@ -2062,7 +2109,7 @@ async def execute_stream(spec, on_progress=None) -> dict:
         # was the one tool surface (`execute_code_stream`) still handing
         # the key to a caller. Never part of the published envelope.
         result.pop("spawn_error", None)
-        return contract.stamp(result)
+        return contract.stamp(_ensure_strict_profile_disclosure(result))
     except Exception as exc:
         return contract.stamp({"ok": False, "error": f"stream failed: {exc}"})
     finally:
@@ -2149,6 +2196,7 @@ def probe() -> dict:
             if isinstance(data, dict):
                 return data
         except Exception:
+            # Native probe failed or unavailable; fall through to Python runtime probe.
             pass
     # Python fallback: check the primary command of each language
     out = {}
@@ -2171,9 +2219,12 @@ def probe() -> dict:
             out[name] = (shutil.which(tool, path=sandbox_path) is not None
                          and shutil.which("bash", path=sandbox_path) is not None)
             continue
-        cmd = entry["run"][0] if entry["run"] else ""
+        # The compile tool when there is a compile step, otherwise what `run`
+        # launches; `secondary_command` below is the second check.
+        template = entry["compile"] or entry["run"]
+        cmd = template[0] if template else "bash"
         if cmd.startswith("{"):
-            cmd = (entry["compile"] or ["bash"])[0] if entry["compile"] else "bash"
+            cmd = "bash"
         if cmd.startswith(("bash", "sh")):
             cmd = "bash"
         resolved = shutil.which(cmd) is not None

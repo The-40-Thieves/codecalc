@@ -10,6 +10,7 @@ second, because the two disagreeing is usually the bug.
 from __future__ import annotations
 
 import ast
+import functools
 import math
 import operator
 import re
@@ -56,20 +57,6 @@ _INT_FUNCS = {"factorial", "comb", "perm", "gcd", "lcm", "isqrt"}
 _CONSTS = {"pi": Fraction(math.pi), "e": Fraction(math.e),
            "tau": Fraction(math.tau)}
 
-_BIN = {
-    ast.Add: lambda a, b: a + b,
-    ast.Sub: lambda a, b: a - b,
-    ast.Mult: lambda a, b: a * b,
-    ast.Div: lambda a, b: a / b,
-    ast.FloorDiv: lambda a, b: a // b,
-    ast.Mod: lambda a, b: a % b,
-    ast.Pow: lambda a, b: _pow_exact(a, b),
-    ast.BitAnd: lambda a, b: _int_op(a, b, "&"),
-    ast.BitOr: lambda a, b: _int_op(a, b, "|"),
-    ast.BitXor: lambda a, b: _int_op(a, b, "^"),
-    ast.LShift: lambda a, b: _int_op(a, b, "<<"),
-    ast.RShift: lambda a, b: _int_op(a, b, ">>"),
-}
 _CMP = {
     ast.Gt: lambda a, b: a > b,
     ast.GtE: lambda a, b: a >= b,
@@ -198,6 +185,22 @@ def _exact_sqrt(a: Fraction) -> Fraction | None:
     if n * n == a.numerator and d * d == a.denominator:
         return Fraction(n, d)
     return None
+
+
+_BIN = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b,
+    ast.FloorDiv: lambda a, b: a // b,
+    ast.Mod: lambda a, b: a % b,
+    ast.Pow: _pow_exact,
+    ast.BitAnd: lambda a, b: _int_op(a, b, "&"),
+    ast.BitOr: lambda a, b: _int_op(a, b, "|"),
+    ast.BitXor: lambda a, b: _int_op(a, b, "^"),
+    ast.LShift: lambda a, b: _int_op(a, b, "<<"),
+    ast.RShift: lambda a, b: _int_op(a, b, ">>"),
+}
 
 
 def _num(v) -> Fraction:
@@ -939,6 +942,7 @@ def epoch_time(n: str) -> dict:
             try:
                 results[name] = datetime.fromtimestamp(secs, tz=UTC).isoformat()
             except (OverflowError, OSError, ValueError):
+                # Platform timestamp range overflow or out-of-bounds value; skip this unit candidate.
                 pass
     if not results:
         return {"ok": False, "error": "no plausible unit found"}
@@ -1450,9 +1454,7 @@ def _simplify_expression(expr: str) -> dict:
 # so the result shapes a caller already depends on are unchanged except for an
 # `unenforced` entry where the platform has no fork.
 
-_EXACT_WARMED = False
-
-
+@functools.cache
 def _warm_exact() -> None:
     """Warm the parent for the paths THESE tools take, once.
 
@@ -1462,10 +1464,6 @@ def _warm_exact() -> None:
     while leaving the fork to re-import the right ones on every call. #78
     measured that mistake at +196ms on a single expression.
     """
-    global _EXACT_WARMED
-    if _EXACT_WARMED:
-        return
-    _EXACT_WARMED = True
     try:
         _simplify_expression("x**2 + 2*x + 1")
         _solve_expression("x**2 - 4 = 0", "x")

@@ -16,4 +16,4 @@
 # It rewrites the line below with the real digest and commits it back, e.g.
 #   ghcr.io/the-40-thieves/codecalc-exec@sha256:0123...cdef
 
-ghcr.io/the-40-thieves/codecalc-exec@sha256:c495a2dff63b6d7df37d7017f0cfc48321affc017b911d7c291e0ab2f9a93dc1
+ghcr.io/the-40-thieves/codecalc-exec@sha256:57c02206385826ed99b5c8c940b34457f82287b06d8340c598f6c66c0e0fbbdb

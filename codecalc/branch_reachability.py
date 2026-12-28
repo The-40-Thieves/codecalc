@@ -143,10 +143,12 @@ catch.
 from __future__ import annotations
 
 import ast
+import re
 import time
 from typing import Any
 
 from . import contract, errors, optional, registry
+from .z3_isolated import IsolatedZ3
 
 #: See tracing.py's identical constant + reasoning; this tool refuses the
 #: same way for the same reason (no uniform AST across the other 30
@@ -548,8 +550,34 @@ class _Ctx:
             elif dtype == "bool":
                 out[name] = bool(self.z3.is_true(val))
             else:
-                out[name] = val.as_string()
+                out[name] = _z3_string_value(val, self.z3)
         return out
+
+
+_Z3_UNICODE_ESCAPE_RE = re.compile(r"\\u\{([0-9a-fA-F]+)\}")
+
+
+def _z3_string_value(val, z3_mod, max_len: int = 10_000) -> str:
+    """Extract a concrete Python `str` from a Z3 String model value.
+
+    Z3 5.5+ can emit symbolic string terms such as `Concat(..., str.power("a", 3))`
+    and SMT-LIB `\\u{...}` escapes from `as_string()`; evaluate both safely.
+    """
+    if z3_mod.is_string_value(val):
+        raw = val.as_string()
+        return _Z3_UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), raw)
+    decl_name = val.decl().name()
+    children = val.children()
+    if decl_name == "str.++":
+        parts = [_z3_string_value(c, z3_mod, max_len) for c in children]
+        return "".join(parts)
+    if decl_name == "str.power" and len(children) == 2:
+        base = _z3_string_value(children[0], z3_mod, max_len)
+        if hasattr(children[1], "as_long"):
+            count = children[1].as_long()
+            if count >= 0 and len(base) * count <= max_len:
+                return base * count
+    return val.as_string()
 
 
 def _translate(node: ast.expr, env: dict[str, tuple[Any, str]], ctx: _Ctx) -> tuple[Any, str]:
@@ -727,10 +755,12 @@ def _mentions_tainted(expr, ctx: _Ctx) -> bool:
             if node.num_args() == 0 and node.decl().name() in ctx.tainted_names:
                 return True
         except Exception:
+            # Z3 AST node does not expose decl/num_args cleanly; continue walking children.
             pass
         try:
             stack.extend(node.children())
         except Exception:
+            # Non-compound or opaque Z3 node without traversable children.
             pass
     return False
 
@@ -1520,7 +1550,7 @@ def analyze(language: str, code: str, inputs: dict[str, str] | None = None,
         body = tree.body
         fn = None
 
-    z3 = optional.require("z3")
+    z3 = IsolatedZ3(optional.require("z3"))  # own context: calls run on several threads
 
     resolved_inputs: dict[str, str] = {}
     params: dict[str, tuple[Any, str]] = {}

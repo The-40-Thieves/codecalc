@@ -354,7 +354,11 @@ LANGUAGES: dict[str, dict] = {
     # RUN_SCRATCH_DIRNAME, where no such file exists. A single-file rust
     # program (the only shape tests/test_tier_evidence.py's `tested` claim
     # covers) is entirely unaffected.
-    "rust":    _c("rustc -O -o {exe} {file}", "{exe}", "tested"),
+    # `--edition` is explicit because rustc's default is still 2015, which has no
+    # `async fn` and no TryFrom, TryInto or FromIterator in its prelude, so it
+    # refuses ordinary current Rust (THE-2163). Keep it equal to main.rs's;
+    # tests/test_tier_evidence.py runs 2021-only programs through both.
+    "rust":    _c("rustc --edition=2021 -O -o {exe} {file}", "{exe}", "tested"),
     "go":      _c(None, "go run {file}", "tested"),
     "fortran": _c("gfortran -O2 -I{work}/.. -o {exe} {file}", "{exe}", "best_effort"),
     "zig":     _c(None, "zig run {file}", "best_effort"),
@@ -412,7 +416,7 @@ LANGUAGES: dict[str, dict] = {
 
 #: canonical name -> aliases
 ALIASES: dict[str, list[str]] = {
-    "python3": ["python", "py", "python3.14", "python3.12"],
+    "python3": ["python", "py", "python3.12", "python3.13", "python3.14", "python3.15"],
     "node": ["js", "javascript", "nodejs"],
     "typescript": ["ts"],
     "c++": ["cpp", "cxx"],

@@ -77,19 +77,6 @@ _ROOT.mkdir(parents=True, exist_ok=True)
 _ROOT_RESOLVED = _ROOT.resolve()
 sessions.SESSION_ROOT = _ROOT  # _session_dir reads this module global
 
-#: A real, open directory fd under `_BASE`, used ONLY so `_check_jail_nofollow`
-#: can hand each returned component to the ACTUAL syscall wrapper
-#: `_unlink_pinned` uses (`os.lstat(..., dir_fd=...)`) — see that function's
-#: docstring for why a real syscall, not a re-statement of the implementation's
-#: own predicates, is the oracle THE-1103 round 2 needs. `None` on a platform
-#: without `dir_fd` support (Windows): `_unlink_pinned` itself has no
-#: equivalent walk there either (`delete_file`'s own `not _DIR_FD_SUPPORTED`
-#: fallback), so there is nothing for this oracle to exercise.
-_LSTAT_DIR_FD = (
-    os.open(_BASE, os.O_RDONLY | sessions._O_DIRECTORY | sessions._O_NOFOLLOW | sessions._O_CLOEXEC)
-    if sessions._DIR_FD_SUPPORTED else None
-)
-
 
 def _check_jail(path: str) -> None:
     try:
@@ -131,13 +118,17 @@ def _check_jail_nofollow(path: str) -> None:
         return  # the documented, safe refusal
     if not parts or any(p in ("", ".", "..") for p in parts):
         raise AssertionError(f"sessions._jail_nofollow returned invalid parts: {parts!r} for path={path!r}")
-    if _LSTAT_DIR_FD is None:
-        return  # no dir_fd support on this platform — see _LSTAT_DIR_FD's own comment
-    for part in parts:
-        try:
-            os.lstat(part, dir_fd=_LSTAT_DIR_FD)
-        except OSError:
-            pass  # no such entry (or ELOOP/ENOTDIR) — the ordinary, safe outcome
+    if not sessions._DIR_FD_SUPPORTED:
+        return  # no dir_fd support on this platform — `_unlink_pinned` falls back there too
+    dir_fd = os.open(_BASE, os.O_RDONLY | sessions._O_DIRECTORY | sessions._O_NOFOLLOW | sessions._O_CLOEXEC)
+    try:
+        for part in parts:
+            try:
+                os.lstat(part, dir_fd=dir_fd)
+            except OSError:
+                pass  # no such entry (or ELOOP/ENOTDIR) — the ordinary, safe outcome
+    finally:
+        os.close(dir_fd)
 
 
 def TestOneInput(data: bytes) -> None:

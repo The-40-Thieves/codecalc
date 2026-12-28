@@ -389,32 +389,45 @@ class ExecutionProvider(Protocol):
 
     provider_id: str
 
-    def describe(self) -> dict: ...
+    def describe(self) -> dict:
+        pass
 
-    def health(self) -> dict: ...
+    def health(self) -> dict:
+        pass
 
-    def list_runtimes(self) -> list[dict]: ...
+    def list_runtimes(self) -> list[dict]:
+        pass
 
-    def execute(self, spec: ComputationSpec) -> dict: ...
+    def execute(self, spec: ComputationSpec) -> dict:
+        pass
 
-    def execute_managed(self, run_id: str, spec: ComputationSpec) -> dict: ...
+    def execute_managed(self, run_id: str, spec: ComputationSpec) -> dict:
+        pass
 
     async def execute_stream(self, spec: ComputationSpec,
-                             on_progress=None) -> dict: ...
+                             on_progress=None) -> dict:
+        pass
 
-    def inspect(self, run_id: str) -> dict: ...
+    def inspect(self, run_id: str) -> dict:
+        pass
 
-    def stream(self, run_id: str) -> object: ...
+    def stream(self, run_id: str) -> object:
+        pass
 
-    def cancel(self, run_id: str) -> None: ...
+    def cancel(self, run_id: str) -> None:
+        pass
 
-    def cleanup(self, run_id: str) -> None: ...
+    def cleanup(self, run_id: str) -> None:
+        pass
 
-    def collect_artifacts(self, run_id: str) -> list[dict]: ...
+    def collect_artifacts(self, run_id: str) -> list[dict]:
+        pass
 
-    def list_files(self, run_id: str) -> list[dict]: ...
+    def list_files(self, run_id: str) -> list[dict]:
+        pass
 
-    def create_session(self, language: str) -> dict: ...
+    def create_session(self, language: str) -> dict:
+        pass
 
 
 @runtime_checkable
@@ -422,7 +435,8 @@ class ProviderSelectionPolicy(Protocol):
     """Choose a provider from a canonical request and current descriptors."""
 
     def select_provider(self, spec: ComputationSpec,
-                        descriptors: list[dict]) -> str | None: ...
+                        descriptors: list[dict]) -> str | None:
+        pass
 
 
 class ProviderRegistry:

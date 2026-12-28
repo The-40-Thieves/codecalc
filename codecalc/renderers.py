@@ -55,13 +55,17 @@ class Renderer(Protocol):
 
     manifest: extensions.ExtensionManifest
 
-    def formats(self) -> list[str]: ...
+    def formats(self) -> list[str]:
+        pass
 
-    def can_render(self, result: dict) -> bool: ...
+    def can_render(self, result: dict) -> bool:
+        pass
 
-    def render(self, result: dict, fmt: str) -> RenderOutput: ...
+    def render(self, result: dict, fmt: str) -> RenderOutput:
+        pass
 
-    def health(self) -> dict: ...
+    def health(self) -> dict:
+        pass
 
 
 class RendererRegistry(extensions.ExtensionRegistry[Renderer]):

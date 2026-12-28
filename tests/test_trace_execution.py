@@ -81,6 +81,10 @@ _BRANCH_PROGRAM = (
     "print(total, label)\n"
 )
 
+def _norm_stdout(value: str | None) -> str:
+    return (value or "").replace("\r\n", "\n")
+
+
 for _name, _force_fallback in BACKENDS:
     _saved = executor._rust
     if _force_fallback:
@@ -95,7 +99,7 @@ for _name, _force_fallback in BACKENDS:
     # i runs 0,1,2; total = 0+0+1+2 = 3; the LAST classify() call is
     # classify(2), which is even.
     check(f"{_name}: stdout is the real program output",
-          _r.get("stdout") == "3 even\n", f"-> {_r.get('stdout')!r}")
+          _norm_stdout(_r.get("stdout")) == "3 even\n", f"-> {_r.get('stdout')!r}")
     check(f"{_name}: not truncated", _r.get("truncated") is False)
 
     events = _r.get("events") or []
@@ -178,6 +182,10 @@ _EXC_PROGRAM = (
     "print(\"before\")\n"
     "outer()\n"
 )
+def _norm_stdout(value: str | None) -> str:
+    return (value or "").replace("\r\n", "\n")
+
+
 for _name, _force_fallback in BACKENDS:
     _saved = executor._rust
     if _force_fallback:
@@ -191,7 +199,7 @@ for _name, _force_fallback in BACKENDS:
           _r.get("exit_code") == 1 and _r.get("verdict") == "RTE",
           f"-> exit_code={_r.get('exit_code')} verdict={_r.get('verdict')}")
     check(f"{_name}: stdout printed before the raise is preserved",
-          _r.get("stdout") == "before\n", f"-> {_r.get('stdout')!r}")
+          _norm_stdout(_r.get("stdout")) == "before\n", f"-> {_r.get('stdout')!r}")
     check(f"{_name}: stderr carries a real traceback naming ValueError: boom",
           "ValueError: boom" in (_r.get("stderr") or "")
           and "Traceback (most recent call last):" in (_r.get("stderr") or ""),
@@ -214,6 +222,10 @@ for _name, _force_fallback in BACKENDS:
 
 # ── cap hit: the PROGRAM completes, only the TRACE is cut short ─────────────
 _BIG_LOOP = "total = 0\nfor i in range(100000):\n    total += i\nprint(total)\n"
+def _norm_stdout(value: str | None) -> str:
+    return (value or "").replace("\r\n", "\n")
+
+
 for _name, _force_fallback in BACKENDS:
     _saved = executor._rust
     if _force_fallback:
@@ -228,7 +240,7 @@ for _name, _force_fallback in BACKENDS:
           f"-> exit_code={_r.get('exit_code')} verdict={_r.get('verdict')}")
     check(f"{_name}: stdout is the FULL, uncut result (4999950000), "
           f"not truncated at the event cap",
-          _r.get("stdout") == "4999950000\n", f"-> {_r.get('stdout')!r}")
+          _norm_stdout(_r.get("stdout")) == "4999950000\n", f"-> {_r.get('stdout')!r}")
     check(f"{_name}: truncated is True, reason is max_events",
           _r.get("truncated") is True and _r.get("truncated_reason") == "max_events",
           f"-> truncated={_r.get('truncated')} reason={_r.get('truncated_reason')}")
@@ -307,7 +319,7 @@ check("199 parameters (at, not over, the locals cap): no event is stubbed",
 # tampering.
 _r205 = tracing.execute_trace("python3", _big_params_program(205))
 check("205 parameters (over the locals cap): stdout proves lines 2 and 5 ran",
-      _r205.get("stdout") == "1\nLINE5 RAN\n", f"-> {_r205.get('stdout')!r}")
+      _norm_stdout(_r205.get("stdout")) == "1\nLINE5 RAN\n", f"-> {_r205.get('stdout')!r}")
 check("...and lines_executed/lines_never_executed agree with stdout, not "
       "the stale step-continuity cascade",
       _r205.get("lines_executed") == [1, 2, 4, 5]
@@ -447,6 +459,10 @@ check("...and events_consistent is False, even though end_emitted/end_step "
 
 # ── stdin passthrough ────────────────────────────────────────────────────────
 _STDIN_PROGRAM = "x = input()\nprint(\"got\", x)\n"
+def _norm_stdout(value: str | None) -> str:
+    return (value or "").replace("\r\n", "\n")
+
+
 for _name, _force_fallback in BACKENDS:
     _saved = executor._rust
     if _force_fallback:
@@ -456,7 +472,7 @@ for _name, _force_fallback in BACKENDS:
     finally:
         executor._rust = _saved
     check(f"{_name}: stdin reaches the traced program the same way it "
-          f"reaches execute_code", _r.get("stdout") == "got hello\n",
+          f"reaches execute_code", _norm_stdout(_r.get("stdout")) == "got hello\n",
           f"-> {_r.get('stdout')!r}")
 
 
@@ -477,6 +493,10 @@ PARITY_PROGRAMS = [
     "import sys\nprint(\"err\", file=sys.stderr)\nsys.exit(7)\n",
     "x = 1 / 0\n",
 ]
+def _norm_stdout(value: str | None) -> str:
+    return (value or "").replace("\r\n", "\n")
+
+
 for _name, _force_fallback in BACKENDS:
     _saved = executor._rust
     if _force_fallback:
@@ -542,6 +562,10 @@ check("a python3 alias ('python') is accepted, not refused",
 
 # ── SyntaxError parity ───────────────────────────────────────────────────────
 _BROKEN = "def broken(\n    pass\n"
+def _norm_stdout(value: str | None) -> str:
+    return (value or "").replace("\r\n", "\n")
+
+
 for _name, _force_fallback in BACKENDS:
     _saved = executor._rust
     if _force_fallback:
@@ -648,7 +672,7 @@ check("...truncated_reason is trace_file_exceeded",
       f"-> truncated={_junk_result.get('truncated')} "
       f"reason={_junk_result.get('truncated_reason')}")
 check("...the program's own real output is unaffected",
-      _junk_result.get("stdout") == "done\n" and _junk_result.get("verdict") == "OK",
+      _norm_stdout(_junk_result.get("stdout")) == "done\n" and _junk_result.get("verdict") == "OK",
       f"-> stdout={_junk_result.get('stdout')!r} verdict={_junk_result.get('verdict')}")
 
 # (b) A well-formed FORGED event, appended after disabling tracing (so
@@ -727,7 +751,7 @@ check("a program that starts a thread discloses the tracing limitation in "
       "threads: only the main thread is traced" in (_thread_result.get("unenforced") or []),
       f"-> unenforced={_thread_result.get('unenforced')}")
 check("...and still runs to completion normally",
-      _thread_result.get("stdout") == "done\n" and _thread_result.get("exit_code") == 0,
+      _norm_stdout(_thread_result.get("stdout")) == "done\n" and _thread_result.get("exit_code") == 0,
       f"-> stdout={_thread_result.get('stdout')!r} exit_code={_thread_result.get('exit_code')}")
 _single_threaded = tracing.execute_trace("python3", 'print("solo")\n')
 check("a single-threaded program does NOT get the threads disclosure "
@@ -743,11 +767,11 @@ _modules_trace = tracing.execute_trace("python3", _MODULES_PROGRAM)
 _modules_exec = executor.execute("python3", _MODULES_PROGRAM)
 check("trace_execution: sys.modules['__main__'].__file__ matches __file__ "
       "(the user's own source, not this harness's)",
-      _modules_trace.get("stdout") == "True\n", f"-> {_modules_trace.get('stdout')!r}")
+      _norm_stdout(_modules_trace.get("stdout")) == "True\n", f"-> {_modules_trace.get('stdout')!r}")
 check("execute_code shows the identical invariant for the same program "
       "(parity of BEHAVIOUR, not of the literal temp path, which "
       "necessarily differs between the two mechanisms)",
-      _modules_exec.get("stdout") == "True\n", f"-> {_modules_exec.get('stdout')!r}")
+      _norm_stdout(_modules_exec.get("stdout")) == "True\n", f"-> {_modules_exec.get('stdout')!r}")
 
 
 # ── Fallback-backend OLE exit_code race: Rust stays deterministic ──────────

@@ -49,7 +49,7 @@ async def main():
 
         # 2. artifact + inline image (stdlib-generated PNG — no matplotlib dep
         #    in the sandbox python; a real 1x1 red pixel)
-        img = await client.call_tool("execute_code", {
+        await client.call_tool("execute_code", {
             "language": "python3", "session_id": sid,
             "code": "import struct, zlib\n"
                     "def png():\n"

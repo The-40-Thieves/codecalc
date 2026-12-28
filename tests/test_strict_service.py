@@ -177,6 +177,7 @@ def raw_oversized_request(
                     break
                 response += chunk
         except TimeoutError:
+            # Connection remained open until client timeout; inspect whatever bytes arrived.
             pass
     elapsed = time.time() - started
     try:
@@ -223,6 +224,7 @@ def raw_stalled_body_request(
                     break
                 response += chunk
         except TimeoutError:
+            # Stalled body stayed open until client wait elapsed.
             pass
     elapsed = time.time() - started
     return response, elapsed
@@ -732,6 +734,7 @@ def test_real_runsc_end_to_end() -> None:
             remote.execute_managed(bomb_id, providers.ComputationSpec(
                 "python3", bomb, timeout=15))
         except Exception:
+            # Fork-bomb run may raise or abort under sandbox limits; elapsed time and cleanup assert containment.
             pass
         remote.cleanup(bomb_id)
         check("a fork bomb is contained (the call returned, host unaffected)",

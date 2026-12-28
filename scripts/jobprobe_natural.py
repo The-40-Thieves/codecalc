@@ -158,6 +158,7 @@ for p in kids:
     try:
         p.kill()
     except OSError:
+        # Child process may already have exited; teardown is best-effort.
         pass
 
 # The probe itself counts as 1, so a governing limit permits at most LIMIT-1

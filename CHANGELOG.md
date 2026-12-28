@@ -10,9 +10,9 @@ This project versions **two** things, and they are not the same number.
 | What | Where | Current |
 |---|---|---|
 | The **package** — the tool surface, the CLI, the Python API | `pyproject.toml`, `executor/Cargo.toml`, this file | see `version` in [`pyproject.toml`](pyproject.toml) — this cell is not re-typed on every release |
-| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.14.0` |
+| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.22.0` |
 
-The contract is at `1.14.0` and the package is at `0.x` because those claims are
+The contract is at `1.22.0` and the package is at `0.x` because those claims are
 genuinely different. The result contract has a published JSON Schema, a
 documented MAJOR/MINOR/PATCH policy, a twelve-month deprecation window, and a
 gate that fails if the schema drifts from the code — it is stable and says so.
@@ -33,9 +33,63 @@ behind it.
 
 ## [Unreleased]
 
-## [0.14.0] — 2026-12-16
+## [0.14.0] — 2026-12-28
+
+### Added
+
+- **The plain calculators as a Rust crate (`calculators/`):** exact arithmetic, percentages, statistics, bases, bits, dates and truth tables, with a WebAssembly build for the browser. The codecalc server does not use it yet, and it is not published or released. CI compares it with the Python calculators.
+
+
+### Changed
+
+- **Rust code is now compiled as edition 2021 (`codecalc/registry.py`, `executor/src/main.rs`, THE-2163):** codecalc called `rustc` without an edition, which means 2015, so ordinary current Rust such as `async fn`, `n.try_into()` or `["a".to_string()].into_iter()` by value did not compile. Both the native executor and the Python fallback now pass `--edition=2021`. Code that is valid only in edition 2015 no longer compiles: for example a trait method with an unnamed parameter, `async` or `dyn` used as a name, or a `use` path that relies on 2015 rules.
+
+- **`z3-solver` 5.3 or newer is required** (was 4.13): the script screen reads scripts the way these versions do.
+- **New `z3_check` limits:** at most 1,000 scopes in one `push` or `pop`, and parentheses nested at most 2,000 deep (`resource_exhausted`).
+
+- **CI coverage, Rust MSRV gate, language aliases & portability fixes (`codecalc/branch_reachability.py`, `codecalc/sessions.py`, `codecalc/setup.py`, `codecalc/registry.py`, `executor/src/main.rs`, `scripts/check_claims.py`, `.github/workflows/ci-python.yml`, `.github/workflows/ci-rust.yml`):**
+  - Wired all 11 previously unwired `tests/test_*.py` suites into `.github/workflows/ci-python.yml` and added a CI test-coverage gate in `scripts/check_claims.py`.
+  - Fixed Z3 `5.5` symbolic string witness extraction (`str.++` / `str.power`) in `codecalc/branch_reachability.py`, excluded worker `.tmp` internal directories from `session_snapshot` archiving on Windows in `codecalc/sessions.py`, and handled unencodable console glyphs cleanly in `codecalc/setup.py` on Windows `cp1252` terminals.
+  - Added a Rust MSRV (`1.97`) `cargo check --locked` matrix job to `.github/workflows/ci-rust.yml`, added `python3.13` / `python3.15` aliases in `codecalc/registry.py` and `executor/src/main.rs`, and synced `CHANGELOG.md`, `SECURITY.md`, `README.md`, and `ci-python.yml` docs.
+
+- **Major stack upgrades (`codecalc/parsing.py`, `codecalc/prefetch.py`, `codecalc/doctor.py`, `executor/Cargo.toml`, `docker/*.Dockerfile`, `.github/workflows/ci-python.yml`, `.github/workflows/release.yml`):**
+  - Upgraded `tree-sitter-language-pack` to `>=2.2,<3` (`2.2.0` + `tree-sitter` `0.27.0`), migrating `parser_for()` and grammar cache discovery from removed top-level `get_parser()`/`cache_dir()` helpers to `Pack.default().parser()` and `Pack.default().cache_dir()`.
+  - Added Python `3.15` classifier in `pyproject.toml` and added `3.15` to the `ci-python.yml` OS test matrix.
+  - Upgraded `windows-sys` in `executor/Cargo.toml` to `0.101`, updated `docker/executor.Dockerfile` and `docker/mcp-server.Dockerfile` to Debian `trixie` (`rust:1-slim-trixie`, `python:3.13-slim-trixie`), and enabled `py3-none-win_arm64` wheel building & verification on `windows-11-arm` in `.github/workflows/release.yml` (unblocked by `cryptography` `51.0.1` + `z3-solver` `5.5.0.0`).
+
+- **CI actions & tooling refresh (`codecalc/doctor.py`, `.github/workflows/*.yml`):**
+  - Updated pinned GitHub Actions and CI security/lint/benchmark tools (`uv` `0.13.17`, `ruff` `0.17.7`, `typos` `v1.53.0`, `trufflehog` `v3.100.1`, `osv-scanner` `v2.8.0`, `opengrep` `v2.2.0`, `cargo-machete` `0.10.1`, `cargo-llvm-cov` `0.9.4`, `mutmut` `3.10.0`, `pytest` `9.2.0`, `pytest-codspeed` `5.1.0`, `syft` `v1.58.0`, `mcp-publisher` `v1.8.34`), and combined the nested `probe_error` guard in `codecalc/doctor.py` to satisfy `ruff` 0.17.7 (`SIM102`).
 
 ### Security
+
+- **OAuth JWKS outage backoff & fresh strict executor image lock (`codecalc/auth/oauth_verifier.py`, `docker/executor-image.lock`, THE-1503):**
+  - Added application-level failure backoff (`jwks_failure_backoff_s = 30.0`) and shorter outbound fetch timeout (`jwks_timeout_s = 10.0`) in `JWTTokenVerifier` (`_backoff_client`) so unknown-`kid` floods cannot hammer an unreachable JWKS endpoint while cached known-`kid` tokens continue verifying offline.
+  - Pinned the rebuilt multi-arch `ghcr.io/the-40-thieves/codecalc-exec` digest (`sha256:57c02206385826ed99b5c8c940b34457f82287b06d8340c598f6c66c0e0fbbdb`) in `docker/executor-image.lock`.
+
+- **Explicit PEP 723 opt-in and non-strict local execution disclosure (`codecalc/dependencies.py`, `codecalc/execution_service.py`, `codecalc/executor.py`, `executor/src/main.rs`, `codecalc/doctor.py`, `codecalc/server.py`, `codecalc/contract.py`, GH #393, #394):**
+  - Refused implicit PEP 723 `# /// script` installs by default (`permission_denied` / `implicit_dependencies_not_allowed`, audited as `dependency_install_implicit` with `decision="refused"`) before any broker or fetch step unless `allow_implicit_dependencies=True` or explicit `dependencies=[...]` is passed; opted-in implicit installs now surface a top-level `warnings` field (retained in `compact_result`) alongside audit `decision="allowed"` (`contract_version` bumped to `1.21.0`).
+  - Emitted `strict_profile_not_requested` in `unenforced` whenever local execution runs on the default rlimit executor without a strict isolation profile (gVisor+Docker or Windows AppContainer), added a corresponding `codecalc doctor` remedy hint, and clarified default rlimit vs. strict containment boundaries and `docker/executor-image.lock` status in `README.md`.
+
+- **Bounded Windows symbolic evaluation and hardened complexity fallback (`codecalc/guarded.py`, `codecalc/_guarded_worker.py`, `codecalc/complexity.py`, GH #392, #395):**
+  - Added a persistent, allowlisted spawn worker (`codecalc._guarded_worker`) with Windows Job Object memory/kill-on-close limits and per-call CPU/wall-clock termination in `codecalc/guarded.py` so symbolic tools are killable on Windows too instead of running unbounded in-process.
+  - Hardened `codecalc/complexity.py` regex fallback (used only when tree-sitter cannot parse) to strip string literals and comments, ignore loop-named variables (`loop = 5`), collapse chained `.map/.filter/.reduce` pipelines, track brace nesting and nested comprehensions, detect mutual/lambda recursion, and disclose heuristic/unmeasured semantics in `analyze_complexity`.
+
+- **Resolved remaining CodeQL security & code-quality findings across runtime, scripts, and tests:**
+  - `AuditLog._redact` (`codecalc/audit.py`) slices untainted text via `finditer` spans instead of regex `.sub()` so redaction no longer triggers clear-text storage taint propagation, and `serve-http` (`codecalc/server.py`) omits issuer strings from OAuth startup failure logs.
+  - Resolved codebase-wide CodeQL Code Quality findings (removed dead globals/protocol ellipses/redundant imports, replaced `BaseException` catches with explicit `(Exception, SystemExit, KeyboardInterrupt)`, switched NaN/finiteness checks to `math.isnan`/`math.isfinite`, closed fuzzer directory fds cleanly, and documented intentional best-effort `except` handlers).
+
+- **Hardened CLI/setup/audit diagnostics and build configuration for code-scanning compliance:**
+  - `AuditLog` (`codecalc/audit.py`) compiles redaction patterns at initialization (`_redaction_re`) instead of retaining a `_secrets` tuple across writes.
+  - `write_config` and `write_skill` (`codecalc/setup.py`) resolve target paths, reject NUL bytes, and verify sibling `.codecalc-bak` paths remain inside the target directory.
+  - `serve-http` (`codecalc/server.py`) avoids formatting env-var identifier constants directly and strips userinfo/query/fragment from issuer URLs on OAuth startup errors.
+
+- **Hardened session workspace quotas, symlink error handling, and locking (`codecalc/sessions.py`, GH #396–#401):**
+  - `_prune_spill` now uses `Path.lstat()` inside a `try/except OSError` guard so dangling symlinks or raced-away entries in `.codecalc-spill/` no longer crash `execute()`.
+  - `write_file` catches `OSError` around `mkdir` / `_write_nofollow` and returns a coded `permission_denied` result on `ELOOP` (refusing symlinks) or `internal` otherwise instead of leaking raw exceptions.
+  - `resource_read` catches `ValueError` from `_session_dir` / `_jail` and returns `None` cleanly on malformed session IDs or traversal paths.
+  - `_snapshot_restore_new` evaluates per-session quota against a 0-byte new-session baseline rather than the origin session's usage, and `_snapshot_restore_replace` checks the replacement size and net global delta rather than double-counting the replaced workspace.
+  - `snapshot_save` and both `snapshot_restore` paths now hold `_disk_lock` across quota check and archive write/swap without nesting `_lock`.
+  - `_global_disk_usage` and `list_sessions` check `lstat()`/`stat.S_ISLNK` so symlinks directly under `SESSION_ROOT` are skipped rather than followed.
 
 - **Symbolic exponent cap (200) now runs on the evaluated `safe_parse` value as well as the deferred screen.**
   SymPy folds hidden constants (`(x+1)**(3125+0*x)`, `(x+1)**(3125+x**2/x**2-x**0)`,
@@ -71,6 +125,27 @@ behind it.
   longer verifies an `RS256` token. `ALLOWED_ALGORITHMS` still gates the set.
 
 ### Fixed
+
+- **A comparison whose output was cut never passes (`codecalc/translation.py`, `codecalc/optimization.py`).** `verify_translation` could report `passed: true` when only the first part of an output had been compared. A cut input now fails the check: it is a `mismatch` when a difference is certain (one side failed, or the kept stdouts already differ) and `inconclusive` otherwise. `verify_optimization` says `equivalence not verified` whenever nothing mismatched. `compare_edge_cases` lists cut inputs in full in `inconclusive_inputs`, compares whole outputs rather than their first 300 characters (a cut one up to where it was cut), reports `differs_at` and `excerpts` for a difference past the shown part, and gives a divergence the kind `undetermined` when what was kept cannot tell a content difference from an order one. `inconclusive_inputs` also lists an input on which a run timed out, was only partly read or had no runtime; a run that never happened or was only partly read gives no divergence. Contract `1.22.0` adds `output_truncated`, `inconclusive_inputs`, `differs_at`, `excerpts` and that kind.
+- **`extract_function` reports a pass only when the extraction matched the original (`codecalc/optimization.py`).** Languages other than Python are now extracted and not run: `executed: false`, `passed: null`, no `runs` (before, `passed: true` could be reported without the call ever running). For Python, the original and the extraction are both run on every input, as imported modules. `passed` is `true` only if both finish the call, the function's own body starts in both, and they print and return the same; `false`, with a `reason`, when the extraction fails or differs where the original works (after four further runs of the original repeat its result), or both fail with a different exception type or message or after the call printed something else; `null`, with a `warning`, when both fail the same way, the original alone fails or does not repeat itself, output was cut, the function never ran, or the result shows an object's address. `random` is seeded alike in every run, unless the program seeds it at import, and its top-level `random.seed` and `random.setstate` calls are kept in the extraction. A pass covers the inputs tried. Chance from outside `random`'s own state (your own `Random()` instances, numpy, `secrets`, the time) can agree by chance and can also give a `false`. Line numbers in exception messages are compared as they are. Not compared: stderr, output after the call returns (`atexit`, threads), what a custom `repr` or `str` leaves out, and changes the call makes without printing or returning them. `extracted_program` run as a script has `__name__ == "__main__"`, which is not what was verified. Without `test_inputs`, a default input on which neither the original nor the extraction completes the call is set aside and named in `warning`; `passed` can then be `true` beside that warning if at least one input was compared and all compared ones agree. Inputs the caller gives are all required. A call now costs about twice as many runs, and `call` may read stdin itself.
+
+- **A timeout on the Python fallback now reports output that was over the limit (`codecalc/executor.py`):** a program that printed more than the output cap and then ran out of time came back with `output_truncated: false`. It is now true, as on the native executor.
+
+- **Kotlin is no longer listed as available without its compiler (`codecalc/executor.py`, `executor/src/main.rs`, THE-2162):** `list_languages` and `--probe` now need `kotlinc` as well as `java`.
+
+- **Starting a second codecalc no longer cancels or deletes the live background runs of the first (`codecalc/run_supervisor.py`, `codecalc/server.py`, THE-2142):** each server now holds an operating system lock for as long as it lives, and a starting server recovers only runs whose owner's lock is free. Importing codecalc or running `codecalc status` no longer creates or touches the run journal. Do not run older codecalc versions on the same folder at the same time: they still cancel other servers' live runs, and their own runs carry no owner, so this version judges them by age.
+- **An unusable run state directory no longer stops codecalc from starting (`codecalc/run_supervisor.py`, THE-2164):** `run_submit` and `execute_code` on a managed provider return an `internal` error that names the directory and `CODECALC_RUN_STATE_DIR`, and a failed start no longer uses up one of the allowed active runs.
+- **A run's result is still returned when its journal record cannot be updated (`codecalc/run_supervisor.py`):** the update is tried again later.
+- **A run's dependency folder that could not be deleted is no longer recorded as cleaned (`codecalc/run_supervisor.py`):** its record is kept, and the next server start tries again.
+
+- **Solver calls are now isolated from each other:** each `z3_check` and `branch_reachability` call builds its terms and solver in its own Z3 context, and model and unsat-core text stays with its own call. The example values in a result (a model, a witness, a boundary input) are not guaranteed to be the same from one call to the next.
+- **`z3_check` refuses script content that reaches beyond its call:** `set-option`s outside an allowlist (including `:timeout` and solver parameters, which z3 applied to the whole process) and unsupported commands such as `apply`, `check-sat-using`, `simplify` and `eval` return `permission_denied`. Scripts with unbalanced parentheses or unreadable characters, scripts with a NUL byte and DIMACS input return `validation`.
+- **`z3_check` no longer answers scripts its single check cannot answer (THE-2132):** assumptions (`check-sat-assuming`, or arguments to `check-sat`), `assert-soft`, `maximize`, `minimize`, `get-objectives`, a second `check-sat`, assertions, scope changes, resets, declarations or definitions after `check-sat`, and an `exit` that is not the last command after `check-sat` return `permission_denied` and say what to do instead. So do `labels`, `get-assignment` and `get-assertions`, which used to fail with a z3 error, and a `set-logic` that follows an assertion, declaration, definition or push. A script must contain a real `(check-sat)` command (`validation`); the word in a comment or string no longer counts.
+
+- **Windows UTF-8 subprocess stdio, `safe_expr.py` magnitude/domain bounds & release verify assertion (`codecalc/executor.py`, `executor/src/main.rs`, `codecalc/safe_expr.py`, `.github/workflows/release.yml`, `docs/contract/README.md`, THE-1012, THE-1558, THE-1559, THE-1560, THE-1561, THE-1562):**
+  - Set `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8` on child Python subprocesses in both `codecalc/executor.py` and `executor/src/main.rs` (documented in `docs/contract/README.md`) to prevent Windows console code-page `UnicodeEncodeError`.
+  - Tightened `codecalc/safe_expr.py` with coprime multiset refinement (`_coprime_refine_multiset`) in `_log10_num_den`, symbolic-base compound-`Pow` guard, non-negative integer domain check for `factorial()` and Robbins lower bound for table-call denominators, Hurwitz `zeta(s, a)` `a >= 1` domain check, log-sum-exp `_log10_sum` in `_resolve_arg_magnitude`, and `_resolved_mul_table_magnitude` fallback in `reject_explosive`.
+  - Allowed `strict_profile_not_requested` in `.github/workflows/release.yml`'s Linux `verify install` `no_net=True` check.
 
 - **The model-driven tool-selection eval is re-baselined on Haiku 5.5.**
   `scripts/data/tool_select_llm_baseline.json` is regenerated from a 2026-10-29

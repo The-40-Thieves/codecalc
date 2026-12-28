@@ -81,14 +81,13 @@ class Verifier(Protocol):
 
     def claims(self) -> list[str]:
         """The claim kinds this verifier may speak to."""
-        ...
 
     def verify(self, claim: dict, context: dict) -> Evidence:
         """Inspect `claim` (given `context`) and return evidence — never a
         grade."""
-        ...
 
-    def health(self) -> dict: ...
+    def health(self) -> dict:
+        pass
 
 
 class VerifierRegistry(extensions.ExtensionRegistry[Verifier]):

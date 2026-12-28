@@ -321,10 +321,9 @@ if EXE and sys.platform.startswith("linux") and blocknet.exists():
     out = r.get("stdout", "")
     check("--no-net allows AF_UNIX (local IPC)", "AF_UNIX ok" in out, f"-> {out[:80]!r}")
     check("--no-net still blocks network egress", "EGRESS blocked" in out, f"-> {out[:80]!r}")
-    check("--no-net reports nothing unenforced when it was genuinely "
-          "applied (seccomp on this host if the kernel supports it, the "
-          "shim otherwise)",
-          r.get("unenforced") == [], f"-> {r.get('unenforced')}")
+    check("--no-net reports nothing no_net-unenforced when genuinely applied "
+          "(only strict_profile_not_requested remains on non-strict default runs)",
+          r.get("unenforced") == ["strict_profile_not_requested"], f"-> {r.get('unenforced')}")
 
 # ═══ 8. a STALE shim enforces the old policy and nothing notices ═══════════
 # A MISSING shim is already honest on macOS, or a Linux kernel without
@@ -740,6 +739,18 @@ _r = _fallback("import sys; sys.stdout.write('a' * 32768); sys.stderr.write('b' 
 check("fallback e2e: default cap 0 at exactly 64 KiB combined is not truncated",
       _r.get("verdict") == "OK" and _r.get("output_truncated") is False,
       f"-> verdict={_r.get('verdict')}")
+# A timeout drops what the program printed, and still has to say it was over the
+# cap: otherwise a cut result looks like one that was only slow.
+for _what, _bytes, _cut in (("over the cap", 200_000, True), ("under it", 1000, False)):
+    _slow = f"import sys, time; sys.stdout.write('x' * {_bytes}); sys.stdout.flush(); time.sleep(60)"
+    _runs = {"fallback": executor._execute_python("python3", _slow, timeout=2)}
+    if EXE:
+        _runs["rust"] = run_exec(_slow, timeout=2)
+    for _name, _r in _runs.items():
+        check(f"{_name}: a timeout after output {_what} -> TLE, output_truncated={_cut}",
+              _r.get("verdict") == "TLE" and _r.get("timed_out") is True
+              and _r.get("output_truncated") is _cut,
+              f"-> verdict={_r.get('verdict')} truncated={_r.get('output_truncated')}")
 # The real scenario, at the DEFAULT cap (64 KiB): the program floods stdout to
 # 10x the cap, does a little more work, THEN writes a traceback and a sentinel
 # to stderr. Nothing is killed at the cap (owner decision 2026-10-27), so the
@@ -959,6 +970,29 @@ else:
           _r.get("verdict") == "TLE" and _r.get("phase") == "run"
           and _r.get("timed_out") is True and _elapsed < 4.0,
           f"-> verdict={_r.get('verdict')} phase={_r.get('phase')} elapsed={_elapsed:.2f}s")
+
+
+# ═══ THE-1012: PYTHONUTF8/PYTHONIOENCODING force UTF-8 stdout on both backends ═
+_UTF8_PROG = 'import sys; sys.stdout.write("A\\u2028B\\n")'
+if EXE:
+    _utf8_rust = executor.execute("python3", _UTF8_PROG)
+    check("rust: non-code-page Unicode stdout (U+2028) succeeds cleanly",
+          _utf8_rust.get("ok") is True
+          and (_utf8_rust.get("stdout") or "").replace("\r\n", "\n") == "A\u2028B\n",
+          f"-> {_utf8_rust}")
+else:
+    skip("rust: non-code-page Unicode stdout (U+2028)", "no native executor built")
+
+_saved_rust_utf8 = executor._rust
+executor._rust = None
+try:
+    _utf8_py = executor.execute("python3", _UTF8_PROG)
+finally:
+    executor._rust = _saved_rust_utf8
+check("python fallback: non-code-page Unicode stdout (U+2028) succeeds cleanly",
+      _utf8_py.get("ok") is True
+      and (_utf8_py.get("stdout") or "").replace("\r\n", "\n") == "A\u2028B\n",
+      f"-> {_utf8_py}")
 
 
 print(f"\n=== {len(FAILS)} FAILURE(S), {len(SKIPS)} skipped ===" if FAILS else

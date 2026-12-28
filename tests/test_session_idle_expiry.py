@@ -413,9 +413,9 @@ finally:
 # Pre-fix every one of these reaped; only the `execute` control passed.
 _TOUCH_POINTS = [
     ("write_file", lambda s: sessions.write_file(s, "staged.txt", "x")),
-    ("list_files", lambda s: sessions.list_files(s)),
+    ("list_files", sessions.list_files),
     ("resource_read", lambda s: sessions.resource_read(s, "staged.txt")),
-    ("artifacts", lambda s: sessions.artifacts(s)),
+    ("artifacts", sessions.artifacts),
     # The control: the ONE entry point that always counted. If this ever
     # fails, the timings below are wrong and the others prove nothing.
     ("execute", lambda s: sessions.execute(s, "1")),
@@ -454,9 +454,9 @@ for lang in WORKER_LANGS[:1]:
 # covered access-before-expiry; this covers access-after.
 _AFTER_EXPIRY_TOUCHES = [
     ("write_file", lambda s: sessions.write_file(s, "staged2.txt", "y")),
-    ("list_files", lambda s: sessions.list_files(s)),
+    ("list_files", sessions.list_files),
     ("resource_read", lambda s: sessions.resource_read(s, "staged.txt")),
-    ("artifacts", lambda s: sessions.artifacts(s)),
+    ("artifacts", sessions.artifacts),
 ]
 for lang in WORKER_LANGS[:1]:
     for _name, _touch_call in _AFTER_EXPIRY_TOUCHES:
