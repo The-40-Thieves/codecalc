@@ -1882,10 +1882,10 @@ if executor.probe().get("node"):
           f"-> passed={_full.get('passed')} mismatched={_full.get('mismatched')} "
           f"inconclusive={_full.get('inconclusive')}")
     _bad = [c for c in _full.get("cases", []) if c.get("outcome") == "mismatch"]
+    # any mismatch: Node's output can be lost on another input too (#42)
     check("  ...and names the input that did it",
-          bool(_bad) and "0.1" in _bad[0].get("input", ""),
-          f"-> {_bad[0].get('input')!r} {_bad[0].get('source',{}).get('stdout')!r} vs "
-          f"{_bad[0].get('target',{}).get('stdout')!r}" if _bad else "-> no mismatch recorded")
+          any("0.1" in c.get("input", "") for c in _bad),
+          f"-> {[c.get('input') for c in _bad]}" if _bad else "-> no mismatch recorded")
 else:
     print("SKIP float-divergence probe — node runtime not available")
 
@@ -2315,6 +2315,47 @@ for _label, _run_result in (
           f"-> {_e['inconclusive_inputs']} {_e['output_truncated']}")
 _e = _rows({"a": rte(), "b": rte()})
 check("an ordinary failure on both sides stays comparable", _e["inconclusive_inputs"] == [])
+
+
+# a run that never happened, or was only partly read, is evidence of no difference
+for _label, _bad in (
+        ("with no runtime", {"ok": False, "stdout": "", "stderr": "", "error": "node is not installed"}),
+        ("partly read", {**ok("9"), "output_error": "stdout: read failed"})):
+    _e = _rows({"a": ok("1"), "b": _bad})
+    check(f"a run {_label} is listed and gives no divergence",
+          _e["divergence_count"] == 0 and _e["inconclusive_inputs"] == ["i"], f"-> {_e['divergence_count']}")
+    _e = _rows({"a": ok("1"), "b": _bad, "c": ok("2")})
+    check(f"  ...while the other runs beside one {_label} are still compared",
+          _e["divergence_count"] == 1, f"-> {_e['divergence_count']}")
+_e = _rows({"a": ok("1"), "b": rte(timed_out=True, verdict="TLE")})
+check("a timeout beside a finished run is still a divergence",
+      _e["divergence_count"] == 1 and _e["inconclusive_inputs"] == ["i"])
+
+_e = _rows({"a": _cut_run("p" * 300), "b": rte(stdout="p" * 300 + "x")})
+_d = _e["divergences"][0]
+check("no differs_at where the cut side only ends early", "differs_at" not in _d and "excerpts" not in _d,
+      f"-> {_d.get('differs_at')}")
+_e = _rows({"a": ok("p" * 300 + "a"), "b": rte(stdout="p" * 300 + "b")})
+check("  ...and it stays where the kept text differs", _e["divergences"][0].get("differs_at") == 300)
+
+_long = "x" * 400
+for _marker in ("\n…[truncated]", "\n...[truncated]"):
+    _cut = ok(_long + "\n" + _marker, output_truncated=True)
+    _e = _rows({"a": _cut, "b": ok(_long + "c")})
+    check("a line the cut output finished is compared as finished",
+          _e["divergence_count"] == 1 and _e["divergences"][0].get("differs_at") == 400,
+          f"-> {_e['divergence_count']}")
+    check("  ...by verify_translation too",
+          translation.classify_case(_cut, ok(_long + "c"))[0] == "mismatch")
+    for _whole in (_long, _long + "\n", _long + "\nmore"):
+        _e = _rows({"a": _cut, "b": ok(_whole)})
+        check("  ...without inventing a difference",
+              _e["divergence_count"] == 0
+              and translation.classify_case(_cut, ok(_whole))[0] == "inconclusive",
+              f"-> {len(_whole)} {_e['divergence_count']}")
+_e = _rows({"a": ok("b\na\n\n…[truncated]", output_truncated=True), "b": ok("a\nb")})
+check("finished lines in another order may still be the same set",
+      _e["divergences"][0]["kind"] == "undetermined", f"-> {_e['divergences']}")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else

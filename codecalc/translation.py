@@ -83,13 +83,24 @@ def _kept_stdout(result: dict) -> tuple[str, bool]:
     The executors end a stdout they cut with a marker, so one without it is
     whole. A program can print the marker itself: on a run with something cut
     that reads as "possibly cut", which only ever makes fewer things certain.
+
+    A cut output keeps the newlines it ended on: those lines were finished.
     """
     out = result.get("stdout", "")
     if result.get("output_truncated"):
         for marker in _CUT_MARKERS:
             if out.endswith(marker):
-                return _normalize(out.removesuffix(marker)), True
+                part = out.removesuffix(marker).replace("\r\n", "\n").replace("\r", "\n")
+                kept = _normalize(part)
+                ended = part[len(part.rstrip(" \t\n")):].count("\n") if kept else 0
+                return kept + "\n" * ended, True
     return _normalize(out), False
+
+
+def _may_begin(part: str, whole: str) -> bool:
+    """Can a whole output be `whole` if a cut one kept `part`? What was cut can
+    be blank, which normalizing drops from the end of `whole`."""
+    return whole.startswith(part) or whole == part.rstrip("\n")
 
 
 def _kept_parts_differ(a: dict, b: dict) -> bool:
@@ -102,9 +113,9 @@ def _kept_parts_differ(a: dict, b: dict) -> bool:
         shared = min(len(a_out), len(b_out))
         return a_out[:shared] != b_out[:shared]
     if a_cut:
-        return not b_out.startswith(a_out)
+        return not _may_begin(a_out, b_out)
     if b_cut:
-        return not a_out.startswith(b_out)
+        return not _may_begin(b_out, a_out)
     return a_out != b_out
 
 
@@ -361,7 +372,7 @@ def _pair_difference(a: tuple, b: tuple) -> str | None:
         return "undetermined" if a_out[:shared] != b_out[:shared] else None
     if a_cut or b_cut:
         part, whole = (a_out, b_out) if a_cut else (b_out, a_out)
-        if whole.startswith(part):
+        if _may_begin(part, whole):
             return None
         # every line that was kept, the last perhaps unfinished, must be there
         *lines, last = part.split("\n")
@@ -369,7 +380,8 @@ def _pair_difference(a: tuple, b: tuple) -> str | None:
         if collections.Counter(lines) - rest:
             return "content"
         rest -= collections.Counter(lines)
-        return "undetermined" if any(x.startswith(last) for x in rest) else "content"
+        # after a finished line, what was cut can be blank
+        return "undetermined" if not last or any(x.startswith(last) for x in rest) else "content"
     # `.split("\n")`, NOT `.splitlines()`: normalizing folds \r\n/\r to \n but
     # leaves VT/FF/FS/GS/RS/NEL/U+2028/U+2029 in place, and `.splitlines()`
     # would fold them into line breaks here, reintroducing #286.
@@ -378,15 +390,21 @@ def _pair_difference(a: tuple, b: tuple) -> str | None:
     return "order" if sorted(a_out.split("\n")) == sorted(b_out.split("\n")) else "content"
 
 
-def _hidden_difference(stdout: dict[str, str], pairs: list[tuple[str, str]]) -> dict:
-    """Where outputs that look the same in their shown part first differ,
-    taken from `pairs`, the ones that diverge."""
+def _hidden_difference(seen: dict[str, tuple], pairs: list[tuple[str, str]]) -> dict:
+    """Where outputs that look the same in their shown part are first proven to
+    differ, taken from `pairs`, the ones that diverge. `seen` is as for
+    `_pair_difference`."""
+    stdout = {lang: run[1] for lang, run in seen.items()}
     offsets = []
     for x, y in pairs:
-        a, b = stdout[x], stdout[y]
-        if a != b and a[:SHOWN_CHARS] == b[:SHOWN_CHARS]:
-            offsets.append(next((i for i, (c, d) in enumerate(zip(a, b, strict=False)) if c != d),
-                                min(len(a), len(b))))
+        (a, a_cut), (b, _) = sorted((seen[x][1:], seen[y][1:]), key=lambda o: len(o[0]))
+        at = next((i for i, (c, d) in enumerate(zip(a, b, strict=False)) if c != d), None)
+        if at is None:  # `b` only goes on: proof if `a` is whole
+            if a_cut or not b[len(a):].strip("\n"):
+                continue
+            at = len(a)
+        if a[:SHOWN_CHARS] == b[:SHOWN_CHARS]:
+            offsets.append(at)
     if not offsets:
         return {}
     at = min(offsets)
@@ -418,8 +436,9 @@ def compare_edge_cases(snippets: dict[str, str],
     is listed in `inconclusive_inputs`: it was not fully compared, so its
     absence from `divergences` is not agreement. `output_truncated` counts those
     with cut output. Outputs that are whole are still compared whole there, and
-    a cut one up to where it was cut. An ordinary failure of a program is
-    compared like any other result.
+    a cut one up to where it was cut. A run that never happened or was only
+    partly read gives no divergence with any other. An ordinary failure of a
+    program is compared like any other result.
 
     Offline-capable: no LLM needed, snippets must be provided per language.
 
@@ -444,11 +463,14 @@ def compare_edge_cases(snippets: dict[str, str],
         row = {"input": stdin[:60], "runs": {}}
         full_stdout = {}
         unfinished = False
+        unread = set()  # never ran, or only partly read: no evidence of anything
         seen = {}  # language -> (ran, kept stdout, whether it was cut)
         for lang, code in snippets.items():
             r = _run(lang, code, stdin, timeout)
             unfinished = unfinished or any(
                 r.get(key) for key in ("error", "timed_out", "output_error"))
+            if r.get("output_error") or (r.get("error") and not r.get("timed_out")):
+                unread.add(lang)
             full_stdout[lang] = _normalize(r.get("stdout", ""))
             seen[lang] = (_ran(r), *_kept_stdout(r))
             # "stdout" is normalized (NORMALIZE_TOLERANCE); "stdout_raw" is
@@ -474,7 +496,8 @@ def compare_edge_cases(snippets: dict[str, str],
         if cut or unfinished:
             inconclusive.append(stdin)
         kinds = {pair: _pair_difference(seen[pair[0]], seen[pair[1]])
-                 for pair in itertools.combinations(row["runs"], 2)}
+                 for pair in itertools.combinations(
+                     [lang for lang in row["runs"] if lang not in unread], 2)}
         diverging = {pair: kind for pair, kind in kinds.items()
                      if kind == "content" or (order_sensitive and kind)}
         if diverging:
@@ -483,8 +506,7 @@ def compare_edge_cases(snippets: dict[str, str],
                      "languages": list(row["runs"].keys()),
                      "kind": next(k for k in ("content", "undetermined", "order") if k in found),
                      "runs": row["runs"]}
-            entry.update(_hidden_difference({lang: seen[lang][1] for lang in seen},
-                                            list(diverging)))
+            entry.update(_hidden_difference(seen, list(diverging)))
             divergences.append(entry)
         results.append(row)
 

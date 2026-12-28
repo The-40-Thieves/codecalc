@@ -17,7 +17,8 @@ on the two comparison results:
   **`output_truncated` (boolean)** on each of its per-language runs. An input
   listed there was not fully compared: a run's output was cut or only partly
   read, or a run timed out or had no runtime. The integer `output_truncated`
-  counts the inputs with cut output only. Every other input is now compared on its
+  counts the inputs with cut output only. A run with no runtime or only partly
+  read gives no divergence with any other. Every other input is now compared on its
   whole output, not on the 300 characters shown, and a divergence past those
   carries `differs_at` and `excerpts`.
 * **`kind: undetermined`** joins `content` and `order` on a divergence: the

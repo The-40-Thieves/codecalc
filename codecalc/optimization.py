@@ -1369,10 +1369,13 @@ def _standalone(code: str, closure: str, name: str, call: str | None,
     while cc in code or (call and cc in call):
         n += 1
         cc = f"__cc{n}_"
-    lines = []
-    if not call:  # stdin preamble: whitespace-separated tokens become arguments
-        lines = [
-            f"import builtins as {cc}builtins",
+    bound = _global_names(closure)[1]
+    lines = [f"import builtins as {cc}builtins"]
+    # stdin preamble: whitespace-separated tokens become arguments, for the
+    # default call and for one that asks for them
+    named = "__cc_args" in call_reads and "__cc_args" not in bound
+    if not call or named:
+        lines += [
             f"import sys as {cc}sys",
             f"{cc}line = {cc}sys.stdin.read().strip()",
             f"{cc}tokens = {cc}line.split() if {cc}line else []",
@@ -1383,10 +1386,10 @@ def _standalone(code: str, closure: str, name: str, call: str | None,
             f"    except {cc}builtins.ValueError: return t",
             f"{cc}args = [{cc}conv(t) for t in {cc}tokens]",
         ]
-    else:
-        lines = [f"import builtins as {cc}builtins"]
-        if "sys" in call_reads - _global_names(closure)[1]:
-            lines.append("import sys")  # `call` may use it unimported
+    if named:
+        lines.append(f"__cc_args = {cc}args")
+    if "sys" in call_reads - bound:
+        lines.append("import sys")  # `call` may use it unimported
     lines += [f"{cc}result = {call or f'{name}(*{cc}args)'}",
               f"{cc}builtins.print({cc}result)"]
     runner = ast.unparse(ast.parse("\n".join(lines)))
@@ -1469,9 +1472,10 @@ def harness(source, name, line, call, call_reads, token):
         if "sys" in call_reads:
             space.setdefault("sys", sys)
         args = None
-        if call is None or "__cc_args" in call_reads:
+        if call is None or ("__cc_args" in call_reads and "__cc_args" not in space):
             args = [convert(t) for t in sys.stdin.read().split()]
-            space["__cc_args"] = args
+            if call is not None:
+                space["__cc_args"] = args
         code = None if call is None else compile(call, "<call>", "eval", dont_inherit=True)
         emit("<<" + token + ":begin>>")
         random.seed, random.setstate = seed, setstate
@@ -1496,7 +1500,10 @@ def harness(source, name, line, call, call_reads, token):
              + dumps([kind.__module__ + "." + kind.__qualname__, message])
              + "<<" + token + ":done>>")
         raise
-    emit("<<" + token + ":end>>" + dumps([bool(ran), repr_(result), str_(result)])
+    # a text is its own repr and str: sent once, to spare the output budget
+    shown = (["str", result] if type_(result) is str
+             else ["other", repr_(result), str_(result)])
+    emit("<<" + token + ":end>>" + dumps([bool(ran), *shown], ensure_ascii=False)
          + "<<" + token + ":done>>")
 
 '''
@@ -1505,7 +1512,8 @@ def harness(source, name, line, call, call_reads, token):
 def _run_source(source: str, name: str, ex: dict, stdin: str, timeout: int) -> dict:
     """Run `source` under the harness. `done` says the call was reached and
     came back; `ran` that the function's own body started during it; `raised`
-    is the (type, message) of an exception that ended the run instead."""
+    is what the call printed and the type and message of the exception that
+    ended the run instead."""
     target = [n for n in ast.parse(source).body
               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name][-1]
     line = min([target.lineno, *(d.lineno for d in target.decorator_list)])
@@ -1522,12 +1530,13 @@ def _run_source(source: str, name: str, ex: dict, stdin: str, timeout: int) -> d
     failure, finished_failing, _ = (r.get("stdout") or "").partition(
         f"<<{token}:raised>>")[2].partition(f"<<{token}:done>>")
     if finished_failing:
-        run.update(raised=tuple(json.loads(failure)),
+        printing = during.partition(f"<<{token}:raised>>")[0]
+        run.update(raised=(printing, *json.loads(failure)),
                    stdout=run["stdout"].partition(f"<<{token}:raised>>")[0])
     if r.get("ok") and begun and ended and finished:
-        ran, shown, printed = json.loads(record)
-        run.update(done=True, ran=ran, value=(during, shown, printed),
-                   stdout=before + during + printed + "\n")
+        ran, *shown = json.loads(record)
+        run.update(done=True, ran=ran, value=(during, *shown),
+                   stdout=before + during + shown[-1] + "\n")
     return run
 
 
@@ -1545,7 +1554,7 @@ def _comparable(run: dict) -> tuple | None:
 
 
 def _raised(run: dict) -> str:
-    kind, message = run["raised"]
+    _, kind, message = run["raised"]
     return f"{kind.removeprefix('builtins.')}({_ADDRESS.sub('0x?', message)[:80]!r})"
 
 
@@ -1559,7 +1568,9 @@ def _judge(original: dict, extracted: dict) -> tuple[bool | None, str]:
         if (original["raised"] and extracted["raised"]
                 and _comparable(original) != _comparable(extracted)):
             return False, ("the two fail differently: the original raises "
-                           f"{_raised(original)}, the extracted program {_raised(extracted)}")
+                           f"{_raised(original)}, the extracted program {_raised(extracted)}"
+                           + ("" if _raised(original) != _raised(extracted)
+                              else ", after printing something else"))
         return None, "the original does not complete this call, so there is nothing to compare"
     if not extracted["done"]:
         return False, "the extracted program fails where the original works"
@@ -1675,14 +1686,15 @@ def extract_function(code: str, language: str, function_name: str,
     function's own body starts during it in both, and they print and return the
     same. It is false, with a `reason`, when the extracted program fails or
     differs where the original works, or both fail with a different exception
-    type or message. It is null, with a `warning`, when there is nothing sound
+    type or message or after the call printed something else. It is null, with a `warning`, when there is nothing sound
     to compare: both fail the same way, the original alone fails or does not
     repeat itself, output was cut, the function never ran, or the result shows
     only an address.
 
     `random` is seeded alike in every run before the import, and again before
     the call unless the program called `random.seed` or `random.setstate`
-    during the import. A pass speaks for the inputs tried and no others. Chance
+    during the import. That second seeding can hide a change the import made to
+    `random`'s state. A pass speaks for the inputs tried and no others. Chance
     from outside `random`'s own state (your own `Random()` instances, numpy,
     `secrets`, the time) can agree by chance, and can also give a false. Line
     numbers in exception messages are compared as they are. Not compared: stderr, anything written after the call returns

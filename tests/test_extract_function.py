@@ -470,6 +470,34 @@ judged("stdout replaced through detach",
        "import io, sys\nsys.stdout = io.TextIOWrapper(sys.stdout.detach())\ndef f(): return 1", True)
 
 
+# ── second automated review of pull request #428 ────────────────────────────
+r = judged("a call that names __cc_args", "def f(x): return x", True, call="f(*__cc_args)",
+           inputs=["2"], printed="2")
+_p = executor.execute("python3", r["extracted_program"], stdin="2")
+check("  ...and the extracted program defines it", _p["stdout"].strip() == "2", f"-> {_p['stderr'][-80:]}")
+r = judged("a module's own __cc_args", "__cc_args = 7\ndef f(): return __cc_args", True,
+           inputs=[" "], printed="7")
+r = judged("  ...which a call reads as the module set it", "__cc_args = [7]\ndef f(x): return x",
+           True, call="f(*__cc_args)", inputs=["2"], printed="7")
+_p = executor.execute("python3", r["extracted_program"], stdin="2")
+check("  ...in the extracted program too", _p["stdout"].strip() == "7", f"-> {_p['stderr'][-80:]}")
+
+SAID = ("S = {}\ndef setup(): S['k'] = 2\nsetup()\ndef f(x=0):\n    if x < 0:\n"
+        "        print(S.get('k')); raise ValueError('bad')\n    return x")
+defaults("the same failure after different printing", SAID, False, "differently")
+judged("  ...also on the caller's input", SAID, False, "differently", inputs=["-1"])
+defaults("the same printing and the same failure are set aside",
+         "def f(x=0):\n    if x < 0:\n        print('no'); raise ValueError('bad')\n    return x",
+         True, "set aside")
+
+judged("a long text result", "def f(): return 'x' * 40000", True)
+judged("  ...of characters outside ASCII", "def f(): return '\\u20ac' * 15000", True)
+judged("a text and an object that only looks like it",
+       "class S:\n    def __repr__(self): return \"'a'\"\n    def __str__(self): return 'a'\n"
+       "def setup():\n    global K\n    K = S()\nK = 'a'\nsetup()\ndef f(): return K",
+       False, "different")
+
+
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else
       "\n=== ALL EXTRACT-FUNCTION TESTS PASS ===")
 sys.exit(1 if FAILS else 0)
