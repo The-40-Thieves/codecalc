@@ -685,7 +685,7 @@ r = verify_function(js("return a", ("int",), "int", "a"), py(f"{FLOOD_PY}; retur
 verdict("cut before the first result", r, ["inconclusive"] * 2, passed=False, output_truncated=2)
 r = verify_function(py(f"{FLOOD_PY}; return a", ("int",), "int", "a"), js("return a", ("int",), "int", "a"), [[1], [2]])
 verdict("cut output on the source side", r, ["inconclusive"] * 2, passed=False, output_truncated=2)
-after = js('process.on("exit", () => console.log("x".repeat(100000))); return a', ("int",), "int", "a")
+after = js('process.on("exit", () => require("fs").writeSync(1, "x".repeat(100000))); return a', ("int",), "int", "a")
 r = verify_function(plain, after, [[1], [2]])
 verdict("cut after every result: no match", r, ["inconclusive"] * 2, passed=False, output_truncated=2)
 check("...and the reason says it was cut", "cut" in (r["reason"] or ""), show(r))

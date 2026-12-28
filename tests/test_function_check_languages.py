@@ -787,6 +787,9 @@ SAYS["go"] = {
     "another parameter type": (
         ("str", "int?"), "int", ("func f(a []byte, b *int) int64 { return 1 } /*", "*/ func g() {"),
         ["main.go:", "expected func f(string, *int64) int64 or (int64, error)"]),
+    "a generic function": (
+        ("int",), "int", ("func f[T int64 | float64](n T) T { return n } /*", "*/ func g() {"),
+        ["is a generic function, which cannot be checked"]),
     "a name codecalc needs": ((), "int", ("func recover() int64 { return 1 }", "return recover()"), ["codecalc's own code", "recover"]),
 }  # fmt: skip
 SAYS["rust"] = {
@@ -833,7 +836,7 @@ def run_says(lang, table):
 
 
 VALUES = {"int": "1", "float": "1.0", "str": "'y'", "list[int]": "[1]", "map[str,int]": "{'y': 1}", "null": "None"}
-INPUTS_OF = {"str": "x", "int?": 1, "list[int]?": [1]}
+INPUTS_OF = {"str": "x", "int": 1, "int?": 1, "list[int]?": [1]}
 
 #: The port's own names and imports do not reach the code codecalc adds.
 APART = {

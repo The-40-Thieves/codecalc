@@ -1077,7 +1077,8 @@ fn main() {
 
 
 class _Rust(_Builder):
-    # `r#type` is how Rust names a function `type`. These few words have no such form.
+    # `r#type` is how Rust names a function `type`. These few words have no
+    # such form, except `main`, which the program needs for itself.
     name = re.compile(r"(?!(?:r#)?(?:main|crate|self|super|Self|_)$)(?:r#)?[A-Za-z_][A-Za-z0-9_]*")
     _error = re.compile(r"error(?:\[E\d+\])?: .*")
     _scalars: ClassVar = {
@@ -1504,7 +1505,8 @@ class _Run:
         if self.cut:
             return "its output was cut at the size limit"
         # The fallback leaves a count out when it gave up waiting for the end of the
-        # output. A run with no exit code never started, and has no counts at all.
+        # output. One with no exit code never started or timed out,
+        # and is reported for that instead.
         counted = all(self.raw.get(name, 0) is not None for name in ("stdout_bytes", "stderr_bytes"))
         if self.raw.get("output_error") or (not counted and self.raw.get("exit_code") is not None):
             return "its output could not all be read"
@@ -1634,6 +1636,8 @@ def _why_not_loaded(raw: dict, function: _Function) -> str:
     complaint = None if raw.get("ok") else function.builder.complaint_in(lines, function.spec.code)
     if complaint is None and raw.get("phase") == "compile":
         complaint = lines[-1] if lines else "it printed no error"
+    if complaint and "codecalcMisdeclared" in complaint and "cannot infer" in complaint:
+        return "is a generic function, which cannot be checked; add a wrapper with concrete types"
     if complaint is not None:
         signature = function.builder.signature(function.spec, function.params, function.returns)
         return f"did not compile or load: {complaint:.300}" + (f"; expected {signature}" if signature else "")
