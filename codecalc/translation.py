@@ -24,11 +24,22 @@ wrote even when the normalized comparison calls it a match (codecalc #286).
 
 from __future__ import annotations
 
+import itertools
+
 from . import errors, executor
 
 #: default edge-case inputs (each is stdin for the program)
 DEFAULT_EDGE_INPUTS = ["", "0", "1", "-1", "10", "100", "0.1\n0.2"]
 
+#: Why a case whose output went over the cap is not scored (THE-2129).
+TRUNCATED_REASON = "output was longer than the limit, so it was not fully compared"
+
+#: How much of each output a compare_edge_cases run shows.
+SHOWN_CHARS = 300
+
+#: What the executors append to a stream they cut: the Python backends' spelling
+#: and the Rust one's (executor/src/bounds.rs).
+_CUT_MARKERS = (executor.TRUNCATION_MARKER, "\n...[truncated]")
 
 
 def _run(language: str, code: str, stdin: str, timeout: int = 15) -> dict:
@@ -63,6 +74,37 @@ NORMALIZE_TOLERANCE = (
 def _normalize(s: str) -> str:
     s = s.replace("\r\n", "\n").replace("\r", "\n")
     return "\n".join(line.rstrip(" \t") for line in s.split("\n")).strip(" \t\n")
+
+
+def _kept_stdout(result: dict) -> tuple[str, bool]:
+    """(normalized stdout, whether it may be only the start of the output).
+
+    The executors end a stdout they cut with a marker, so one without it is
+    whole. A program can print the marker itself: on a run with something cut
+    that reads as "possibly cut", which only ever makes fewer things certain.
+    """
+    out = result.get("stdout", "")
+    if result.get("output_truncated"):
+        for marker in _CUT_MARKERS:
+            if out.endswith(marker):
+                return _normalize(out.removesuffix(marker)), True
+    return _normalize(out), False
+
+
+def _kept_parts_differ(a: dict, b: dict) -> bool:
+    """Is it certain that these two runs' stdouts differ?
+
+    False does not mean they agree.
+    """
+    (a_out, a_cut), (b_out, b_cut) = _kept_stdout(a), _kept_stdout(b)
+    if a_cut and b_cut:
+        shared = min(len(a_out), len(b_out))
+        return a_out[:shared] != b_out[:shared]
+    if a_cut:
+        return not b_out.startswith(a_out)
+    if b_cut:
+        return not a_out.startswith(b_out)
+    return a_out != b_out
 
 
 def classify_case(a: dict, b: dict) -> tuple[str, str]:
@@ -103,6 +145,14 @@ def classify_case(a: dict, b: dict) -> tuple[str, str]:
     if not b_ok and b_phase == "compile":
         return "mismatch", "the translation failed to compile"
 
+    # Only the first part of a cut output exists, so agreement on it says
+    # nothing about the rest. A difference inside what both kept is certain.
+    if a.get("output_truncated") or b.get("output_truncated"):
+        if a_ok and b_ok and _kept_parts_differ(a, b):
+            return "mismatch", "both ran; stdout differs in the part that was kept"
+        if a_ok == b_ok:
+            return "inconclusive", TRUNCATED_REASON
+
     if a_ok and b_ok:
         a_out, b_out = _normalize(a.get("stdout", "")), _normalize(b.get("stdout", ""))
         if a_out != b_out:
@@ -134,11 +184,12 @@ def classify_case(a: dict, b: dict) -> tuple[str, str]:
     return "inconclusive", "both programs failed at run time; their errors are not comparable"
 
 
-def aggregate(outcomes: list[tuple[str, str]]) -> dict:
+def aggregate(outcomes: list[tuple[str, str]], *, truncated: int = 0) -> dict:
     """Turn per-case outcomes into a verdict. Pure — no I/O.
 
     A translation passes only when there is REAL evidence for it: no mismatch,
-    and at least one case where both programs actually ran and agreed. A run
+    no input whose output was cut (`truncated` counts those), and at least one
+    case where both programs actually ran and agreed. A run
     that is entirely inconclusive fails with a reason, because "we could not
     check" and "we checked and it was fine" are different answers and the
     caller is entitled to know which one it got.
@@ -160,6 +211,11 @@ def aggregate(outcomes: list[tuple[str, str]]) -> dict:
     if mismatched:
         reason = f"{mismatched} of {len(outcomes)} test input(s) showed different behaviour"
         passed = False
+    elif truncated:
+        # A large input that was never checked must not hide behind the small
+        # ones that were.
+        reason = f"could not verify: on {truncated} of {len(outcomes)} test input(s) the {TRUNCATED_REASON}"
+        passed = False
     elif matched == 0:
         # Includes the empty-input case: verifying against nothing is not a pass.
         reason = ("could not verify: no test input produced a successful run of BOTH programs, "
@@ -171,7 +227,7 @@ def aggregate(outcomes: list[tuple[str, str]]) -> dict:
 
     return {"ok": True, "passed": passed, "reason": reason, "matched": matched,
             "mismatched": mismatched, "inconclusive": inconclusive,
-            "total": len(outcomes)}
+            "total": len(outcomes), "output_truncated": truncated}
 
 
 def vanished_output_side(a: dict, b: dict) -> str | None:
@@ -213,10 +269,12 @@ def verify_translation(source: str, source_code: str, target: str,
     """
     cases = []
     outcomes: list[tuple[str, str]] = []
+    truncated = 0
     for stdin in test_inputs:
         a = _run(source, source_code, stdin, timeout)
         b = _run(target, target_code, stdin, timeout)
         outcome, reason = classify_case(a, b)
+        truncated += bool(a.get("output_truncated") or b.get("output_truncated"))
 
         # One side succeeded and printed nothing while the other printed
         # something. Re-run THAT side once and let the two runs decide, rather
@@ -271,7 +329,20 @@ def verify_translation(source: str, source_code: str, target: str,
                        "stdout_raw": (b.get("stdout") or "")[:400],
                        "stderr": (b.get("stderr") or "")[:200]},
         })
-    return {**aggregate(outcomes), "cases": cases}
+    return {**aggregate(outcomes, truncated=truncated), "cases": cases}
+
+
+def _hidden_difference(full_stdout: dict[str, str]) -> dict:
+    """Where outputs that look the same in their shown part first differ."""
+    offsets = [next((i for i, (x, y) in enumerate(zip(*pair, strict=False)) if x != y),
+                    min(map(len, pair)))
+               for pair in itertools.combinations(full_stdout.values(), 2)
+               if pair[0] != pair[1] and pair[0][:SHOWN_CHARS] == pair[1][:SHOWN_CHARS]]
+    if not offsets:
+        return {}
+    at = min(offsets)
+    return {"differs_at": at,
+            "excerpts": {lang: out[at:at + 80] for lang, out in full_stdout.items()}}
 
 
 def compare_edge_cases(snippets: dict[str, str],
@@ -292,6 +363,12 @@ def compare_edge_cases(snippets: dict[str, str],
     restore the old order-insensitive comparison (only "content" divergences
     are then reported).
 
+    An input on which any language's output was cut is listed in
+    `inconclusive` and counted in `output_truncated`: it was not fully
+    compared, so its absence from `divergences` is not agreement. Only the
+    short shown part of each output is compared there, because where a long
+    output gets cut depends on how much that run also wrote to stderr.
+
     Offline-capable: no LLM needed, snippets must be provided per language.
 
     Like `compare_execution`, the OUTER `ok` is always `True` once the sweep
@@ -309,19 +386,23 @@ def compare_edge_cases(snippets: dict[str, str],
     inputs = inputs if inputs else DEFAULT_EDGE_INPUTS
     results = []
     divergences = []
+    inconclusive = []
     for stdin in inputs:
         row = {"input": stdin[:60], "runs": {}}
+        full_stdout = {}
         for lang, code in snippets.items():
             r = _run(lang, code, stdin, timeout)
+            full_stdout[lang] = _normalize(r.get("stdout", ""))
             # "stdout" is normalized (NORMALIZE_TOLERANCE); "stdout_raw" is
             # exactly what the program wrote. Same reasoning as
             # verify_translation's per-case result (#286): the normalized
             # string alone erases whatever a separator-folding bug would have
             # hidden.
             run_entry = {
-                "ok": r.get("ok"), "stdout": _normalize(r.get("stdout", ""))[:300],
+                "ok": r.get("ok"), "stdout": full_stdout[lang][:SHOWN_CHARS],
                 "stdout_raw": (r.get("stdout") or "")[:300],
                 "verdict": r.get("verdict"), "stderr": (r.get("stderr") or "")[:150],
+                "output_truncated": bool(r.get("output_truncated")),
             }
             if r.get("error"):
                 run_entry["error"] = r["error"]
@@ -335,28 +416,36 @@ def compare_edge_cases(snippets: dict[str, str],
         # (order-insensitive) one, so an order-only difference can be told
         # apart from a real content difference rather than collapsed into it.
         #
-        # `.split("\n")`, NOT `.splitlines()`: `r["stdout"]` here is already
+        # `.split("\n")`, NOT `.splitlines()`: the output here is already
         # NORMALIZE_TOLERANCE-normalized, but normalizing only folds \r\n/\r
         # to \n — it does not remove or rewrite VT/FF/FS/GS/RS/NEL/U+2028/
         # U+2029, so a normalized string can still contain one verbatim.
         # `.splitlines()` would silently re-fold it into a line break at
         # EXACTLY this comparison, reintroducing #286 one call downstream of
         # the fix in `_normalize` itself.
+        cut = any(r["output_truncated"] for r in row["runs"].values())
+        if cut:
+            inconclusive.append(stdin[:60])
         if len(row["runs"]) > 1:
             exact_behaviors = set()
             sorted_behaviors = set()
-            for r in row["runs"].values():
-                lines = tuple(r["stdout"].split("\n"))
+            for lang, r in row["runs"].items():
+                # The whole output, not only the part shown for it.
+                compared = r["stdout"] if cut else full_stdout[lang]
+                lines = tuple(compared.split("\n"))
                 exact_behaviors.add((r["ok"], lines))
                 sorted_behaviors.add((r["ok"], tuple(sorted(lines))))
             content_diverges = len(sorted_behaviors) > 1
             order_diverges = not content_diverges and len(exact_behaviors) > 1
             if content_diverges or (order_sensitive and order_diverges):
                 kind = "content" if content_diverges else "order"
-                divergences.append({"input": stdin[:60],
-                                    "languages": list(row["runs"].keys()),
-                                    "kind": kind,
-                                    "runs": row["runs"]})
+                entry = {"input": stdin[:60],
+                         "languages": list(row["runs"].keys()),
+                         "kind": kind,
+                         "runs": row["runs"]}
+                if not cut:
+                    entry.update(_hidden_difference(full_stdout))
+                divergences.append(entry)
         results.append(row)
 
     return {
@@ -366,4 +455,6 @@ def compare_edge_cases(snippets: dict[str, str],
         "divergence_count": len(divergences),
         "results": results,
         "divergences": divergences,
+        "output_truncated": len(inconclusive),
+        "inconclusive": inconclusive,
     }

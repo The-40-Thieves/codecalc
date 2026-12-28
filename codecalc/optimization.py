@@ -7,7 +7,8 @@ not just a ratio clearing a threshold — see `_infer_speedup`). Both gates are
 measured; neither is an opinion.
 
 extract_function: pull a named function plus its dependency closure into a
-standalone program and run it (ast-exact for python3, best-effort elsewhere).
+standalone program. python3 is read from its syntax tree and run; other
+languages are cut out best-effort and not run.
 
 This module used to generate the candidate by calling a separately configured
 model. The generation was never the differentiated part — the measurement was —
@@ -17,7 +18,11 @@ and requiring a second model made the measurement unreachable without one.
 from __future__ import annotations
 
 import ast
+import builtins
+import collections
+import operator
 import re
+import symtable
 import time
 
 from . import executor, stats, tools
@@ -1052,11 +1057,16 @@ def verify_optimization(original: str, candidate: str, language: str,
     ver = verify_translation(language, original, language, candidate, inputs,
                              timeout=timeout)
     if not ver.get("passed"):
-        return {"ok": True, "accepted": False, "reason": "not equivalent",
-                "verification": ver,
-                "detail": "the candidate does not reproduce the original's "
-                          "output; speed was not measured, because a faster "
-                          "wrong answer is not an optimisation"}
+        reason = "not equivalent"
+        detail = ("the candidate does not reproduce the original's output; "
+                  "speed was not measured, because a faster wrong answer is "
+                  "not an optimisation")
+        # Nothing was seen to differ, so do not say that it does.
+        if not ver.get("mismatched"):
+            reason = "equivalence not verified"
+            detail = f"{ver['reason']}; speed was not measured"
+        return {"ok": True, "accepted": False, "reason": reason,
+                "verification": ver, "detail": detail}
     _progress(1)  # "correctness"
 
     # One shared wall-clock budget for the ENTIRE measurement phase — both
@@ -1118,38 +1128,478 @@ def verify_optimization(original: str, candidate: str, language: str,
     }
 
 
-def _py_extract(code: str, name: str) -> dict | None:
-    """ast-based extraction for python: imports + referenced helpers + target."""
+_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+#: Statements kept for MENTIONING a needed name, not only for binding one: any
+#: of them can change it in a way no assignment shows (`L.append(5)`, `init(L)`,
+#: a loop that does either).
+_MENTIONING = tuple(getattr(ast, n) for n in (
+    "Expr", "Assert", "Raise", "If", "For", "AsyncFor", "While", "With",
+    "AsyncWith", "Try", "TryStar", "Match") if hasattr(ast, n))
+
+
+def _root_name(node: ast.AST) -> str | None:
+    """`T` for `T`, `T[0]`, `T.a.b` and `T.a[0]`."""
+    while isinstance(node, (ast.Attribute, ast.Subscript, ast.Starred)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _same_scope(node: ast.AST):
+    """`node` and what is inside it, without entering a def, class or lambda."""
+    todo = [node]
+    while todo:  # not recursive: a long expression is a deep tree
+        node = todo.pop()
+        yield node
+        todo.extend(c for c in ast.iter_child_nodes(node)
+                    if not isinstance(c, (*_DEFS, ast.Lambda)))
+
+
+def _names_used(stmt: ast.stmt) -> set[str]:
+    """The GLOBAL names a top-level statement reads, updates in place, deletes
+    or declares `global`. A function's parameters and locals are not among them.
+    """
+    used: set[str | None] = set(_global_names(ast.unparse(stmt))[0])
+    for n in ast.walk(stmt):
+        if isinstance(n, ast.Global):
+            used.update(n.names)
+        elif isinstance(n, ast.ClassDef):
+            # a class body reads a global before it binds the same name
+            body = [m for s in n.body if not isinstance(s, _DEFS) for m in _same_scope(s)]
+            used.update(m.id for m in body
+                        if isinstance(m, ast.Name) and isinstance(m.ctx, ast.Load))
+            used.update(m.target.id for m in body
+                        if isinstance(m, ast.AugAssign) and isinstance(m.target, ast.Name))
+    if not isinstance(stmt, _DEFS):
+        for n in _same_scope(stmt):
+            if isinstance(n, ast.AugAssign):
+                used.add(_root_name(n.target))
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del):
+                used.add(n.id)
+    return used - {None}
+
+
+#: Modules through which code can reach names it never spells.
+_REFLECTIVE_MODULES = ("inspect", "importlib", "__main__", "builtins",
+                       "pydoc", "pkgutil", "gc", "runpy")
+_REFLECTIVE_NAMES = {"globals", "locals", "vars", "eval", "exec", "__main__",
+                     "__builtins__", "__import__", "__doc__", "__subclasses__"}
+_REFLECTIVE_ATTRS = {"__globals__", "f_globals", "_getframe", "__import__",
+                     "__doc__", "__subclasses__"}
+
+
+def _looks_names_up(tree: ast.Module, nodes: list[ast.AST], provided: set[str]) -> bool:
+    """Could `nodes` find a name at run time, by any import of sys.modules or a
+    reflective module, or by a builtin or dunder that does the same?
+    `provided` holds `sys` when the runner imports it for `call`."""
+    sys_names, others = set(provided), set()
+    for n in ast.walk(tree):
+        if not isinstance(n, (ast.Import, ast.ImportFrom)):
+            continue
+        module = (getattr(n, "module", None) or "").split(".")[0]
+        for alias in n.names:
+            origin = alias.name.split(".")[0]
+            bound = alias.asname or origin
+            if module in _REFLECTIVE_MODULES or origin in _REFLECTIVE_MODULES \
+                    or (module == "sys" and origin in ("modules", "_getframe", "__dict__")):
+                others.add(bound)
+            elif origin == "sys":
+                sys_names.add(bound)
+
+    def is_sys(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Name) and node.id in sys_names) or (
+            isinstance(node, ast.Attribute) and node.attr == "sys")
+
+    walked = [n for node in nodes if not isinstance(node, (ast.Import, ast.ImportFrom))
+              for n in ast.walk(node)]
+    #: sys used as `sys.something`, which says what is taken from it
+    qualified = {id(n.value) for n in walked if isinstance(n, ast.Attribute)}
+    for n in walked:
+        if isinstance(n, ast.Name) and n.id in (_REFLECTIVE_NAMES | others):
+            return True
+        if isinstance(n, ast.Attribute) and (
+                n.attr in _REFLECTIVE_ATTRS
+                or (n.attr in ("modules", "__dict__") and is_sys(n.value))):
+            return True
+        if is_sys(n) and id(n) not in qualified:
+            return True  # sys itself handed on: getattr(sys, ...)
+    return False
+
+
+def _names_changed(stmt: ast.stmt) -> set[str]:
+    """Names a top-level statement binds or visibly changes."""
+    if isinstance(stmt, _DEFS):
+        # its body does not run here, but its header does, walrus and all
+        header = [*stmt.decorator_list,
+                  *([*stmt.bases, *stmt.keywords] if isinstance(stmt, ast.ClassDef)
+                    else [stmt.args, *([stmt.returns] if stmt.returns else [])])]
+        return {stmt.name} | {n.target.id for part in header for n in ast.walk(part)
+                              if isinstance(n, ast.NamedExpr)}
+    changed: set[str | None] = set()
+    for n in ast.walk(stmt):
+        if isinstance(n, _DEFS):
+            changed.add(n.name)
+        elif isinstance(n, ast.alias):
+            changed.add(n.asname or n.name.split(".")[0])
+        elif isinstance(n, ast.ExceptHandler):
+            changed.add(n.name)
+        elif isinstance(n, (ast.Name, ast.Attribute, ast.Subscript)) \
+                and isinstance(n.ctx, (ast.Store, ast.Del)):
+            changed.add(_root_name(n))
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            changed.add(_root_name(n.func))
+    return changed - {None}
+
+
+def _is_main_guard(stmt: ast.stmt) -> bool:
+    if not (isinstance(stmt, ast.If) and not stmt.orelse
+            and isinstance(stmt.test, ast.Compare)
+            and len(stmt.test.ops) == 1 and isinstance(stmt.test.ops[0], ast.Eq)):
+        return False
+    sides = [stmt.test.left, stmt.test.comparators[0]]
+    return (any(isinstance(x, ast.Name) and x.id == "__name__" for x in sides)
+            and any(isinstance(x, ast.Constant) and x.value == "__main__" for x in sides))
+
+
+def _calls_something(*nodes: ast.AST | None) -> bool:
+    return any(isinstance(n, ast.Call)
+               for node in nodes if node is not None for n in ast.walk(node))
+
+
+def _is_literal(node: ast.expr) -> bool:
+    try:
+        ast.literal_eval(node)
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
+#: Largest integer, in bits, that left-out arithmetic may involve. Working it
+#: out here to show it cannot raise must not itself run long.
+_MAX_CONSTANT_BITS = 4096
+
+_ARITHMETIC = {ast.Add: operator.add, ast.Sub: operator.sub,
+               ast.Mult: operator.mul, ast.LShift: operator.lshift}
+
+_METHOD_DECORATORS = ("property", "staticmethod", "classmethod")
+
+
+def _number(node: ast.expr, known: dict) -> int | float | None:
+    """The value of `+ - * <<` over number literals and known constants, or
+    None for anything else, anything too large and anything that raises."""
+    value = None
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        value = node.value
+    elif isinstance(node, ast.Name):
+        value = known.get(node.id)
+    elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        inner = _number(node.operand, known)
+        if inner is not None:
+            value = -inner if isinstance(node.op, ast.USub) else inner
+    elif isinstance(node, ast.BinOp) and type(node.op) in _ARITHMETIC:
+        left, right = _number(node.left, known), _number(node.right, known)
+        shift = isinstance(node.op, ast.LShift)
+        if left is None or right is None or (shift and not (
+                type(left) is type(right) is int and 0 <= right <= _MAX_CONSTANT_BITS)):
+            return None
+        try:
+            value = _ARITHMETIC[type(node.op)](left, right)
+        except (OverflowError, TypeError, ValueError):
+            return None
+    if type(value) is int and value.bit_length() > _MAX_CONSTANT_BITS:
+        return None
+    return value
+
+
+class _Module:
+    """What can be said of a module's names without running it. A name bound in
+    any scope, or a star import, counts against it."""
+
+    def __init__(self, tree: ast.Module):
+        self.bound: collections.Counter = collections.Counter()
+        self.patched: set[str] = set()  # attribute names assigned or deleted
+        self.star = False
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                self.bound[n.id] += 1
+            elif isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                self.patched.add(n.attr)
+            elif isinstance(n, _DEFS):
+                self.bound[n.name] += 1
+            elif isinstance(n, ast.arg):
+                self.bound[n.arg] += 1
+            elif isinstance(n, ast.Global):
+                self.bound.update(n.names)
+            elif isinstance(n, ast.alias):
+                if n.name == "*":
+                    self.star = True
+                self.bound[n.asname or n.name.split(".")[0]] += 1
+            elif isinstance(n, ast.ExceptHandler) or type(n).__name__ in ("MatchAs", "MatchStar"):
+                self.bound[n.name] += 1
+            elif type(n).__name__ == "MatchMapping":
+                self.bound[n.rest] += 1
+        #: bound name -> (module, member), for absolute top-level imports
+        self.imports: dict[str, tuple] = {}
+        #: ids of the statements that bind a name, once, to a number
+        self.constants: set[int] = set()
+        known: dict = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Import):
+                for al in stmt.names:
+                    if al.asname or "." not in al.name:
+                        self.imports[al.asname or al.name] = (al.name, None)
+            elif isinstance(stmt, ast.ImportFrom) and stmt.level == 0:
+                for al in stmt.names:
+                    self.imports[al.asname or al.name] = (stmt.module, al.name)
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                if len(targets) == 1 and isinstance(targets[0], ast.Name) \
+                        and self._once(targets[0].id):
+                    try:
+                        value = _number(stmt.value, known)
+                    except RecursionError:
+                        value = None
+                    if value is not None:
+                        known[targets[0].id] = value
+                        self.constants.add(id(stmt))
+
+    def _once(self, name: str) -> bool:
+        return not self.star and self.bound[name] == 1
+
+    def is_builtin(self, name: str) -> bool:
+        return not self.star and self.bound[name] == 0 and hasattr(builtins, name)
+
+    def means(self, node: ast.expr, module: str, member: str) -> bool:
+        """Is `node` certainly the standard library's `module.member`?"""
+        if member in self.patched:
+            return False
+        if isinstance(node, ast.Name):
+            return self.imports.get(node.id) == (module, member) and self._once(node.id)
+        return (isinstance(node, ast.Attribute) and node.attr == member
+                and isinstance(node.value, ast.Name)
+                and self.imports.get(node.value.id) == (module, None)
+                and self._once(node.value.id))
+
+
+def _sets_recursion_limit(stmt: ast.stmt, module: _Module) -> bool:
+    """`sys.setrecursionlimit(<a sensible literal>)`: kept, since a deep
+    function needs it."""
+    if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+        return False
+    call = stmt.value
+    return (module.means(call.func, "sys", "setrecursionlimit")
+            and len(call.args) == 1 and not call.keywords
+            and isinstance(call.args[0], ast.Constant) and type(call.args[0].value) is int
+            and 100 <= call.args[0].value <= 1_000_000)
+
+
+def _is_plain_def(stmt: ast.stmt, module: _Module) -> bool:
+    """A def that only defines: a decorator, default or annotation would run."""
+    return (isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and all(isinstance(d, ast.Name) and d.id in _METHOD_DECORATORS
+                    and module.is_builtin(d.id) for d in stmt.decorator_list)
+            and not _calls_something(stmt.args, stmt.returns))
+
+
+def _is_plain_annotation(node: ast.expr, module: _Module) -> bool:
+    if isinstance(node, ast.Constant):
+        return node.value is None or isinstance(node.value, str)
+    if isinstance(node, ast.Subscript):
+        inner = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        return (isinstance(node.value, ast.Name)
+                and node.value.id in ("list", "dict", "tuple", "set", "frozenset", "type")
+                and module.is_builtin(node.value.id)
+                and all(_is_plain_annotation(n, module) for n in inner))
+    return (isinstance(node, ast.Name) and module.is_builtin(node.id)
+            and isinstance(getattr(builtins, node.id), type))
+
+
+def _is_immutable(node: ast.expr) -> bool:
+    if isinstance(node, ast.Tuple):
+        return all(_is_immutable(n) for n in node.elts)
+    if isinstance(node, ast.UnaryOp):
+        node = node.operand
+    return isinstance(node, ast.Constant)
+
+
+def _is_plain_record(body: list[ast.stmt], kind: str, module: _Module) -> bool:
+    """Is this the body of a dataclass, NamedTuple or Enum that cannot raise or
+    run code of its own when the class is made?"""
+    seen: set[str] = set()
+    defaulted = False
+    for s in body:
+        if isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)):
+            continue
+        if isinstance(s, ast.AnnAssign) and kind != "enum" and isinstance(s.target, ast.Name):
+            name = s.target.id
+            if not _is_plain_annotation(s.annotation, module):
+                return False
+            if s.value is None:
+                if defaulted:
+                    return False  # a required field after a default raises
+            else:
+                defaulted = True
+                if not _is_literal(s.value) or (kind == "dataclass" and not _is_immutable(s.value)):
+                    return False
+        elif isinstance(s, ast.Assign) and len(s.targets) == 1 \
+                and isinstance(s.targets[0], ast.Name) and _is_literal(s.value):
+            name = s.targets[0].id
+        elif _is_plain_def(s, module):
+            name = s.name
+        else:
+            return False
+        # underscore names are hooks or reserved; `mro` is refused by Enum
+        if name.startswith("_") or name == "mro" or name in seen:
+            return False
+        seen.add(name)
+    return True
+
+
+def _is_harmless_class(stmt: ast.ClassDef, module: _Module) -> bool:
+    if stmt.keywords:
+        return False
+    if stmt.decorator_list:
+        if len(stmt.decorator_list) != 1 or stmt.bases:
+            return False
+        deco = stmt.decorator_list[0]
+        if isinstance(deco, ast.Call):
+            if deco.args or not all(k.arg == "frozen" and isinstance(k.value, ast.Constant)
+                                    and type(k.value.value) is bool for k in deco.keywords):
+                return False
+            deco = deco.func
+        return (module.means(deco, "dataclasses", "dataclass")
+                and _is_plain_record(stmt.body, "dataclass", module))
+    if len(stmt.bases) == 1:
+        for source, member, kind in (("enum", "Enum", "enum"), ("typing", "NamedTuple", "tuple")):
+            if module.means(stmt.bases[0], source, member):
+                return _is_plain_record(stmt.body, kind, module)
+    # a class body runs, and a user base class can register its subclasses
+    return (all(isinstance(b, ast.Name) and module.is_builtin(b.id) for b in stmt.bases)
+            and all(_is_harmless(s, module) for s in stmt.body))
+
+
+def _is_harmless(stmt: ast.stmt, module: _Module) -> bool:
+    """Can this statement be left out, when nothing needs a name it binds?
+
+    Only what is certain to do nothing else. Everything this says no to is
+    reported to the caller, because it may have changed what the function sees.
+    """
+    if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Pass, ast.Global)):
+        return True
+    if isinstance(stmt, ast.Expr):
+        return isinstance(stmt.value, ast.Constant)  # a docstring
+    if _is_main_guard(stmt) or id(stmt) in module.constants:
+        return not (isinstance(stmt, ast.AnnAssign) and _calls_something(stmt.annotation))
+    if isinstance(stmt, ast.If):  # never true when the program runs
+        return not stmt.orelse and module.means(stmt.test, "typing", "TYPE_CHECKING")
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return _is_plain_def(stmt, module)
+    if isinstance(stmt, ast.ClassDef):
+        return _is_harmless_class(stmt, module)
+    if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        plain = all(isinstance(n, (ast.Name, ast.Tuple, ast.List, ast.Starred, ast.Store))
+                    for t in targets for n in ast.walk(t))
+        if isinstance(stmt, ast.AnnAssign) and _calls_something(stmt.annotation):
+            return False
+        return plain and (stmt.value is None or _is_literal(stmt.value))
+    return False
+
+
+def _global_names(source: str, mode: str = "exec") -> tuple[set[str], set[str]]:
+    """(global names `source` reads, global names it binds)."""
+    reads: set[str] = set()
+    binds: set[str] = set()
+
+    def visit(table: symtable.SymbolTable, top: bool) -> None:
+        for sym in table.get_symbols():
+            name = sym.get_name()
+            bound = sym.is_assigned() or sym.is_imported() or sym.is_namespace()
+            if (top or sym.is_global()) and bound:
+                binds.add(name)
+            if sym.is_referenced() and (top or sym.is_global()):
+                reads.add(name)
+        for child in table.get_children():
+            visit(child, False)
+
+    visit(symtable.symtable(source, "<extracted>", mode), True)
+    return reads, binds
+
+
+def _py_extract(code: str, name: str, call: str | None = None) -> dict | None:
+    """ast-based extraction for python: the LAST top-level definition of
+    `name`, every import, and every top-level statement that binds or changes a
+    name they need, in source order, repeated until nothing new is needed.
+
+    This reads the source and cannot follow what running it does, so `doubts`
+    lists what could make the result differ from the original: statements left
+    out that are not certainly harmless, and names nothing here defines.
+    """
     try:
         tree = ast.parse(code)
-    except SyntaxError as exc:
+        # also rejects what parses but cannot compile, such as use before `global`
+        compile(code, "<extracted>", "exec", dont_inherit=True)
+    except (SyntaxError, ValueError) as exc:
         return {"ok": False, "error": f"parse error: {exc}"}
 
-    target = next((n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    target = next((n for n in reversed(tree.body)
+                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                    and n.name == name), None)
     if target is None:
         return {"ok": False, "error": f"function '{name}' not found"}
 
-    # names the target body references (Load context)
-    referenced = {n.id for n in ast.walk(target)
-                  if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    call_reads: set[str] = set()
+    if call:
+        try:
+            call_reads = _global_names(call, "eval")[0]
+        except SyntaxError as exc:
+            return {"ok": False, "error": f"parse error in call: {exc}"}
 
-    imports: list[ast.stmt] = []
-    helpers: list[ast.stmt] = []
-    for stmt in tree.body:
-        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-            imports.append(stmt)
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) \
-                and stmt.name in referenced and stmt is not target:
-            helpers.append(stmt)
-            referenced |= {n.id for n in ast.walk(stmt)
-                           if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    module_names = _Module(tree)
+    keep = {i for i, stmt in enumerate(tree.body)
+            if stmt is target or isinstance(stmt, (ast.Import, ast.ImportFrom))
+            or _sets_recursion_limit(stmt, module_names)}
+    #: statements too deeply nested to analyse
+    unjudged: set[int] = set()
+
+    def names_used(i: int) -> set[str]:
+        try:
+            return _names_used(tree.body[i])
+        except RecursionError:
+            unjudged.add(i)
+            # every name it spells: keeping too much is the safe mistake
+            return {n.id for n in ast.walk(tree.body[i]) if isinstance(n, ast.Name)}
+
+    # once per statement: the loop below looks at each many times
+    uses = [names_used(i) for i in range(len(tree.body))]
+    changes = [_names_changed(stmt) for stmt in tree.body]
+    ambient = set(dir(builtins))
+    needed = {name} | call_reads | uses[tree.body.index(target)]
+    # until nothing new is found: what is kept can need more
+    while True:
+        found = set()
+        for i, stmt in enumerate(tree.body):
+            if i in keep or _is_main_guard(stmt):
+                continue
+            mentioned = uses[i] - ambient
+            if changes[i] & needed or (
+                    isinstance(stmt, _MENTIONING) and mentioned & needed):
+                found.add(i)
+        if not found:
+            break
+        keep |= found
+        for i in found:
+            needed |= uses[i]
+
+    kept = [tree.body[i] for i in sorted(keep)]
+    reads, binds = _global_names(ast.unparse(ast.Module(body=kept, type_ignores=[])))
 
     import ast as _a
     # stdin preamble: parse whitespace-separated tokens into __cc_args
     preamble = _a.parse(
-        "import sys\n"
-        "__cc_line = sys.stdin.read().strip()\n"
+        # under another name, so a global the code calls `sys` stays its own
+        "import sys as __cc_sys\n"
+        "__cc_line = __cc_sys.stdin.read().strip()\n"
         "__cc_tokens = __cc_line.split() if __cc_line else []\n"
         "def __cc_conv(t):\n"
         "    try: return int(t)\n"
@@ -1158,13 +1608,34 @@ def _py_extract(code: str, name: str) -> dict | None:
         "    except ValueError: return t\n"
         "__cc_args = [__cc_conv(t) for t in __cc_tokens]\n"
     ).body
-    body: list[ast.stmt] = [*imports, *helpers, target, *preamble,
-                            *_a.parse(f"\n__cc_result = {name}(*__cc_args)\n"
+    provided = {"sys"} & (call_reads - binds)  # `call` may use it unimported
+    if provided:
+        preamble += _a.parse("import sys").body
+    body: list[ast.stmt] = [*kept, *preamble,
+                            *_a.parse(f"\n__cc_result = {call or name + '(*__cc_args)'}\n"
                                       f"print(__cc_result)").body]
     module = ast.Module(body=body, type_ignores=[])
     ast.fix_missing_locations(module)
+
+    doubts = []
+    # split as ast numbers lines: str.splitlines also breaks on form feeds
+    lines = code.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    left_out = [f"line {s.lineno}: {lines[s.lineno - 1].strip()[:80]}"
+                for i, s in enumerate(tree.body)
+                if i not in keep and (i in unjudged or not _is_harmless(s, module_names))]
+    if left_out:
+        doubts.append("left out, though it may change what the function sees: "
+                      + "; ".join(left_out))
+    known = binds | set(dir(builtins)) | {"__file__", "__builtins__", "__annotations__"}
+    unresolved = (reads - known) | (call_reads - known - {"sys"})
+    if unresolved:
+        doubts.append("nothing kept defines: " + ", ".join(sorted(unresolved)))
+    if _looks_names_up(tree, [*kept, *([ast.parse(call, mode="eval")] if call else [])],
+                       provided):
+        doubts.append("names are looked up at run time, so one that was left out "
+                      "may be wanted")
     return {"ok": True, "program": ast.unparse(module),
-            "signature": ast.unparse(target.args)}
+            "signature": ast.unparse(target.args), "doubts": doubts}
 
 
 def _generic_extract(code: str, name: str, language: str) -> dict | None:
@@ -1200,37 +1671,42 @@ def extract_function(code: str, language: str, function_name: str,
                      call: str | None = None,
                      test_inputs: list[str] | None = None,
                      timeout: int = 15) -> dict:
-    """Extract `function_name` from `code` with its dependency closure, build
-    a standalone runner, and execute it on `test_inputs` in the sandbox.
+    """Extract `function_name` from `code` with what it needs.
 
-    python3 gets exact ast extraction (imports + referenced helper functions).
-    Other languages get best-effort block extraction (imports + function body).
-    The runner calls the function with args parsed from stdin; pass `call` to
-    override (e.g. 'fib(int(sys.stdin.readline()))').
+    python3 is extracted from its syntax tree (see `_py_extract`) and run in the
+    sandbox on `test_inputs`. `passed` is null, with a `warning`, when the
+    extraction cannot be shown to behave like the original. An
+    `if __name__ == "__main__":` block is skipped, as it is on import. The runner calls the function with args parsed
+    from stdin; pass `call` to override (e.g. 'fib(int(sys.stdin.readline()))').
+
+    Other languages get best-effort block extraction (imports + function body)
+    and are NOT run, with or without `call`: `executed` is false, `passed` is
+    null and there are no `runs`, because nothing was tested.
     """
     language = executor.registry.canonical(language) or language
     if language == "python3":
-        ex = _py_extract(code, function_name)
+        try:
+            ex = _py_extract(code, function_name, call)
+        except (RecursionError, MemoryError):
+            return {"ok": False, "error": "parse error: code is nested too deeply to analyse"}
         if ex is None or not ex.get("ok"):
             return ex or {"ok": False, "error": "extraction failed"}
         program = ex["program"]
-        if call:
-            program = program.replace(
-                "__cc_result = " + function_name + "(*__cc_args)",
-                f"__cc_result = {call}")
     else:
         ex = _generic_extract(code, function_name, language)
         if not ex.get("ok"):
             return ex
-        program = ex["program"]
-        # no auto-runner for non-python without a call expression
-        if not call:
-            return {"ok": True, "language": language,
-                    "function": function_name,
-                    "extracted_program": program,
-                    "warning": "pass `call` (a valid expression in the target "
-                               "language) to execute; only extraction done",
-                    "signature": ex.get("signature")}
+        return {"ok": True, "language": language,
+                "function": function_name,
+                "extracted_program": ex["program"],
+                "signature": ex.get("signature"),
+                "executed": False,
+                "passed": None,
+                "warning": "extracted only, nothing was run. Check that every "
+                           "helper, constant and type the function uses is in "
+                           "extracted_program (only import lines and the "
+                           "function's own block are kept), then add your call "
+                           "and run it with execute_code"}
 
 # The FULL set, not DEFAULT_EDGE_INPUTS[:4]. The slice kept '', '0', '1', '-1'
     # and discarded '10', '100' and '0.1\n0.2' — the multi-digit cases and the
@@ -1255,10 +1731,17 @@ def extract_function(code: str, language: str, function_name: str,
                      "stdout": (r.get("stdout") or "")[:400],
                      "stderr": (r.get("stderr") or "")[:200],
                      "verdict": r.get("verdict")})
-    return {
+    result = {
         "ok": True, "language": language, "function": function_name,
         "extracted_program": program,
         "signature": ex.get("signature"),
+        "executed": True,
         "runs": runs,
         "passed": all(r["ok"] for r in runs),
     }
+    # The runs are still shown, but they may not be what the original does.
+    if ex["doubts"]:
+        result["passed"] = None
+        result["warning"] = ("no verdict: the extracted program may not behave like the "
+                             "original. " + ". ".join(ex["doubts"]))
+    return result

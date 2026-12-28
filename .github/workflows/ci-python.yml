@@ -263,6 +263,9 @@ jobs:
       - name: translation verification gate
         shell: bash
         run: uv run --no-sync --no-build python tests/test_translation_verify.py
+      - name: extract_function gate
+        shell: bash
+        run: uv run --no-sync --no-build python tests/test_extract_function.py
       # the grade vocabulary (cross_checked / solver_proven / ungraded,
       # plus the reserved executed) derived from evidence verify_translation,
       # verify_optimization and z3_check already emit. Mostly pure — fixtures are

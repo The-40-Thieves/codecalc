@@ -331,8 +331,9 @@ network-blocking shim. Each has a security-relevant design decision:
     corrected under item 8 applied here too: a sub-noise-floor optimization
     whose only gate was correctness could be accepted on the strength of both
     versions crashing. Same fix, same tests.
-12. **extract_function**: python3 extraction is ast-exact (no regex on code);
-    the generated runner only reads stdin and prints the function result —
+12. **extract_function**: python3 is read from its syntax tree (no regex on
+    code) and run, with no verdict when the result may differ from the original;
+    other languages are extracted and not run. The generated runner only reads stdin and prints the function result —
     no eval of user strings beyond the already-sandboxed execution path. The
     `call` override is inserted into the generated program, which runs only
     inside the sandbox.

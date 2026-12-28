@@ -2118,6 +2118,103 @@ check("the MCP tool tests the full default set",
       _srv.get("total") == len(translation.DEFAULT_EDGE_INPUTS),
       f"-> total={_srv.get('total')} of {len(translation.DEFAULT_EDGE_INPUTS)}")
 
+# ── THE-2129: a cut-off output is never a pass ──────────────────────────────
+_cut = ok("0\n1\n", output_truncated=True)
+check("a cut output is inconclusive", classify_case(_cut, _cut)[0] == "inconclusive")
+check("one cut side is enough", classify_case(ok("0\n1\n"), _cut)[0] == "inconclusive")
+check("a port that does not compile is still wrong",
+      classify_case(_cut, compile_error())[0] == "mismatch")
+_r = aggregate([("match", ""), ("inconclusive", "x")], truncated=1)
+check("one cut case stops a pass", _r["passed"] is False and _r["output_truncated"] == 1
+      and "limit" in (_r["reason"] or ""), f"-> {_r}")
+check("inconclusive for another reason still passes",
+      aggregate([("match", ""), ("inconclusive", "x")])["passed"])
+
+_A = "for i in range(20000): print(i)"
+_B = "for i in range(20000): print(i if i < 15000 else -i)"
+_NODE_B = "for (let i = 0; i < 20000; i++) console.log(i < 15000 ? i : -i)"
+_r = translation.verify_translation("python3", _A, "python3", _B, [""])
+check("20,000 lines that differ from 15,000 do not pass",
+      _r["passed"] is False and _r["output_truncated"] == 1, f"-> {_r['reason']}")
+_g = grades.grade_verify_translation(_r, "python3", "python3")
+check("  ...and is not graded, with the cut named",
+      _g["grade"] == grades.UNGRADED and "limit" in _g["grade_basis"], _g["grade_basis"])
+_v = optimization.verify_optimization(_A, _B, "python3", test_inputs=[""])
+check("verify_optimization does not call a cut output a proven difference",
+      _v["accepted"] is False and _v["reason"] == "equivalence not verified"
+      and "limit" in _v["detail"], f"-> {_v['reason']}: {_v.get('detail')}")
+_e = compare_edge_cases({"python3": _A, "node": _NODE_B}, [""])
+check("compare_edge_cases says it was cut",
+      _e["output_truncated"] == 1 and _e["inconclusive"] == [""]
+      and all(run["output_truncated"] is True for run in _e["results"][0]["runs"].values()),
+      f"-> {_e.get('output_truncated')} {_e.get('inconclusive')}")
+_e = compare_edge_cases({"python3": "print('a' * 500 + 'b')",
+                         "node": "console.log('a'.repeat(500) + 'c')"}, [""])
+check("compare_edge_cases compares past the part it shows",
+      _e["divergence_count"] == 1 and _e["output_truncated"] == 0 and _e["inconclusive"] == [],
+      f"-> {_e['divergence_count']}")
+
+
+# ── a certain mismatch survives a cut ───────────────────────────────────────
+for _mark in ("\n…[truncated]", "\n...[truncated]"):
+    check("cut: kept parts that already differ are a mismatch",
+          classify_case(ok("1\n2" + _mark, output_truncated=True),
+                        ok("1\n3" + _mark, output_truncated=True))[0] == "mismatch")
+    check("cut: equal kept prefixes of different lengths are inconclusive",
+          classify_case(ok("1\n2\n3" + _mark, output_truncated=True),
+                        ok("1\n2" + _mark, output_truncated=True))[0] == "inconclusive")
+    check("cut: a printed marker never makes a match",
+          classify_case(ok("1" + _mark, output_truncated=True),
+                        ok("1" + _mark, output_truncated=True))[0] == "inconclusive")
+check("cut: one side failed and the other succeeded is a mismatch",
+      classify_case(ok("1", output_truncated=True), rte())[0] == "mismatch"
+      and classify_case(rte(output_truncated=True), ok("1"))[0] == "mismatch")
+check("cut: two failures stay inconclusive",
+      classify_case(rte(stdout="1", output_truncated=True), rte(stdout="2"))[0] == "inconclusive")
+
+_FLOOD = "import sys\nsys.stderr.write('x' * 200000)\nprint({})"
+_r = translation.verify_translation("python3", _FLOOD.format(1), "python3", _FLOOD.format(2), [""])
+check("a stderr flood does not hide 1 against 2",
+      _r["mismatched"] == 1 and _r["output_truncated"] == 1 and _r["passed"] is False, f"-> {_r['reason']}")
+_r = translation.verify_translation("python3", _FLOOD.format(1), "python3", _FLOOD.format(1), [""])
+check("a stderr flood with equal output is inconclusive",
+      _r["inconclusive"] == 1 and _r["passed"] is False, f"-> {_r['reason']}")
+_v = optimization.verify_optimization(_FLOOD.format(1), _FLOOD.format(1), "python3", test_inputs=[""])
+check("nothing mismatched is never worded as not equivalent",
+      _v["reason"] == "equivalence not verified", f"-> {_v['reason']}")
+_v = optimization.verify_optimization("import sys\nsys.exit(1)", "import sys\nsys.exit(1)",
+                                      "python3", test_inputs=[""])
+check("  ...including when both programs fail", _v["reason"] == "equivalence not verified", f"-> {_v['reason']}")
+
+_e = compare_edge_cases({"python3": "print('a' * 500 + 'b')",
+                         "node": "console.log('a'.repeat(500) + 'c')"}, [""])
+_d = _e["divergences"][0]
+check("a divergence past the shown part says where it starts",
+      _d.get("differs_at") == 500 and _d.get("excerpts") == {"python3": "b", "node": "c"},
+      f"-> {_d.get('differs_at')} {_d.get('excerpts')}")
+_e = compare_edge_cases({"python3": "print('b')", "node": "console.log('c')"}, [""])
+check("a divergence that shows needs no offset", "differs_at" not in _e["divergences"][0])
+
+
+# ── a stdout with no cut marker is complete ─────────────────────────────────
+_M = "\n…[truncated]"
+_cutflag = {"output_truncated": True}
+check("only stderr cut: 1 against 12 is a certain mismatch",
+      classify_case(ok("1", **_cutflag), ok("12", **_cutflag))[0] == "mismatch")
+check("a whole output shorter than what the cut one kept is a mismatch",
+      classify_case(ok("1"), ok("12" + _M, **_cutflag))[0] == "mismatch")
+check("a printed marker on an uncut run is text, and a cut run that agrees stays open",
+      classify_case(ok("1" + _M), ok("1" + _M, **_cutflag))[0] == "inconclusive")
+check("a printed marker cannot make an uncertain pair certain",
+      classify_case(ok("1" + _M, **_cutflag), ok("12" + _M, **_cutflag))[0] == "inconclusive"
+      and classify_case(ok("1" + _M, **_cutflag), ok("12", **_cutflag))[0] == "inconclusive"
+      and classify_case(ok("1\n…[truncated]\n...[truncated]", **_cutflag),
+                        ok("1\n…[truncated]x", **_cutflag))[0] == "inconclusive")
+_r = translation.verify_translation("python3", "import sys\nsys.stderr.write('x' * 200000)\nprint(1)",
+                                    "python3", "import sys\nsys.stderr.write('x' * 200000)\nprint(12)", [""])
+check("a stderr flood does not hide 1 against 12", _r["mismatched"] == 1, f"-> {_r['reason']}")
+
+
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else
       "\n=== ALL TRANSLATION-VERIFICATION TESTS PASS ===")
 sys.exit(1 if FAILS else 0)

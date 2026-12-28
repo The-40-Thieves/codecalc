@@ -3072,7 +3072,8 @@ def compare_edge_cases(snippets: Annotated[dict[str, str], Field(description="La
     Default inputs cover empty, zero, negative, and float-precision cases:
     ['', '0', '1', '-1', '10', '100', '0.1\\n0.2']. Returns a per-input
     matrix plus a divergences list where languages disagree on identical
-    input.
+    input. Inputs listed in `inconclusive` were not fully compared, so
+    divergence_count 0 alone is not agreement.
     """
     return translation.compare_edge_cases(snippets, inputs=inputs)
 
@@ -3117,15 +3118,15 @@ def verify_optimization(original: Annotated[str, Field(description="Baseline pro
 
 @mcp.tool(group="analysis")
 def extract_function(code: Annotated[str, Field(description="Source containing the function to extract, plus its imports and helpers")],
-                     language: Annotated[str, Field(description="Language `code` is written in; python3 gets exact ast extraction, others best-effort block extraction")],
+                     language: Annotated[str, Field(description="Language `code` is written in; python3 gets ast extraction, others best-effort block extraction")],
                      function_name: Annotated[str, Field(description="Name of the function within `code` to extract into a standalone program")],
-                     call: Annotated[str | None, Field(description="Call expression to invoke the extracted function; required for non-python3 languages")] = None,
-                     test_inputs: Annotated[list[str] | None, Field(description="Inputs to run the extracted program with, one run per input")] = None) -> dict[str, Any]:
+                     call: Annotated[str | None, Field(description="Call expression to invoke the extracted function; python3 only, other languages are not run")] = None,
+                     test_inputs: Annotated[list[str] | None, Field(description="Inputs to run the extracted python3 program with, one run per input")] = None) -> dict[str, Any]:
     """Extract a named function (with its imports + referenced helpers) into a
     standalone program and run it in the sandbox.
 
-    python3 gets exact ast extraction; other languages best-effort block
-    extraction (pass `call` to execute non-python). Returns the extracted
+    python3 gets ast extraction; other languages best-effort block
+    extraction (`passed` null: no verdict). Returns the extracted
     program and per-input runs.
     """
     return optimization.extract_function(code, language, function_name,

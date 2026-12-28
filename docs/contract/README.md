@@ -1,7 +1,23 @@
 # The codecalc result contract
 
-**Current version: `1.21.0`** · Schema: [`result-v1.schema.json`](result-v1.schema.json) ·
+**Current version: `1.22.0`** · Schema: [`result-v1.schema.json`](result-v1.schema.json) ·
 Source of truth: [`codecalc/contract.py`](../../codecalc/contract.py)
+
+`1.22.0` is a MINOR bump over `1.21.0`. It additively discloses cut-off output
+on the two comparison results:
+
+* **`output_truncated` (integer)** on `translation_verification`, the
+  `verification` object inside `optimization_verification`, and
+  `edge_case_comparison`: how many test inputs had output over the cap. In the
+  first two, any such input makes `passed` false, where an earlier version could
+  report a pass on the first part of the output. It is `inconclusive` unless a
+  difference is certain (one side failed, or the kept stdouts already differ),
+  in which case it stays a `mismatch`.
+* **`inconclusive` (array of inputs)** on `edge_case_comparison`, and
+  **`output_truncated` (boolean)** on each of its per-language runs. An input
+  listed there was not fully compared. Every other input is now compared on its
+  whole output, not on the 300 characters shown, and a divergence past those
+  carries `differs_at` and `excerpts`.
 
 `1.21.0` is a MINOR bump over `1.20.0`, additively adding two disclosure
 surfaces across execution results:

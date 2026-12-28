@@ -10,9 +10,9 @@ This project versions **two** things, and they are not the same number.
 | What | Where | Current |
 |---|---|---|
 | The **package** — the tool surface, the CLI, the Python API | `pyproject.toml`, `executor/Cargo.toml`, this file | see `version` in [`pyproject.toml`](pyproject.toml) — this cell is not re-typed on every release |
-| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.21.0` |
+| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.22.0` |
 
-The contract is at `1.21.0` and the package is at `0.x` because those claims are
+The contract is at `1.22.0` and the package is at `0.x` because those claims are
 genuinely different. The result contract has a published JSON Schema, a
 documented MAJOR/MINOR/PATCH policy, a twelve-month deprecation window, and a
 gate that fails if the schema drifts from the code — it is stable and says so.
@@ -118,6 +118,9 @@ behind it.
   longer verifies an `RS256` token. `ALLOWED_ALGORITHMS` still gates the set.
 
 ### Fixed
+
+- **A comparison whose output was cut never passes (`codecalc/translation.py`, `codecalc/optimization.py`).** `verify_translation` could report `passed: true` when only the first part of an output had been compared. A cut input now fails the check: it is a `mismatch` when a difference is certain (one side failed, or the kept stdouts already differ) and `inconclusive` otherwise. `verify_optimization` says `equivalence not verified` whenever nothing mismatched. `compare_edge_cases` lists cut inputs in `inconclusive`, compares whole outputs rather than their first 300 characters, and reports `differs_at` and `excerpts` for a difference past the shown part. Contract `1.22.0` adds `output_truncated`, `inconclusive`, `differs_at` and `excerpts`.
+- **`extract_function` reports a pass only when the call ran (`codecalc/optimization.py`).** Languages other than Python are now extracted and not run: `executed: false`, `passed: null`, no `runs` (before, `passed: true` could be reported without the call ever running). Python extraction uses the last definition of the function and keeps every top-level statement that binds or changes a name it needs. `passed` is `null`, with a `warning`, when something left out may matter, a name is undefined, or names are looked up at run time, including through `sys.modules`, `__main__`, `inspect` or `importlib`. Common harmless lines (literal arithmetic, `TYPE_CHECKING` blocks, dataclass, Enum and NamedTuple definitions, a literal `sys.setrecursionlimit`) still allow a verdict.
 
 - **Kotlin is no longer listed as available without its compiler (`codecalc/executor.py`, `executor/src/main.rs`, THE-2162):** `list_languages` and `--probe` now need `kotlinc` as well as `java`.
 
