@@ -1,8 +1,11 @@
-"""extract_function reports a pass only when the call ran (THE-2127).
+"""extract_function reports a pass only when the extraction matched the original.
 
 Two ways it used to claim more than it had shown. A non-python function with a
 `call` was "run" as the bare definition, without the call, and reported as
 passed. A python function lost the constants and classes it needs.
+
+A python3 pass now rests on running the original and the extraction side by
+side; nothing is concluded from reading the source alone.
 """
 
 from __future__ import annotations
@@ -62,8 +65,9 @@ check("a helper's helper is kept", out(r) == "7", f"-> {out(r)}")
 r = extract_function("BASE = 10\nSTEP = BASE * 2\ndef f(x): return x + STEP\nUNUSED = 1/0",
                      "python3", "f", test_inputs=["1"])
 check("a constant's own constant is kept, in order", out(r) == "21", f"-> {out(r)}")
-check("an unused assignment is left out, and named since it is not a literal",
-      "UNUSED" not in r["extracted_program"] and r["passed"] is None and "UNUSED" in r.get("warning", ""))
+check("an unused assignment is left out, and an original that fails on it gives no verdict",
+      "UNUSED" not in r["extracted_program"] and r["passed"] is None and "original" in r.get("warning", ""),
+      f"-> {r.get('passed')} {r.get('warning')}")
 
 # ── nothing that matters is left out ────────────────────────────────────────
 # Each program is judged against itself run whole: the extraction either gives
@@ -87,8 +91,8 @@ agrees("for loop", "T = 0\nfor i in range(5): T += i\ndef f(): return T", True)
 agrees("conditional rebinding", "K = 1\nif True: K = 2\ndef f(): return K", True)
 r = agrees("setup() sets a global",
            "K = 1\ndef setup():\n    global K\n    K = 2\nsetup()\ndef f(): return K")
-check("  ...and the warning names the left-out line",
-      r.get("passed") is None and "setup()" in r.get("warning", ""), f"-> {r.get('warning')}")
+check("  ...and the reason names the input",
+      r.get("passed") is False and "input 1" in r.get("reason", ""), f"-> {r.get('reason')}")
 agrees("init() appends to a list", "L = []\ndef init(): L.append(1)\ninit()\ndef f(): return len(L)")
 agrees("attribute assignment", "class C: n = 1\nC.n = 7\ndef f(): return C.n", True)
 agrees("registering decorator",
@@ -108,8 +112,8 @@ r = extract_function("'''doc'''\nimport os\nN = -1\nPAIR = (1, [2])\nclass E(Exc
 check("harmless leftovers raise no warning", r["passed"] is True and "warning" not in r, f"-> {r.get('warning')}")
 agrees("name looked up at run time", "K = 2\ndef f(): return globals().get('K', 0)")
 r = extract_function("def f(): return missing", "python3", "f", test_inputs=[""])
-check("an unresolved name is listed and there is no verdict",
-      r["passed"] is None and "missing" in r.get("warning", ""), f"-> {r.get('passed')} {r.get('warning')}")
+check("a name the original lacks too gives no verdict",
+      r["passed"] is None and "original" in r.get("warning", ""), f"-> {r.get('passed')} {r.get('warning')}")
 
 
 # ── looked up through the module ────────────────────────────────────────────
@@ -129,15 +133,15 @@ for _name, _head, _mod in (
         ("imported import_module", "from importlib import import_module as load", "load(__name__)"),
         ("__import__", "", "__import__(__name__)")):
     r = agrees(f"{_name} lookup", _head + "\n" + _HANDLER.replace("@MOD@", _mod))
-    check(f"  ...{_name} gives no verdict", r.get("passed") is None and bool(r.get("warning")),
-          f"-> {r.get('passed')}")
+    check(f"  ...{_name} is reported as different",
+          r.get("passed") is False and bool(r.get("reason")), f"-> {r.get('passed')}")
 agrees("a literal read through sys.modules",
        "import sys\nK = 2\ndef f(): return getattr(sys.modules[__name__], 'K', 0)")
 agrees("inspect lookup",
        "import inspect\nK = 2\ndef f(): return inspect.currentframe().f_back.f_globals.get('K', 0)")
 r = extract_function("import sys\nimport inspect\ndef f():\n    print('', file=sys.stderr)\n    return 1",
                      "python3", "f", test_inputs=[""])
-check("an ordinary use of sys, or an unused import, raises no doubt", r["passed"] is True,
+check("an ordinary use of sys, or an unused import, passes", r["passed"] is True,
       f"-> {r.get('warning')}")
 
 # ── locals and parameters are not globals ───────────────────────────────────
@@ -151,14 +155,11 @@ agrees("a global read by a nested function",
        "K = 3\nK += 1\ndef f():\n    def g(): return K\n    return g()", True)
 agrees("a global read in a class body", "K = 3\nclass C:\n    K = K + 1\ndef f(): return C.K", True)
 
-# ── walrus, sys, form feeds ─────────────────────────────────────────────────
+# ── walrus, sys ─────────────────────────────────────────────────────────────
 agrees("walrus in an omitted default", "K = 1\ndef g(y=(K := 5)): pass\ndef f(): return K", True)
 agrees("a global named sys", "sys = 'mine'\ndef f(): return sys", True)
 r = extract_function("def f(x): return x", "python3", "f", call="f(sys.maxsize > 0)", test_inputs=[""])
 check("call may still use sys", out(r) == "True", f"-> {out(r)} {r.get('warning')}")
-r = extract_function("def f(): return 1\n\x0c\ndef setup(): pass\nsetup()", "python3", "f", test_inputs=[""])
-check("a form feed does not shift the warning's line text", "line 4: setup()" in r.get("warning", ""),
-      f"-> {r.get('warning')}")
 
 
 # ── common harmless lines still get a verdict ───────────────────────────────
@@ -167,75 +168,113 @@ def verdict(name, code, call="f()"):
     agrees(name, code, True, call)
 
 
-def doubted(name, code):
-    """A lookalike of a harmless line: no verdict."""
-    r = extract_function(code, "python3", "f", call="f()", test_inputs=[""])
-    check(f"{name}: no verdict", r.get("passed") is None and bool(r.get("warning")),
-          f"-> passed={r.get('passed')} {r.get('warning', '')[-120:]}")
-
-
 F = "\ndef f(): return 1"
 
 verdict("arithmetic on literals", "DAY = 60 * 60 * 24\nMASK = (1 << 32) - 1\nNEG = -5 + +2" + F)
-verdict("arithmetic on constants", "A = 8\nB = A * A\nC: int = B << 2" + F)
-doubted("a rebound constant", "A = 2\nA = 3\nB = A * 2" + F)
-doubted("a constant a function rebinds", "A = 2\ndef g():\n    global A\n    A = 'x'\nB = A * 2" + F)
-doubted("a constant used before it is bound", "B = A * 2\nA = 2" + F)
-doubted("a constant bound conditionally", "if not 1: A = 2\nB = A * 2" + F)
-doubted("a huge shift", "B = 1 << 10**9" + F)
-doubted("a huge shift of a constant", "N = 1000000000\nB = 1 << N" + F)
-doubted("repeated squaring", "A = 1 << 4000\nB = A * A * A" + F)
-doubted("a float overflow that raises", "A = 1 << 4000\nB = A * 1.5" + F)
-doubted("division", "B = 1 / 0" + F)
-doubted("a string repeated", "B = 'x' * 1000" + F)
-
 verdict("TYPE_CHECKING", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import os" + F)
-verdict("typing.TYPE_CHECKING", "import typing\nif typing.TYPE_CHECKING:\n    import os" + F)
-doubted("a TYPE_CHECKING of one's own", "TYPE_CHECKING = True\nif TYPE_CHECKING:\n    print('x')" + F)
-doubted("a rebound TYPE_CHECKING",
-        "from typing import TYPE_CHECKING\nTYPE_CHECKING = True\nif TYPE_CHECKING:\n    print('x')" + F)
-doubted("a patched typing.TYPE_CHECKING",
-        "import typing\ntyping.TYPE_CHECKING = True\nif typing.TYPE_CHECKING:\n    print('x')" + F)
-doubted("TYPE_CHECKING with an else",
-        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    pass\nelse:\n    print('x')" + F)
-
 verdict("dataclass", "from dataclasses import dataclass\n@dataclass\nclass P:\n    x: int\n    y: int = 0" + F)
-verdict("frozen dataclass", "import dataclasses\n@dataclasses.dataclass(frozen=True)\nclass P:\n    x: int = 1" + F)
-doubted("a rebound dataclass",
-        "from dataclasses import dataclass\ndef dataclass(c):\n    print(c)\n    return c\n@dataclass\nclass P: pass" + F)
-doubted("someone else's dataclass", "from mylib.dataclasses import dataclass\n@dataclass\nclass P: pass" + F)
-doubted("a mutable dataclass default", "from dataclasses import dataclass\n@dataclass\nclass P:\n    x: list = []" + F)
-doubted("a default before a required field",
-        "from dataclasses import dataclass\n@dataclass\nclass P:\n    x: int = 1\n    y: int" + F)
-
 verdict("property, staticmethod, classmethod",
         "class P:\n    @property\n    def a(self): return 1\n    @staticmethod\n    def b(): pass\n"
         "    @classmethod\n    def c(cls): pass" + F)
-doubted("a rebound property", "def property(g):\n    print(g)\nclass P:\n    @property\n    def a(self): return 1" + F)
-doubted("a star import that may rebind", "from os.path import *\nclass P:\n    @staticmethod\n    def a(): pass" + F)
-
-verdict("Enum", "from enum import Enum\nclass C(Enum):\n    RED = 1\n    BLUE = 2\n    def show(self): return 1" + F)
-verdict("enum.Enum", "import enum\nclass C(enum.Enum):\n    RED = 1" + F)
+verdict("Enum", "from enum import Enum\nclass C(Enum):\n    RED = 1\n    def show(self): return 1" + F)
 verdict("NamedTuple", "from typing import NamedTuple\nclass P(NamedTuple):\n    x: int\n    y: int = 0" + F)
-doubted("another module's enum", "from mylib import enum\nclass C(enum.Enum):\n    RED = 1" + F)
-doubted("a module renamed to enum", "import mylib as enum\nclass C(enum.Enum):\n    RED = 1" + F)
-doubted("a relative enum", "from .enum import Enum\nclass C(Enum):\n    RED = 1" + F)
-doubted("a rebound Enum", "from enum import Enum\nclass Enum:\n    def __init_subclass__(c): print(c)\nclass C(Enum): pass" + F)
-doubted("an Enum that runs code", "from enum import Enum\nclass C(Enum):\n    RED = 1\n    def __init__(self, v): print(v)" + F)
-doubted("a repeated Enum name", "from enum import Enum\nclass C(Enum):\n    RED = 1\n    RED = 2" + F)
-doubted("a NamedTuple default before a required field",
-        "from typing import NamedTuple\nclass P(NamedTuple):\n    x: int = 1\n    y: int" + F)
-
 DEEP = "def g(n): return 0 if n == 0 else g(n - 1) + 1\ndef f(): return g(5000)"
 verdict("setrecursionlimit", "import sys\nsys.setrecursionlimit(20000)\n" + DEEP)
-verdict("setrecursionlimit imported by name",
-        "from sys import setrecursionlimit\nsetrecursionlimit(20000)\n" + DEEP)
-r = extract_function("import sys\nsys.setrecursionlimit(20000)\n" + DEEP, "python3", "f", test_inputs=[""])
-check("setrecursionlimit is kept, not left out", "sys.setrecursionlimit(20000)" in r["extracted_program"])
-doubted("a computed recursion limit", "import sys\nsys.setrecursionlimit(len('ab') * 1000)" + F)
-doubted("a recursion limit out of range", "import sys\nsys.setrecursionlimit(1)" + F)
-doubted("someone else's sys", "import mylib as sys\nsys.setrecursionlimit(5000)" + F)
+verdict("a computed setrecursionlimit", "import sys\nN = 20000\nsys.setrecursionlimit(N)\n" + DEEP)
 
+
+# ── a verdict rests on running both ─────────────────────────────────────────
+def judged(name, code, want, say="", call=None, inputs=("",), printed=None):
+    """`passed` is `want`; a false or null verdict says why, containing `say`."""
+    r = extract_function(code, "python3", "f", call=call, test_inputs=list(inputs))
+    why = r.get("reason" if want is False else "warning", "")
+    ok = r.get("passed", 0) is want and (want is True or say in why)
+    if printed is not None:
+        ok = ok and out(r) == printed
+    check(name, ok, f"-> passed={r.get('passed')} {out(r)!r} {why or r.get('error', '')}")
+    return r
+
+
+judged("a default that consumes an iterator",
+       "values = iter([1, 2])\ndef unused(x=1 in values): pass\ndef f(): return next(values)",
+       False, "different result")
+judged("a default that raises", "def unused(x=1/0): pass\ndef f(): return 1", None, "original")
+judged("an unpacking that raises", "a, b = (1,)" + F, None, "original")
+judged("a bool base", "class U(bool): pass" + F, None, "original")
+judged("duplicate bases", "class U(int, int): pass" + F, None, "original")
+judged("TYPE_CHECKING before its import",
+       "if TYPE_CHECKING: pass\nfrom typing import TYPE_CHECKING" + F, None, "original")
+judged("an exit before the call", "def f(): return 1\nif f: raise SystemExit(0)", None, "original")
+judged("an os._exit before the call", "import os\ndef f(): return 1\nif f: os._exit(0)", None, "original")
+judged("a call that never calls", "def f(): return 1", None, "did not run", call="42")
+judged("a result computed at import", "def f(): return 1\nR = f()", None, "did not run", call="R")
+judged("a coroutine nobody awaits", "async def f(): return 1", None, "did not run")
+judged("a generator nobody advances", "def f(): yield 1", None, "did not run")
+judged("an awaited coroutine", "import asyncio\nasync def f(): return 1", True, call="asyncio.run(f())",
+       printed="1")
+judged("an advanced generator", "def f(): yield 1", True, call="list(f())", printed="[1]")
+judged("a decorated function",
+       "from functools import lru_cache\n@lru_cache\ndef f(): return 1", True, printed="1")
+judged("a function run on another thread",
+       "import threading\ndef f(): return 1\ndef g():\n    t = threading.Thread(target=f)\n"
+       "    t.start()\n    t.join()", True, call="g()")
+
+judged("a class body sets a global", "K = 1\nclass Setup:\n    global K\n    K = 2\ndef f(): return K",
+       True, printed="2")
+judged("a class body changes a global", "L = []\nclass Setup:\n    L.append(2)\ndef f(): return L",
+       True, printed="[2]")
+judged("a match capture", "match 3:\n    case K: pass\ndef f(): return K", True, printed="3")
+judged("a match mapping capture", "match {1: 2}:\n    case {**K}: pass\ndef f(): return K",
+       True, printed="{1: 2}")
+judged("a default in a class body",
+       "K = 3\nclass C:\n    def g(self, x=K): return x\n    K = 1\ndef f(): return C().g()",
+       True, printed="3")
+judged("a rebound __name__ turns the guard on",
+       "__name__ = '__main__'\nK = 1\nif __name__ == '__main__': K = 2\ndef f(): return K",
+       False, "input 1")
+judged("the module's annotations", "K: int = 2\nJ: int = 3\ndef f(): return J, 'K' in __annotations__",
+       True, printed="(3, True)")
+r = extract_function("x: MissingType = 1" + F, "python3", "f", test_inputs=[""])
+whole = executor.execute("python3", "x: MissingType = 1")  # deferred from 3.14
+check("an annotation that fails where annotations are eager",
+      r["passed"] is (True if whole["ok"] else None), f"-> {r['passed']}")
+
+judged("the harness does not take the name __cc_sys", "__cc_sys = 7\ndef f(): return __cc_sys",
+       True, printed="7")
+r = judged("a global named int", "int = 10\ndef f(x): return x + int", True, inputs=["2"], printed="12")
+whole = executor.execute("python3", r["extracted_program"], stdin="2")
+check("  ...and the extracted program runs on its own", whole.get("stdout", "").strip() == "12",
+      f"-> {whole.get('stderr', '')[-200:]}")
+judged("a global named print",
+       "def print(*a): pass\ndef f(): return 1\nprint()", True, printed="1")
+judged("a parameter named vars", "def f(vars=1): return vars + 1", True, printed="2")
+judged("spaces around call", "def f(): return 1", True, call="  f()  ", printed="1")
+r = judged("call may read stdin itself", "def f(x): return x", True,
+           call="f(int(sys.stdin.readline()))", inputs=["7"], printed="7")
+whole = executor.execute("python3", r["extracted_program"], stdin="7")
+check("  ...in the extracted program too", whole.get("stdout", "").strip() == "7",
+      f"-> {whole.get('stderr', '')[-200:]}")
+
+judged("fails only on the second input",
+       "def setup():\n    global K\n    K = 5\nsetup()\ndef f(x): return K if x else 0",
+       False, "input 2 ('1')", inputs=["0", "1"])
+judged("prints differently during the call",
+       "def setup():\n    global K\n    K = 2\nK = 1\nsetup()\ndef f(): print(K)", False, "input 1")
+judged("output at import is not part of the result",
+       "def f(): return 1\ndef demo(): print('hello')\ndemo()", True, printed="1")
+judged("the program cannot fake the result",
+       "def setup():\n    global K\n    K = 2\nK = 1\nsetup()\n"
+       "def f():\n    print('<<end>>[true, \"2\", \"2\"]<<done>>')\n    return K", False)
+
+judged("a random result", "import random\ndef f(): return random.random()", None, "does not repeat")
+judged("a clock", "import time\ndef f(): return time.time_ns()", None, "does not repeat")
+judged("a set of strings keeps one order", "def f(): return {'a', 'b', 'c', 'd', 'e'}", True)
+judged("an object's address", "class C: pass\ndef f(): return C()", None, "address")
+judged("an address and a real difference",
+       "def setup():\n    global K\n    K = 2\nK = 1\nsetup()\n"
+       "class C: pass\ndef f(): return C(), K", False)
+judged("output past the cap", "def f(): print('x' * 100000)", None, "cut")
+judged("both fail", "def f(): raise ValueError('no')", None, "original")
 
 # ── it never raises on code it cannot analyse ───────────────────────────────
 def attempt(code, call="f()"):
@@ -249,9 +288,9 @@ for label, head in (("a long string sum", "S = " + " + ".join(["'a'"] * 500)),
                     ("a longer number sum", "S = " + " + ".join(["1"] * 3000)),
                     ("a long sum in a block", "if True:\n    S = " + " + ".join(["'a'"] * 3000))):
     r = attempt(head + F)
-    check(f"{label} that nothing needs: a result, with no verdict",
+    check(f"{label} that nothing needs: a result",
           # how deep a sum can be analysed depends on the Python version
-          (r.get("ok") is True and r.get("passed") is None and out(r) == "1")
+          (r.get("ok") is True and r.get("passed") is True and out(r) == "1")
           or (r.get("ok") is False and "nested too deeply" in r.get("error", "")),
           f"-> {r.get('raised') or r.get('passed')}")
 r = attempt("S = " + " + ".join(["'a'"] * 3000) + "\ndef f(): return S")
@@ -279,14 +318,12 @@ agrees("a class body adds to a global", "N = 5\nclass C:\n    N += 1\ndef f(): r
 for label, code in (
         ("pydoc", "import pydoc\nK = 2\ndef f(): return getattr(pydoc.locate('__main__'), 'K', 0)"),
         ("pkgutil", "import pkgutil\nK = 2\ndef f(): return getattr(pkgutil.resolve_name('__main__'), 'K', 0)"),
-        ("gc", ("import gc\ndef handle(): return 1\nclass K: x = 2\ndef f():\n"
+        ("gc", ("import gc\ndef handle(): return 1\ndef f():\n"
                 "    return len([o for o in gc.get_objects() if getattr(o, '__name__', '') == 'handle'])")),
         ("runpy", "import runpy\nK = 2\ndef f(): return runpy.run_path(__file__, run_name='x').get('K', 0)"),
-        ("__doc__", "'''2'''\ndef f(): return __doc__"),
+        ("__doc__", "'2'\ndef f(): return __doc__"),
         ("__subclasses__", "class B: pass\nclass C(B): pass\ndef f(): return len(B.__subclasses__())")):
-    r = attempt(code)
-    check(f"{label}: no verdict", r.get("passed", 0) is None and "looked up at run time" in r.get("warning", ""),
-          f"-> {r.get('raised') or r.get('passed')} {r.get('warning', '')[:120]}")
+    judged(f"{label} finds what was left out", code, False, "different result")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else

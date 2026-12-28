@@ -1565,7 +1565,7 @@
         "results",
         "divergences",
         "output_truncated",
-        "inconclusive"
+        "inconclusive_inputs"
       ],
       "properties": {
         "ok": {
@@ -1592,12 +1592,12 @@
           "minimum": 0,
           "description": "How many inputs had at least one run's output over the cap."
         },
-        "inconclusive": {
+        "inconclusive_inputs": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "The inputs that were not fully compared. Their absence from divergences is not agreement."
+          "description": "The inputs, in full, that were not fully compared. Their absence from divergences is not agreement."
         },
         "results": {
           "type": "array",
@@ -1719,9 +1719,10 @@
                 "type": "string",
                 "enum": [
                   "content",
-                  "order"
+                  "order",
+                  "undetermined"
                 ],
-                "description": "content: the output (or ok-status) itself differs \u00b7 order: same lines, same ok-status, different order."
+                "description": "content: the output (or ok-status) itself differs \u00b7 order: same lines, same ok-status, different order \u00b7 undetermined: certainly different, but output was cut and which of the two cannot be told."
               },
               "runs": {
                 "type": "object",

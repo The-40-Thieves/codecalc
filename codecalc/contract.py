@@ -1676,7 +1676,7 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                 "type": "object",
                 "required": ["ok", "inputs", "languages", "divergence_count",
                              "results", "divergences", "output_truncated",
-                             "inconclusive"],
+                             "inconclusive_inputs"],
                 "properties": {
                     "ok": {"type": "boolean"},
                     "inputs": {"type": "array", "items": {"type": "string"}},
@@ -1686,10 +1686,10 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                         "type": "integer", "minimum": 0,
                         "description": "How many inputs had at least one run's output over the cap.",
                     },
-                    "inconclusive": {
+                    "inconclusive_inputs": {
                         "type": "array", "items": {"type": "string"},
                         "description": (
-                            "The inputs that were not fully compared. Their absence "
+                            "The inputs, in full, that were not fully compared. Their absence "
                             "from divergences is not agreement."
                         ),
                     },
@@ -1730,11 +1730,14 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                                     "additionalProperties": {"type": "string"},
                                 },
                                 "kind": {
-                                    "type": "string", "enum": ["content", "order"],
+                                    "type": "string", "enum": ["content", "order", "undetermined"],
                                     "description": (
                                         "content: the output (or ok-status) "
                                         "itself differs · order: same lines, "
-                                        "same ok-status, different order."
+                                        "same ok-status, different order · "
+                                        "undetermined: certainly different, but "
+                                        "output was cut and which of the two "
+                                        "cannot be told."
                                     ),
                                 },
                                 "runs": {

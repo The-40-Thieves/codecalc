@@ -13,11 +13,21 @@ on the two comparison results:
   report a pass on the first part of the output. It is `inconclusive` unless a
   difference is certain (one side failed, or the kept stdouts already differ),
   in which case it stays a `mismatch`.
-* **`inconclusive` (array of inputs)** on `edge_case_comparison`, and
+* **`inconclusive_inputs` (array of inputs)** on `edge_case_comparison`, and
   **`output_truncated` (boolean)** on each of its per-language runs. An input
   listed there was not fully compared. Every other input is now compared on its
   whole output, not on the 300 characters shown, and a divergence past those
   carries `differs_at` and `excerpts`.
+* **`kind: undetermined`** joins `content` and `order` on a divergence: the
+  outputs certainly differ, but output was cut and which of the two it is cannot
+  be told. `kind` is neither the `code` nor the `verdict` enum, but a strict
+  validator of `1.21.0` will reject the new value.
+
+The new fields are `required`, as `tier` was at `1.3.0` and
+`sizes_below_floor` at `1.6.0`: they are additions, hence MINOR, and as there, a
+strict validator applying this schema to a result stored under `1.21.0` rejects
+it as missing them. Validate a stored result against the schema of its own
+`contract_version`.
 
 `1.21.0` is a MINOR bump over `1.20.0`, additively adding two disclosure
 surfaces across execution results:
@@ -561,7 +571,7 @@ eight shapes"). Concretely:
 - **`edge_case_comparison`** is `compare_edge_cases`'s **success** result:
   `ok`, `inputs`, `languages`, `divergence_count`, `results[]` (a per-input
   matrix, `{input, runs: {language: {ok, stdout, verdict, stderr}}}`), and
-  `divergences[]` (`{input, languages, kind: content|order, runs}`). Its own
+  `divergences[]` (`{input, languages, kind: content|order|undetermined, runs}`). Its own
   refusal (`{ok: false, error: "provide at least one ... snippet"}`) already
   matched `rejected` and needed no new branch.
 

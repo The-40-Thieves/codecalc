@@ -3072,7 +3072,7 @@ def compare_edge_cases(snippets: Annotated[dict[str, str], Field(description="La
     Default inputs cover empty, zero, negative, and float-precision cases:
     ['', '0', '1', '-1', '10', '100', '0.1\\n0.2']. Returns a per-input
     matrix plus a divergences list where languages disagree on identical
-    input. Inputs listed in `inconclusive` were not fully compared, so
+    input. Inputs listed in `inconclusive_inputs` were not fully compared, so
     divergence_count 0 alone is not agreement.
     """
     return translation.compare_edge_cases(snippets, inputs=inputs)
@@ -3127,7 +3127,8 @@ def extract_function(code: Annotated[str, Field(description="Source containing t
 
     python3 gets ast extraction (pass `call` to choose the call it runs);
     other languages best-effort block extraction, not run. `passed` null means
-    no verdict. Returns the extracted program and per-input runs.
+    no verdict, true that it matched the original. Returns the extracted
+    program and per-input runs.
     """
     return optimization.extract_function(code, language, function_name,
                                          call=call, test_inputs=test_inputs)

@@ -2143,16 +2143,19 @@ _v = optimization.verify_optimization(_A, _B, "python3", test_inputs=[""])
 check("verify_optimization does not call a cut output a proven difference",
       _v["accepted"] is False and _v["reason"] == "equivalence not verified"
       and "limit" in _v["detail"], f"-> {_v['reason']}: {_v.get('detail')}")
-_e = compare_edge_cases({"python3": _A, "node": _NODE_B}, [""])
-check("compare_edge_cases says it was cut",
-      _e["output_truncated"] == 1 and _e["inconclusive"] == [""]
-      and all(run["output_truncated"] is True for run in _e["results"][0]["runs"].values()),
-      f"-> {_e.get('output_truncated')} {_e.get('inconclusive')}")
-_e = compare_edge_cases({"python3": "print('a' * 500 + 'b')",
-                         "node": "console.log('a'.repeat(500) + 'c')"}, [""])
-check("compare_edge_cases compares past the part it shows",
-      _e["divergence_count"] == 1 and _e["output_truncated"] == 0 and _e["inconclusive"] == [],
-      f"-> {_e['divergence_count']}")
+if executor.probe().get("node"):
+    _e = compare_edge_cases({"python3": _A, "node": _NODE_B}, [""])
+    check("compare_edge_cases says it was cut",
+          _e["output_truncated"] == 1 and _e["inconclusive_inputs"] == [""]
+          and all(run["output_truncated"] is True for run in _e["results"][0]["runs"].values()),
+          f"-> {_e.get('output_truncated')} {_e.get('inconclusive')}")
+    _e = compare_edge_cases({"python3": "print('a' * 500 + 'b')",
+                             "node": "console.log('a'.repeat(500) + 'c')"}, [""])
+    check("compare_edge_cases compares past the part it shows",
+          _e["divergence_count"] == 1 and _e["output_truncated"] == 0 and _e["inconclusive_inputs"] == [],
+          f"-> {_e['divergence_count']}")
+else:
+    print("SKIP compare_edge_cases cut cases (node runtime not available)")
 
 
 # ── a certain mismatch survives a cut ───────────────────────────────────────
@@ -2186,20 +2189,23 @@ _v = optimization.verify_optimization("import sys\nsys.exit(1)", "import sys\nsy
                                       "python3", test_inputs=[""])
 check("  ...including when both programs fail", _v["reason"] == "equivalence not verified", f"-> {_v['reason']}")
 
-_e = compare_edge_cases({"python3": "print('a' * 500 + 'b')",
-                         "node": "console.log('a'.repeat(500) + 'c')"}, [""])
-_d = _e["divergences"][0]
-check("a divergence past the shown part says where it starts",
-      _d.get("differs_at") == 500 and _d.get("excerpts") == {"python3": "b", "node": "c"},
-      f"-> {_d.get('differs_at')} {_d.get('excerpts')}")
-_e = compare_edge_cases({"python3": "print('b')", "node": "console.log('c')"}, [""])
-check("a divergence that shows needs no offset", "differs_at" not in _e["divergences"][0])
+if executor.probe().get("node"):
+    _e = compare_edge_cases({"python3": "print('a' * 500 + 'b')",
+                             "node": "console.log('a'.repeat(500) + 'c')"}, [""])
+    _d = _e["divergences"][0]
+    check("a divergence past the shown part says where it starts",
+          _d.get("differs_at") == 500 and _d.get("excerpts") == {"python3": "b", "node": "c"},
+          f"-> {_d.get('differs_at')} {_d.get('excerpts')}")
+    _e = compare_edge_cases({"python3": "print('b')", "node": "console.log('c')"}, [""])
+    check("a divergence that shows needs no offset", "differs_at" not in _e["divergences"][0])
+else:
+    print("SKIP late-divergence cases (node runtime not available)")
 
 
 # ── a stdout with no cut marker is complete ─────────────────────────────────
 _M = "\n…[truncated]"
 _cutflag = {"output_truncated": True}
-check("only stderr cut: 1 against 12 is a certain mismatch",
+check("only stderr cut, on both sides: 1 against 12 is a certain mismatch",
       classify_case(ok("1", **_cutflag), ok("12", **_cutflag))[0] == "mismatch")
 check("a whole output shorter than what the cut one kept is a mismatch",
       classify_case(ok("1"), ok("12" + _M, **_cutflag))[0] == "mismatch")
@@ -2213,6 +2219,89 @@ check("a printed marker cannot make an uncertain pair certain",
 _r = translation.verify_translation("python3", "import sys\nsys.stderr.write('x' * 200000)\nprint(1)",
                                     "python3", "import sys\nsys.stderr.write('x' * 200000)\nprint(12)", [""])
 check("a stderr flood does not hide 1 against 12", _r["mismatched"] == 1, f"-> {_r['reason']}")
+
+
+# ── pull request #428 review ────────────────────────────────────────────────
+def _stubbed(fn, results):
+    """`fn` with `_run` answering from `results[(language, stdin)]`, in turn."""
+    saved, queue = translation._run, {k: list(v) for k, v in results.items()}
+    translation._run = lambda lang, code, stdin, timeout=15: dict(
+        queue[lang, stdin].pop(0) if len(queue[lang, stdin]) > 1 else queue[lang, stdin][0])
+    try:
+        return fn()
+    finally:
+        translation._run = saved
+
+
+def _cut_run(stdout, **kw):
+    return ok(stdout + "\n…[truncated]", output_truncated=True, **kw)
+
+
+_r = _stubbed(lambda: translation.verify_translation("a", "s", "b", "t", ["1", "2"]), {
+    ("a", "1"): [ok("x")], ("b", "1"): [ok(""), _cut_run("x")],
+    ("a", "2"): [ok("y")], ("b", "2"): [ok("y")]})
+check("truncation seen only on the retry counts", _r["output_truncated"] == 1 and _r["passed"] is False,
+      f"-> {_r['output_truncated']} {_r['passed']}")
+_r = _stubbed(lambda: translation.verify_translation("a", "s", "b", "t", ["1"]), {
+    ("a", "1"): [_cut_run("x")], ("b", "1"): [ok(""), _cut_run("x")]})
+check("  ...once per input", _r["output_truncated"] == 1, f"-> {_r['output_truncated']}")
+
+# a provider run over the cap: verdict OLE and ok false, though nothing failed
+for _code in (0, None):
+    _a, _b = (_cut_run(n, ok=False, verdict="OLE", exit_code=_code) for n in "12")
+    check(f"two cut provider runs whose kept parts differ are a mismatch (exit {_code})",
+          classify_case(_a, _b)[0] == "mismatch", f"-> {classify_case(_a, _b)}")
+    check(f"  ...and agreeing ones are inconclusive (exit {_code})",
+          classify_case(_a, _a)[0] == "inconclusive")
+    check(f"  ...also beside a run the provider did not cut (exit {_code})",
+          classify_case(ok("1"), _a)[0] == "inconclusive", f"-> {classify_case(ok('1'), _a)}")
+check("a cut run that also exited non-zero did fail",
+      classify_case(ok("1"), _cut_run("1", ok=False, verdict="OLE", exit_code=1))[0] == "mismatch")
+
+
+def _rows(outputs, **kw):
+    """compare_edge_cases over made-up runs: language -> result."""
+    return _stubbed(lambda: compare_edge_cases(dict.fromkeys(outputs, "c"), ["i"], **kw),
+                    {(k, "i"): [v] for k, v in outputs.items()})
+
+
+_P = "p" * 300
+_flooded = ok(_P + "1", output_truncated=True)  # only stderr was cut
+_e = _rows({"a": ok(_P + "1"), "b": ok(_P + "2"), "c": _flooded})
+check("a stderr flood elsewhere does not hide two complete outputs that differ",
+      _e["divergence_count"] == 1 and _e["inconclusive_inputs"] == ["i"], f"-> {_e['divergences']}")
+_e = _rows({"a": ok(_P + "1"), "b": ok(_P + "2"), "c": _cut_run(_P)})
+check("  ...nor does a cut stdout elsewhere",
+      _e["divergence_count"] == 1 and _e["divergences"][0]["differs_at"] == 300, f"-> {_e['divergences']}")
+_e = _rows({"a": _cut_run(_P + "abc"), "b": ok(_P + "abd")})
+check("a cut stdout differs where its kept part does", _e["divergence_count"] == 1)
+_e = _rows({"a": _cut_run(_P + "abc"), "b": ok(_P + "abcdef")})
+check("  ...and not where it only ends early", _e["divergence_count"] == 0)
+
+_X, _Y = "x" * 400, "y" * 400
+_swapped = {"a": _cut_run(f"{_X}\n{_Y}"), "b": _cut_run(f"{_Y}\n{_X}")}
+_e = _rows(_swapped, order_sensitive=False)
+check("two cut outputs never show a content difference", _e["divergence_count"] == 0,
+      f"-> {[d['kind'] for d in _e['divergences']]}")
+_e = _rows(_swapped)
+check("  ...only that they differ",
+      [d["kind"] for d in _e["divergences"]] == ["undetermined"], f"-> {_e['divergences']}")
+_e = _rows({"a": _cut_run("1\nq"), "b": ok("2\n3")}, order_sensitive=False)
+check("a kept line the complete output lacks is a content difference",
+      [d["kind"] for d in _e["divergences"]] == ["content"], f"-> {_e['divergences']}")
+_e = _rows({"a": _cut_run("2\n1"), "b": ok("1\n2\n3")}, order_sensitive=False)
+check("  ...and lines it has in another order are not", _e["divergence_count"] == 0)
+
+_first = "f" * 300
+_e = _rows({"a": ok(f"{_first}\nm\nn"), "b": ok(f"{_first}\nn\nm"), "c": ok("other")},
+           order_sensitive=False)
+check("the offset is not taken from a difference the caller ignores",
+      "differs_at" not in _e["divergences"][0], f"-> {_e['divergences'][0].get('differs_at')}")
+
+_long = "7" * 80
+_e = _stubbed(lambda: compare_edge_cases({"a": "c"}, [_long]), {("a", _long): [_flooded]})
+check("an input that was not fully compared is named in full", _e["inconclusive_inputs"] == [_long],
+      f"-> {_e['inconclusive_inputs']}")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else
