@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import functools
 import itertools
-import re
+import threading
 
 from . import errors
 from .guarded import guarded_call
 from .optional import require
 from .safe_expr import classify_unsafe, safe_parse
+from .smt_screen import screen as screen_smt
+from .z3_isolated import IsolatedZ3
 
 
 def _sympy():
@@ -367,8 +369,10 @@ def truth_table(expression: str) -> dict:
     }
 
 
-#: Comments and whitespace, which carry no assertions.
-_SMT_NOISE = re.compile(r";[^\n]*|\s+")
+#: z3py renders every object to text through one module-wide printer that keeps
+#: its output buffer on itself, so two threads formatting at once mix their text.
+#: Held around the formatting only, never around solving.
+_Z3_TEXT_LOCK = threading.Lock()
 
 
 def z3_check(smt2: str, timeout_ms: int = 5000) -> dict:
@@ -381,15 +385,11 @@ def z3_check(smt2: str, timeout_ms: int = 5000) -> dict:
     nothing — or who forgot the check — was told YES. `truth_table` has always
     rejected an empty expression; this now matches it.
     """
-    if not _SMT_NOISE.sub("", smt2 or ""):
-        return {"ok": False, "error": "empty SMT-LIB2 script: nothing to check. "
-                                      "An empty script is trivially satisfiable, "
-                                      "which is not an answer to any question."}
-    if "check-sat" not in smt2:
-        return {"ok": False, "error": "script has no (check-sat); z3 would report "
-                                      "the state of an unchecked solver, not a verdict"}
+    refusal = screen_smt(smt2 or "")
+    if refusal is not None:
+        return refusal
     try:
-        z3 = require("z3")
+        z3 = IsolatedZ3(require("z3"))  # own context: calls run on several threads
         solver = z3.Solver()
         solver.set("timeout", timeout_ms)  # in-process hang guard
         solver.from_string(smt2)
@@ -397,11 +397,14 @@ def z3_check(smt2: str, timeout_ms: int = 5000) -> dict:
         model = None
         if verdict == z3.sat:
             m = solver.model()
-            model = {str(d): str(m[d]) for d in m}
+            with _Z3_TEXT_LOCK:
+                model = {str(d): str(m[d]) for d in m}
         elif verdict == z3.unsat:
             core = None
             try:
-                core = [str(c) for c in solver.unsat_core()]
+                terms = solver.unsat_core()
+                with _Z3_TEXT_LOCK:
+                    core = [str(c) for c in terms]
             except Exception:
                 # Some solver configurations do not populate an unsat core; report None.
                 pass

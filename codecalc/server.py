@@ -2227,7 +2227,9 @@ def z3_check(smt2: Annotated[str, Field(description="SMT-LIB2 script to check fo
     """Use z3_check, not symbolic(op="solve"), for satisfiability over
     inequalities, boolean combinations, or several variables at once: sat/
     unsat/unknown plus a model. Example:
-    '(declare-const x Int)(assert (> x 5))(check-sat)'.
+    '(declare-const x Int)(assert (> x 5))(check-sat)'. It takes SMT-LIB2 only
+    (no DIMACS) and limits push counts and nesting. A script gets one
+    (check-sat), with no assumptions or optimization.
 
     `unsat` is graded `solver_proven` — see `grade_basis` for the engine
     version and timeout bound it was decided within. `sat` is graded
