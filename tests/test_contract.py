@@ -39,6 +39,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+from _helpers import run_state_dir
 from _mcp_client import data, over_stdio
 from jsonschema import Draft202012Validator
 
@@ -575,7 +576,6 @@ asyncio.run(main())
 # no verdict, no backend, no error. A stamped response the schema rejects is a
 # document the product fails, which is the exact defect this suite exists to
 # catch. The run lifecycle shape closes it.
-import tempfile as _tempfile
 import time as _time
 
 from codecalc import providers as _providers
@@ -584,7 +584,7 @@ from codecalc import run_supervisor as _run_supervisor_mod
 _run_reg = _providers.ProviderRegistry(default_provider_id="local")
 _run_reg.register(_providers.LocalExecutionProvider())
 _old_sup = server._run_supervisor
-with _tempfile.TemporaryDirectory(prefix="codecalc-contract-run-") as _run_root:
+with run_state_dir("codecalc-contract-run-") as _run_root:
     server._run_supervisor = _run_supervisor_mod.RunSupervisor(
         _run_reg, state_dir=pathlib.Path(_run_root))
     try:

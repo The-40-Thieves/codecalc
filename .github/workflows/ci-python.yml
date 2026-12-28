@@ -352,6 +352,12 @@ jobs:
       - name: run supervisor lifecycle
         shell: bash
         run: uv run --no-sync --no-build python tests/test_run_supervisor.py
+      # Two real codecalc processes sharing one run journal: live runs are left
+      # alone, a killed owner's are recovered once. The lock is flock on POSIX and
+      # msvcrt.locking on Windows, so this must run on every OS.
+      - name: run ownership across processes
+        shell: bash
+        run: uv run --no-sync --no-build python tests/test_run_ownership.py
       # sixth criterion: output backpressure cannot deadlock the payload
       # or supervisor. Unlike the lifecycle suite above (fake providers, no real
       # output), this drives the REAL path — RunSupervisor's thread pool ->

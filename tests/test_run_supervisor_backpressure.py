@@ -53,11 +53,12 @@ from __future__ import annotations
 import faulthandler
 import os
 import sys
-import tempfile
 import time
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from concurrent.futures import wait as futures_wait
 from pathlib import Path
+
+from _helpers import run_state_dir
 
 from codecalc import executor, providers, run_supervisor
 
@@ -157,7 +158,7 @@ def test_a_single_run_far_over_the_cap_terminates_with_bounded_output() -> bool:
 
     Returns True if the run HUNG (watchdog fired), so the runner can short-circuit
     the remaining stages — which would hang identically — and fail fast."""
-    with tempfile.TemporaryDirectory(prefix="codecalc-bp-single-") as root:
+    with run_state_dir("codecalc-bp-single-") as root:
         supervisor = _supervisor(root)
         spec = providers.ComputationSpec(
             "python3", _producer(PRODUCER_BYTES), timeout=SPEC_TIMEOUT)
@@ -187,7 +188,7 @@ def test_both_pipes_over_the_cap_do_not_deadlock() -> bool:
     sequential reader deadlocks on (blocked draining one pipe while the child
     blocks writing the other). Both streams must terminate, bound, and measure.
     Returns True if the run HUNG."""
-    with tempfile.TemporaryDirectory(prefix="codecalc-bp-both-") as root:
+    with run_state_dir("codecalc-bp-both-") as root:
         supervisor = _supervisor(root)
         spec = providers.ComputationSpec(
             "python3", _producer(PRODUCER_BYTES, PRODUCER_BYTES), timeout=SPEC_TIMEOUT)
@@ -224,7 +225,7 @@ def test_concurrent_runs_over_worker_count_none_deadlock() -> bool:
     deadlock, sum to (workers x 60 s wall-clock) worst case and outlast the
     global backstop before this stage could report — the exact defect this
     revision fixes. Returns True if any run HUNG."""
-    with tempfile.TemporaryDirectory(prefix="codecalc-bp-concurrent-") as root:
+    with run_state_dir("codecalc-bp-concurrent-") as root:
         supervisor = _supervisor(root)
         handles = [
             supervisor.start(providers.ComputationSpec(
