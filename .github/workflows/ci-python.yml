@@ -729,6 +729,14 @@ jobs:
         env:
           CODECALC_REQUIRE_NATIVE: '1'
         run: uv run --no-sync --no-build python tests/test_runtime_probe.py
+      # The native executor's own Rust plan: edition 2021 (THE-2163).
+      - name: rust edition on the native executor
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          CODECALC_REQUIRE_NATIVE: '1'
+          CODECALC_REQUIRE_TIER_EVIDENCE: '1'
+        run: uv run --no-sync --no-build python tests/test_tier_evidence.py
       # The MCP surface is how every consumer reaches this code. A tool that raises on import, or a
       # schema the SDK rejects, is invisible to every test above — they all call the functions
       # directly. This spawns the real server over stdio and round-trips it.

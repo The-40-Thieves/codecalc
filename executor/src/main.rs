@@ -300,10 +300,12 @@ const LANGS: &[Lang] = &[
     // rust's `mod helper;` has no search-path flag equivalent to C's `-I` —
     // see registry.py's comment on this same entry for the documented,
     // un-fixable behaviour change this implies for multi-file rust.
+    // `--edition` is explicit because rustc's default is 2015 (THE-2163).
+    // Keep it equal to registry.py's.
     Lang {
         name: "rust",
         ext: "rs",
-        compile: Some(&["rustc", "-O", "-o", "{exe}", "{file}"]),
+        compile: Some(&["rustc", "--edition=2021", "-O", "-o", "{exe}", "{file}"]),
         run: &["{exe}"],
     },
     Lang {

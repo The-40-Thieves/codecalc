@@ -126,6 +126,39 @@ for lang in TIER_EVIDENCE_LANGS:
           (r.get("stdout") or "").strip() == expected,
           f"-> expected {expected!r}, got {str(r.get('stdout'))[:120]!r}")
 
+# ═══ 1b. rust is compiled as edition 2021, by both backends (THE-2163) ═══════
+# `rustc` without --edition means 2015, which refuses ordinary current Rust.
+# Each program needs 2018 or 2021; the two plans are kept by hand in
+# executor/src/main.rs and codecalc/registry.py, so both run every one.
+EDITION_2021 = {
+    "async fn": "async fn later() -> i32 { 7 } fn main() { let _ = later(); println!(\"ok\"); }",
+    "an array's into_iter gives values": (
+        "fn main() { let v: Vec<String> = [\"ok\".to_string()].into_iter().collect(); println!(\"{}\", v[0]); }"),
+    "usize::try_from without an import": (
+        "fn main() { let n: i64 = 2; println!(\"{}\", &\"ok!\"[..usize::try_from(n).unwrap()]); }"),
+    "try_into without an import": (
+        "fn main() { let n: i64 = 2; let m: usize = n.try_into().unwrap(); println!(\"{}\", &\"ok!\"[..m]); }"),
+    "Vec::from_iter without an import": (
+        "fn main() { let v = Vec::from_iter(\"ok\".chars()); println!(\"{}{}\", v[0], v[1]); }"),
+}
+if "rust" in executed:
+    _live_rust = executor._rust
+    for backend_name, forced in (("native", _live_rust), ("python fallback", None)):
+        if backend_name == "native" and _live_rust is None:
+            # Not skip(): the CI job that requires this file's evidence builds no
+            # native executor, and the fallback's evidence is what it asks for.
+            print("SKIP rust edition on the native executor (no native executor built)")
+            continue
+        try:
+            executor._rust = forced
+            for what, program in EDITION_2021.items():
+                r = executor.execute("rust", program, timeout=120)
+                check(f"rust edition 2021 ({backend_name}): {what}",
+                      r.get("ok") is True and (r.get("stdout") or "").strip() == "ok",
+                      f"-> {str(r.get('stderr'))[:160]!r}")
+        finally:
+            executor._rust = _live_rust
+
 # ═══ 2. completeness: the loop covered what the tuple declares ══════════════
 # check_runtime_tiers.py reads TIER_EVIDENCE_LANGS as the evidence set, so a
 # future code path that leaves the tuple intact while quietly bypassing a
