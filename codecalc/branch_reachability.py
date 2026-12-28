@@ -148,6 +148,7 @@ import time
 from typing import Any
 
 from . import contract, errors, optional, registry
+from .z3_isolated import IsolatedZ3
 
 #: See tracing.py's identical constant + reasoning; this tool refuses the
 #: same way for the same reason (no uniform AST across the other 30
@@ -1549,7 +1550,7 @@ def analyze(language: str, code: str, inputs: dict[str, str] | None = None,
         body = tree.body
         fn = None
 
-    z3 = optional.require("z3")
+    z3 = IsolatedZ3(optional.require("z3"))  # own context: calls run on several threads
 
     resolved_inputs: dict[str, str] = {}
     params: dict[str, tuple[Any, str]] = {}

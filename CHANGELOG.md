@@ -35,6 +35,9 @@ behind it.
 
 ### Changed
 
+- **`z3-solver` 5.3 or newer is required** (was 4.13): the script screen reads scripts the way these versions do.
+- **New `z3_check` limits:** at most 1,000 scopes in one `push` or `pop`, and parentheses nested at most 2,000 deep (`resource_exhausted`).
+
 - **CI coverage, Rust MSRV gate, language aliases & portability fixes (`codecalc/branch_reachability.py`, `codecalc/sessions.py`, `codecalc/setup.py`, `codecalc/registry.py`, `executor/src/main.rs`, `scripts/check_claims.py`, `.github/workflows/ci-python.yml`, `.github/workflows/ci-rust.yml`):**
   - Wired all 11 previously unwired `tests/test_*.py` suites into `.github/workflows/ci-python.yml` and added a CI test-coverage gate in `scripts/check_claims.py`.
   - Fixed Z3 `5.5` symbolic string witness extraction (`str.++` / `str.power`) in `codecalc/branch_reachability.py`, excluded worker `.tmp` internal directories from `session_snapshot` archiving on Windows in `codecalc/sessions.py`, and handled unencodable console glyphs cleanly in `codecalc/setup.py` on Windows `cp1252` terminals.
@@ -113,6 +116,9 @@ behind it.
   longer verifies an `RS256` token. `ALLOWED_ALGORITHMS` still gates the set.
 
 ### Fixed
+
+- **Solver calls are now isolated from each other:** each `z3_check` and `branch_reachability` call builds its terms and solver in its own Z3 context, and model and unsat-core text stays with its own call. The example values in a result (a model, a witness, a boundary input) are not guaranteed to be the same from one call to the next.
+- **`z3_check` refuses script content that reaches beyond its call:** `set-option`s outside an allowlist (including `:timeout` and solver parameters, which z3 applied to the whole process) and unsupported commands such as `apply`, `check-sat-using`, `simplify` and `eval` return `permission_denied`. Scripts with unbalanced parentheses or unreadable characters, scripts with a NUL byte and DIMACS input return `validation`.
 
 - **Windows UTF-8 subprocess stdio, `safe_expr.py` magnitude/domain bounds & release verify assertion (`codecalc/executor.py`, `executor/src/main.rs`, `codecalc/safe_expr.py`, `.github/workflows/release.yml`, `docs/contract/README.md`, THE-1012, THE-1558, THE-1559, THE-1560, THE-1561, THE-1562):**
   - Set `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8` on child Python subprocesses in both `codecalc/executor.py` and `executor/src/main.rs` (documented in `docs/contract/README.md`) to prevent Windows console code-page `UnicodeEncodeError`.

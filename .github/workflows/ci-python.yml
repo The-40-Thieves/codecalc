@@ -516,11 +516,19 @@ jobs:
             tests/test_mcpb_manifest.py \
             tests/test_session_snapshot.py \
             tests/test_setup.py \
+            tests/test_solver_concurrency.py \
             tests/test_trace_execution.py
           do
             echo "=== $suite ==="
             uv run --no-sync --no-build python "$suite"
           done
+      # The lock pins one z3; pyproject.toml allows a range. The script screen
+      # reads scripts by z3's own rules, so it is checked at the floor as well.
+      # One Python per OS is enough: z3 ships the same wheel for all of them.
+      - name: solver isolation on the oldest supported z3
+        if: matrix.python == '3.11'
+        shell: bash
+        run: uv run --no-sync --no-build --with z3-solver==5.3.0.0 python tests/test_solver_concurrency.py
       # Spawns #!/bin/sh fake capability binaries and tests POSIX process-group reaping.
       - name: no_net capability probe hardening (POSIX)
         if: runner.os != 'Windows'

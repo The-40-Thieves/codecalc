@@ -72,7 +72,7 @@ dependencies = [
 [project.optional-dependencies]
 symbolic = [
     "sympy>=1.13,<2",
-    "z3-solver>=4.13,<6",
+    "z3-solver>=5.3,<6",
 ]
 parsing = [
     "tree-sitter-language-pack>=2.2,<3",
