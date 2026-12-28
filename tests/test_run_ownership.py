@@ -894,6 +894,45 @@ def test_one_unwritable_record_does_not_hold_back_the_others() -> None:
         check("only the first refusal is waited out", tries == [True, False, False], tries)
 
 
+def test_a_closed_stderr_does_not_cost_the_result() -> None:
+    class Closed:
+        def write(self, text) -> int:
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def flush(self) -> None:
+            raise BrokenPipeError(32, "Broken pipe")
+
+    with _tmp() as root:
+        supervisor = _supervisor(root)
+        handle = _start(supervisor)
+        path = Path(root) / f"{handle.run_id}.json"
+        real, sys.stderr = sys.stderr, Closed()
+        try:
+            with _Refuse("replace", ".tmp", float("inf")):
+                result = _wait(supervisor, handle.run_id)
+        finally:
+            sys.stderr = real
+        check("nobody reads stderr: the caller still gets the result",
+              isinstance(result, dict) and result.get("ok") is True, repr(result))
+        _wait(supervisor, handle.run_id)
+        check("nobody reads stderr: a later call writes the record",
+              _state(path) == "finished", _state(path))
+
+
+def test_one_undeletable_record_does_not_stop_pruning() -> None:
+    with _tmp() as root:
+        now = time.time()
+        paths = [_put(root, name, state="finished", deadline=now) for name in ("new", "mid", "old")]
+        for age, path in enumerate(paths):
+            os.utime(path, (now - age * 10, now - age * 10))
+        supervisor = _supervisor(root, max_completed=0)
+        with _Refuse("unlink", "new.json", float("inf")):
+            pruned = supervisor._prune()
+        check("one record that cannot be deleted does not keep the older ones",
+              pruned is False and [p.exists() for p in paths] == [True, False, False],
+              (pruned, [p.exists() for p in paths]))
+
+
 def test_a_run_folder_deleted_under_a_live_server() -> None:
     import threading
     for what in ("the whole folder", "only the lock file"):
@@ -1152,6 +1191,8 @@ if __name__ == "__main__":
             test_a_folder_that_could_not_be_deleted_is_tried_again,
             test_one_reap_waits_once_however_many_runs_finished,
             test_one_unwritable_record_does_not_hold_back_the_others,
+            test_a_closed_stderr_does_not_cost_the_result,
+            test_one_undeletable_record_does_not_stop_pruning,
             test_a_run_folder_deleted_under_a_live_server,
             test_a_failed_start_releases_its_folder_once,
             test_pruning_keeps_records_that_still_name_a_folder,

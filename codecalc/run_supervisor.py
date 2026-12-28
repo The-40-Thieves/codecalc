@@ -492,10 +492,11 @@ class RunSupervisor:
         try:
             self._write(run, wait=wait)
         except OSError as exc:
-            if run.saved:
-                print(f"codecalc: could not update the record of run "
-                      f"{run.handle.run_id}, will retry: {exc}", file=sys.stderr)
-            run.saved = False
+            first, run.saved = run.saved, False
+            if first:
+                with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
+                    print(f"codecalc: could not update the record of run "
+                          f"{run.handle.run_id}, will retry: {exc}", file=sys.stderr)
         else:
             run.saved = True
         return run.saved
@@ -921,12 +922,13 @@ class RunSupervisor:
                 continue
             candidates.append((modified, path))
         candidates.sort(reverse=True)
+        wait = True
         for _, path in candidates[self.max_completed:]:
             try:
-                _retry_denied(lambda path=path: path.unlink(missing_ok=True))
+                _retry_denied(lambda path=path: path.unlink(missing_ok=True), wait)
             except OSError:
-                return False  # not worth that wait for each one: the next prune retries
-        return True
+                wait = False  # only the first refusal is waited out
+        return wait
 
     def recover_orphans(self) -> list[str]:
         """Recover every journal entry left behind by a crashed process.
