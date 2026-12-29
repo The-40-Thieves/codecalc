@@ -1114,10 +1114,10 @@ for _name in ("input()", "breakpoint()", "quit()"):
     _direct = _logic.evaluate_expression(_name)
     _sl = _logic.solve_linear(f"x = {_name}", "x")
     check(f"solve_linear('x = {_name}', 'x') does not invoke the real builtin",
-          _sl.get("ok") is False and "parse error" in str(_sl.get("error")),
+          _sl.get("ok") is False and "unknown function" in str(_sl.get("error")),
           f"-> {_sl}")
     check(f"  ...and matches evaluate_expression's own outcome for {_name!r}",
-          _direct.get("ok") is False and "parse error" in str(_direct.get("error")),
+          _direct.get("ok") is False and "unknown function" in str(_direct.get("error")),
           f"-> evaluate_expression={_direct}")
 
 # a power tower burns real CPU seconds if evaluated blind. reject_explosive
@@ -1170,12 +1170,12 @@ _THE_889_CALLS = [
 for _name in ("input()", "breakpoint()", "quit()"):
     _direct = _logic.evaluate_expression(_name)
     check(f"evaluate_expression({_name!r}) does not invoke the real builtin",
-          _direct.get("ok") is False and "parse error" in str(_direct.get("error")),
+          _direct.get("ok") is False and "unknown function" in str(_direct.get("error")),
           f"-> {_direct}")
     for _label, _call in _THE_889_CALLS:
         _r = _call(_name)
         check(f"{_label}({_name!r}) does not invoke the real builtin",
-              _r.get("ok") is False and "parse error" in str(_r.get("error")),
+              _r.get("ok") is False and "unknown function" in str(_r.get("error")),
               f"-> {_r}")
 
 # A power tower burns real CPU seconds if evaluated blind. reject_explosive
@@ -1245,12 +1245,13 @@ check("  ...and multi-variable systems are unaffected",
 # parent regardless of what the child is doing.
 #
 # depth=100 parens wrapping 900 repetitions of the implicit-multiplication
-# term "2x" — exactly at `logic._MAX_EXPR_LEN`'s 2000-char cap, the shape
+# term "x " ("2x" until THE-2130, which reads `x2x` as a name and refuses it
+# before any parse) — exactly at `logic._MAX_EXPR_LEN`'s 2000-char cap, the shape
 # `scripts/fuzz.py --seed 777` found (that one used depth=130/410 reps of
 # "1.5 + 2.3"; this uses a shorter term so more repetitions fit in the same
 # 2000 chars, and costs the same multi-second class either way).
 _d, _k = 100, 900
-_nested_chain = "(" * _d + "2x" * _k + ")" * _d
+_nested_chain = "(" * _d + "x " * _k + ")" * _d
 check("the nested+repeated shape stays inside the 2000-char cap",
       len(_nested_chain) == 2000, f"-> {len(_nested_chain)} chars")
 
@@ -6014,11 +6015,13 @@ for _expr in ("23.0**3628800*k % x", "23.0**3628800*k**5 % (x+1)",
               # the lower-bound estimate
               "23.0**3628800*factorial(E)*N5 % (b+1)",
               "1.5 + 2.3E1^10!1E!N5%Eb+bbYbbbbbbbbbbbbbbbb!20!",
-              # fourth seeded timeout: `split_symbols` rewrites `I5` as
-              # `I*Number('5')`, and `Number` was not a reserved real
+              # fourth seeded timeout: `split_symbols` rewrote `I5` as
+              # `I*Number('5')` (until THE-2130; a caller can still
+              # write it), and `Number` was not a reserved real
               # constructor in the deferred parse, so `Number(5)` became
               # an OPAQUE stand-in base that dodged every Pow check
               "I5**3628800 % 7", "2.3I5^10! % E",
+              "I Number(5)**3628800 % 7", "(2.3I Number(5))^10! % E",
               "1.5 + 2.3I5^10!0!%1E^EKKKKK!1E1!1E1^0%Em"):
     _t0 = _pin_time.perf_counter()
     _v, _e = _boundary_parse(_expr)
@@ -6027,7 +6030,8 @@ for _expr in ("23.0**3628800*k % x", "23.0**3628800*k**5 % (x+1)",
           f"{_expr!r} is refused on ceiling grounds in well under a second",
           _v is None and _e is not None and _e[0] == "ceiling" and _dt < 1.0,
           f"-> value={_v!r} err={_e!r} dt={_dt:.3f}s")
-for _expr, _want in (("I5", "5*I"), ("2.3I5", "11.5*I"), ("I5**3", "125*I"),
+for _expr, _want in (("I5", "I5"), ("I Number(5)", "5*I"), ("2.3I Number(5)", "11.5*I"),
+                     ("I Number(5)**3", "125*I"),
                      ("2.5*k % x", "Mod(2.5*k, x)"),
                      ("23.0**3628800*k // x", "floor(9.36139652056582e+4941437*k/x)")):
     _v, _e = _boundary_parse(_expr)

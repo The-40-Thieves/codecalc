@@ -2232,7 +2232,7 @@ def run_cancel(run_id: Annotated[str, Field(description="Id of a background run,
 
 
 @mcp.tool(group="calculator")
-def evaluate_expression(expression: Annotated[str, Field(description="Symbolic math expression to evaluate via SymPy, e.g. 'integrate(x**2, x)', 'diff(sin(x)*x, x)', 'series(sin(x), x, 0, 6)', 'sqrt(144) + 2**10'")]) -> dict[str, Any]:
+def evaluate_expression(expression: Annotated[str, Field(description="Symbolic math expression to evaluate via SymPy, e.g. 'integrate(x**2, x)', 'diff(sin(x)*x, x)', 'series(sin(x), x, 0, 6)', 'sqrt(144) + 2**10'. 'rate' is one name; for a product write x*y, not xy")]) -> dict[str, Any]:
     """Use evaluate_expression, not calc_exact, for something other than
     plain arithmetic on literal values. Symbolically evaluate to a value or
     closed form via sympify: 'sqrt(144) + 2**10'. Not simplification — for
@@ -2282,7 +2282,7 @@ def z3_check(smt2: Annotated[str, Field(description="SMT-LIB2 script to check fo
 
 
 @mcp.tool(group="calculator")
-def matrix(rows: Annotated[list[list[int | float | str]], Field(description="Row-major matrix as a JSON array of arrays; each entry is a number or a scalar expression string like 'sqrt(2)'")],
+def matrix(rows: Annotated[list[list[int | float | str]], Field(description="Row-major matrix as a JSON array of arrays; each entry is a number or a scalar expression string like 'sqrt(2)' ('xy' is one name, not x*y)")],
           op: Annotated[str, Field(description="Operation to apply: one of det, inverse, eigenvalues, transpose, rank, trace")]) -> dict[str, Any]:
     """Structured matrix operations: det, inverse, eigenvalues, transpose, rank, trace.
 
@@ -2965,7 +2965,7 @@ def float_repr(x: Annotated[float, Field(description="Value to inspect as binary
 
 
 @mcp.tool(group="verification")
-def algebraic_equiv(a: Annotated[str, Field(description="First symbolic expression to compare for algebraic identity")],
+def algebraic_equiv(a: Annotated[str, Field(description="First symbolic expression to compare for algebraic identity; for a product write x*y, not xy, which is one name")],
                     b: Annotated[str, Field(description="Second symbolic expression to compare for algebraic identity")]) -> dict[str, Any]:
     """Are two expressions algebraically identical? 'is (a*b)/c the same as
     a*(b/c)?' answered exactly. Use symbolic(op="simplify"), not this, to
@@ -2994,9 +2994,9 @@ _SYMBOLIC_MODE_PARAMS = {
 
 @mcp.tool(group="calculator")
 def symbolic(op: Annotated[str, Field(description="Which symbolic operation to run: 'solve', 'solve_linear', 'simplify', or 'limit' (each has its own required params)")],
-            expr: Annotated[str | None, Field(description="Expression or equation to solve/simplify/take the limit of; required by op='solve'/'simplify'/'limit'")] = None,
+            expr: Annotated[str | None, Field(description="Expression or equation to solve/simplify/take the limit of; required by op='solve'/'simplify'/'limit'. For a product write x*y, not xy, which is one name")] = None,
             var: Annotated[str | None, Field(description="Variable to solve for or take the limit over; optional, default 'x'; used by op='solve'/'limit'")] = None,
-            point: Annotated[str | None, Field(description="Point `var` approaches for op='limit'; optional, default 'oo' (infinity)")] = None,
+            point: Annotated[str | None, Field(description="Point `var` approaches for op='limit'; optional, default 'oo' (infinity). Where the two sides of a finite point differ, `limit` is the right-hand one and `left_limit` the other")] = None,
             system: Annotated[str | None, Field(description="';'-separated equations for op='solve_linear' (non-linear systems work too, e.g. 'x**2 + y**2 = 5; x - y = -1'), e.g. 'x + y = 10; x - y = 2'; required by that op")] = None,
             variables: Annotated[str | None, Field(description="Comma-separated variable names for op='solve_linear', e.g. 'x, y'; required by that op")] = None) -> dict[str, Any]:
     """Symbolic algebra, selected by `op` — replaces the four former
