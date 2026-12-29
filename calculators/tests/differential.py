@@ -782,6 +782,26 @@ WORK_REFUSALS = [
 ]  # fmt: skip
 
 
+def work_lines(extra, missing, answers):
+    """What to print for the two lists of `work_list_problems`. `answers` has
+    Rust's answer to each input by `key`, and the one at the higher limit."""
+    lines = []
+    for case in extra:
+        normal, raised_rs = answers[case]
+        lines += [f"WORK refused for work and not pinned: {show(json.loads(case))}",
+                  f"  now              {show(normal)}",
+                  f"  at higher limit  {show(raised_rs)}"]  # fmt: skip
+    for case in missing:
+        now = show(answers[case][0]) if case in answers else "no longer one of the inputs"
+        lines += [f"WORK pinned and not refused: {show(json.loads(case))}",
+                  "  pinned  refused for work",
+                  f"  now     {now}"]  # fmt: skip
+    if lines:
+        lines.append("  The pins are WORK_REFUSALS in calculators/tests/differential.py. Before changing them, check "
+                     "the answer another way, and that the change in the work limit is meant.")  # fmt: skip
+    return lines
+
+
 # ──────────────────────────── unfinished inputs ─────────────────────────────
 
 
@@ -810,6 +830,21 @@ def unfinished_problems(cases, answers, verdicts, pins):
         elif verdict == "not compared":
             unpinned.append((case, rs))
     return changed, unpinned
+
+
+def unfinished_lines(changed, unpinned, pins):
+    """What to print for the two lists of `unfinished_problems`."""
+    lines = []
+    for case, rs in changed:
+        lines += [f"UNFINISHED answer changed: {show(case)}",
+                  f"  pinned  {show(pins[key(case)])}",
+                  f"  now     {show(rs)}"]  # fmt: skip
+    for case, rs in unpinned:
+        lines += [f"UNFINISHED not compared and not pinned: {show(case)}", f"  now     {show(rs)}"]
+    if lines:
+        lines.append("  The pins are in calculators/tests/unfinished.json. Python did not finish these inputs, so "
+                     "check the answer another way before saving it there.")  # fmt: skip
+    return lines
 
 
 # ───────────────────────────────── self-test ────────────────────────────────
@@ -909,8 +944,25 @@ def limit(**changed):
             "remedy": errors.REMEDIES["resource_exhausted"], **changed}  # fmt: skip
 
 
+def failure_messages(hung, one, pins):
+    """(name, the lines printed, what they must hold)."""
+    another_way = "another way"
+    where = "calculators/tests/unfinished.json"
+    new, old = number_("1"), pins[key(hung)]
+    yield "a changed answer", unfinished_lines([(hung, new)], [], pins), [
+        show(hung), show(old), show(new), where, another_way]  # fmt: skip
+    yield "an unfinished input with no pin", unfinished_lines([], [(one, new)], pins), [
+        show(one), show(new), where, another_way]  # fmt: skip
+    where = "WORK_REFUSALS in calculators/tests/differential.py"
+    yield "a refusal that is not pinned", work_lines([key(one)], [], {key(one): (limit(), new)}), [
+        show(one), limit()["error"], show(new), where, another_way]  # fmt: skip
+    yield "a pinned refusal that now answers", work_lines([], [key(one)], {key(one): (new, new)}), [
+        show(one), show(new), "refused for work", where, another_way]  # fmt: skip
+    yield "a pinned refusal of an input that is gone", work_lines([], [key(one)], {}), [show(one), where]
+
+
 def self_test():
-    """Whether the comparison rejects every forged result."""
+    """Whether the comparison rejects every forged result and explains itself."""
     forged_cases = [(name, case, forged, None) for name, case, forged in forgeries()]
     forged_cases += list(work_forgeries())
     results = []
@@ -928,7 +980,7 @@ def self_test():
 
     # Where Python does not finish, the pin is what has to catch a wrong answer.
     pins = load_unfinished()
-    hung = ("calc_exact", {"expr": "round(0, 10**9)"})
+    hung = ("calc_exact", {"expr": "round(0,10**9)"})
     unfinished = [
         ("a wrong exact answer where Python hangs", hung, number_("1")),
         ("an internal error where Python hangs", hung,
@@ -944,11 +996,16 @@ def self_test():
     verdict = judge(*wide, {"raised": "Hang"}, forged)
     results.append(("a wrong chance where Python hangs", verdict is None, verdict))
 
+    # What a failure prints has to say what was saved, where, and what to do.
+    for name, lines, needed in failure_messages(hung, one, pins):
+        absent = [text for text in needed if text not in "\n".join(lines)]
+        results.append((f"the message for {name}", not absent, f"without {absent}"))
+
     for name, caught, verdict in results:
         if not caught:
-            print(f"ACCEPTED a forged result: {name} ({verdict})")
+            print(f"SELF-TEST {name}: {verdict}")
     caught = sum(c for _, c, _ in results)
-    print(f"self-test: {caught} of {len(results)} forged results not accepted")
+    print(f"self-test: {caught} of {len(results)} checks passed")
     return caught == len(results)
 
 
@@ -1446,18 +1503,17 @@ def main():
 
     if args.seed == 1 and args.cases == 5000:
         extra, missing = work_list_problems(cases, rust, WORK_REFUSALS)
-        for title, found in (("refused for work and not pinned", extra), ("pinned and not refused", missing)):
-            for case in found:
-                good = False
-                print(f"WORK {title}: {case}")
+        both = {key(case): (rs, again.get(i)) for i, (case, rs) in enumerate(zip(cases, rust, strict=True))}
+        good &= not (extra or missing)
+        for text in work_lines(extra, missing, both):
+            print(text)
         print(f"work refusals: {len(WORK_REFUSALS)} pinned, {len(extra)} extra, {len(missing)} missing")
         pins = load_unfinished()
         answers = [again.get(i, rs) for i, rs in enumerate(rust)]
         changed, unpinned = unfinished_problems(cases, answers, verdicts, pins)
-        for title, found in (("answer changed", changed), ("not compared and not pinned", unpinned)):
-            for case, rs in found:
-                good = False
-                print(f"UNFINISHED {title}: {show(case)}\n  rust   {show(rs)}")
+        good &= not (changed or unpinned)
+        for text in unfinished_lines(changed, unpinned, pins):
+            print(text)
         print(f"unfinished inputs: {len(pins)} pinned, {len(changed)} changed, {len(unpinned)} not pinned")
 
     # An entry whose examples stopped differing describes a bug that is gone.
