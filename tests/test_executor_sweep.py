@@ -759,6 +759,47 @@ for _what, _bytes, _cut in (("over the cap", 200_000, True), ("under it", 1000, 
               _r.get("verdict") == "TLE" and _r.get("timed_out") is True
               and _r.get("output_truncated") is _cut,
               f"-> verdict={_r.get('verdict')} truncated={_r.get('output_truncated')}")
+# A reader that is not done when the wait for it ends: the size is unknown, but
+# what it has read already shows that the output was over the cap.
+_real_drain = executor._BoundedDrain.drain
+
+
+def _slow_drain(self) -> None:
+    _real_drain(self)
+    time.sleep(8)
+
+
+for _bytes, _cap_kb, _cut in ((200_000, 64, True), (3000, 1, True), (1000, 64, False)):
+    _slow = f"import sys, time; sys.stdout.write('x' * {_bytes}); sys.stdout.flush(); time.sleep(60)"
+    executor._BoundedDrain.drain = _slow_drain
+    try:
+        _r = executor._execute_python("python3", _slow, timeout=1, max_output_kb=_cap_kb)
+    finally:
+        executor._BoundedDrain.drain = _real_drain
+    check(f"fallback: a timeout with {_bytes} bytes read so far -> output_truncated={_cut}, no count",
+          _r.get("verdict") == "TLE" and _r.get("output_truncated") is _cut
+          and _r.get("stdout_bytes") is None,
+          f"-> {_r.get('verdict')} {_r.get('output_truncated')} {_r.get('stdout_bytes')}")
+
+
+class _Unanswering:
+    """An executor process whose streams never close."""
+
+    pid = 0
+
+    def communicate(self, input=None, timeout=None):
+        raise subprocess.TimeoutExpired("executor", timeout, output=b"", stderr=b"its diagnostic")
+
+
+_saved = executor._rust, executor._popen_group, executor._kill_group
+executor._rust, executor._popen_group = "executor", lambda *_a, **_k: _Unanswering()
+executor._kill_group = lambda _proc: None
+try:
+    _r = executor.execute("python3", "pass", timeout=1)
+finally:
+    executor._rust, executor._popen_group, executor._kill_group = _saved
+check("an executor that does not answer: what it wrote to stderr is kept",
+      _r.get("timed_out") is True and _r.get("stderr") == "its diagnostic", f"-> {_r}")
 # The real scenario, at the DEFAULT cap (64 KiB): the program floods stdout to
 # 10x the cap, does a little more work, THEN writes a traceback and a sentinel
 # to stderr. Nothing is killed at the cap (owner decision 2026-10-27), so the
@@ -900,10 +941,10 @@ def _budget_run(*, compile_secs: float, compile_rc: int = 0, compile_err: bytes 
             _budget_calls.append(("compile", timeout_arg))
             _budget_clock.now += compile_secs
             return (compile_rc, b"", compile_err, compile_timed_out, 0, None,
-                    (0, len(compile_err)))
+                    executor._Seen(0, len(compile_err), len(compile_err)))
         _budget_calls.append(("run", timeout_arg))
         _budget_clock.now += run_secs
-        return (0, b"ran", b"", False, 0, None, (3, 0))
+        return (0, b"ran", b"", False, 0, None, executor._Seen(3, 0, 3))
 
     saved = (executor._run_step, executor._resolve_argv0, time.monotonic)
     executor._run_step = _step
