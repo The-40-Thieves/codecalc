@@ -419,6 +419,20 @@ def test_concurrent_run_cap_returns_429() -> None:
           "one-more" not in service._runs)
 
 
+def test_unencodable_text_is_refused_before_a_run_starts() -> None:
+    runtime = FakeRuntime()
+    service = StrictService(token=TOKEN, runtime=runtime)
+    for name in ("code", "stdin"):
+        spec = {"language": "python3", "code": "x", name: "a\ud800"}
+        status, body = service.dispatch(
+            "POST", f"/v1/runs/bad-{name}/execute", {"Authorization": f"Bearer {TOKEN}"},
+            json.dumps(spec).encode())
+        check(f"a lone surrogate in {name} is a bad request",
+              status == HTTPStatus.BAD_REQUEST and name in str(body), f"{status} {body}")
+    check("neither reached the runtime or the registry",
+          not runtime.calls and not service._runs, f"{runtime.calls}")
+
+
 def test_non_strict_runtime_exception_releases_the_concurrency_slot() -> None:
     # A failure from runtime.execute() that is NOT StrictRuntimeUnavailable —
     # subprocess.TimeoutExpired and OSError are the real cases, from
@@ -753,6 +767,7 @@ if __name__ == "__main__":
     test_stalled_body_read_is_bounded_by_a_deadline()
     test_run_registry_does_not_grow_without_bound()
     test_concurrent_run_cap_returns_429()
+    test_unencodable_text_is_refused_before_a_run_starts()
     test_non_strict_runtime_exception_releases_the_concurrency_slot()
     test_timeout_above_ceiling_is_clamped()
     test_max_cpu_is_forwarded_and_clamped()

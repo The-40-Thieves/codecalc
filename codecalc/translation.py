@@ -281,6 +281,34 @@ def vanished_output_side(a: dict, b: dict) -> str | None:
     return None
 
 
+def case_row(stdin: str, outcome: str, reason: str, a: dict, b: dict) -> dict:
+    """What a verification result shows for one compared input."""
+    return {
+        "input": stdin[:60],
+        "outcome": outcome,
+        "reason": reason,
+        # Retained for callers that predate the three-way outcome. Only a
+        # real "match" is true here; inconclusive is NOT a match.
+        "match": outcome == "match",
+        # "stdout" is the NORMALIZED string the match/mismatch decision was
+        # made on; "stdout_raw" is exactly what the program wrote, before
+        # NORMALIZE_TOLERANCE is applied. #286: the normalized string was
+        # the ONLY evidence shown, so a match that folded a genuine
+        # separator difference into agreement had nothing in the result
+        # a reader could use to notice — both fields are now always
+        # present, not only when they differ, so a reader never has to
+        # guess whether normalization changed anything.
+        "source": {"ok": bool(a.get("ok")), "phase": a.get("phase"),
+                   "stdout": _normalize(a.get("stdout", ""))[:400],
+                   "stdout_raw": (a.get("stdout") or "")[:400],
+                   "stderr": (a.get("stderr") or "")[:200]},
+        "target": {"ok": bool(b.get("ok")), "phase": b.get("phase"),
+                   "stdout": _normalize(b.get("stdout", ""))[:400],
+                   "stdout_raw": (b.get("stdout") or "")[:400],
+                   "stderr": (b.get("stderr") or "")[:200]},
+    }
+
+
 def verify_translation(source: str, source_code: str, target: str,
                        target_code: str, test_inputs: list[str],
                        timeout: int = 15) -> dict:
@@ -329,30 +357,7 @@ def verify_translation(source: str, source_code: str, target: str,
                 reason = f"{reason} (the empty side was re-run and was empty again)"
         truncated += cut  # once per input, whichever run was cut
         outcomes.append((outcome, reason))
-        cases.append({
-            "input": stdin[:60],
-            "outcome": outcome,
-            "reason": reason,
-            # Retained for callers that predate the three-way outcome. Only a
-            # real "match" is true here; inconclusive is NOT a match.
-            "match": outcome == "match",
-            # "stdout" is the NORMALIZED string the match/mismatch decision was
-            # made on; "stdout_raw" is exactly what the program wrote, before
-            # NORMALIZE_TOLERANCE is applied. #286: the normalized string was
-            # the ONLY evidence shown, so a match that folded a genuine
-            # separator difference into agreement had nothing in the result
-            # a reader could use to notice — both fields are now always
-            # present, not only when they differ, so a reader never has to
-            # guess whether normalization changed anything.
-            "source": {"ok": bool(a.get("ok")), "phase": a.get("phase"),
-                       "stdout": _normalize(a.get("stdout", ""))[:400],
-                       "stdout_raw": (a.get("stdout") or "")[:400],
-                       "stderr": (a.get("stderr") or "")[:200]},
-            "target": {"ok": bool(b.get("ok")), "phase": b.get("phase"),
-                       "stdout": _normalize(b.get("stdout", ""))[:400],
-                       "stdout_raw": (b.get("stdout") or "")[:400],
-                       "stderr": (b.get("stderr") or "")[:200]},
-        })
+        cases.append(case_row(stdin, outcome, reason, a, b))
     return {**aggregate(outcomes, truncated=truncated), "cases": cases}
 
 

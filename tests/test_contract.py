@@ -445,7 +445,9 @@ try:
     _saved3 = executor._rust
     executor._rust = None
     try:
-        _fb_compile = server.execute_code("c", "int main(){ bad }")
+        # 60s: the first gcc start on a cold hosted Windows runner can outlast
+        # the 10s default, and a TLE has other keys than a compile error.
+        _fb_compile = server.execute_code("c", "int main(){ bad }", timeout=60)
         _fb_compact = server.execute_code("python3", "print(1)", compact=True)
     finally:
         executor._rust = _saved3
@@ -457,7 +459,7 @@ try:
     check("fallback compact validates", not errors_for(_fb_compact))
 
     # Key-set parity on the COMPILE path, which check_parity cannot reach.
-    _rust_compile = server.execute_code("c", "int main(){ bad }")
+    _rust_compile = server.execute_code("c", "int main(){ bad }", timeout=60)
     check("both backends agree on the compile-failure key set",
           set(_rust_compile) == set(_fb_compile),
           f"-> rust-only={sorted(set(_rust_compile) - set(_fb_compile))} "
@@ -852,6 +854,8 @@ for _tlabel in ("rust", "python"):
         check(f"{_tlabel}: the refused result carries no verdict",
               "verdict" not in _refused, f"-> {_refused.get('verdict')}")
         check_stamped(f"{_tlabel} refused trace_execution", _refused)
+        check_stamped(f"{_tlabel} trace_execution of text with a lone surrogate",
+                      tracing.execute_trace("python3", "print(1)", stdin="\ud800"))
 
         _compile_err = tracing.execute_trace("python3", "def broken(\n    pass\n")
         check(f"{_tlabel}: a compile-error trace_execution result still "

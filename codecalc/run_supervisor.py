@@ -1053,49 +1053,39 @@ class RunSupervisor:
             if record.get("state") in _ACTIVE_STATES:
                 try:
                     provider = self.registry.select(str(record["provider_id"]))
+                    run_id = str(record["run_id"])
+                    capabilities = provider.describe()["capabilities"]
+                    # Capability-gated: a provider that does not advertise
+                    # `cancel` (LocalExecutionProvider among them) raises
+                    # UnsupportedCapability unconditionally. There is also
+                    # nothing to signal: a `local` run is a subprocess of the
+                    # now-dead PARENT process, already gone with it, so recovery
+                    # here is "nothing to do", not "failed to do it".
+                    if capabilities.get("cancel"):
+                        provider.cancel(run_id)
+                    if capabilities.get("cleanup"):
+                        provider.cleanup(run_id)
+                    record["state"] = "recovered"
+                    record["cleaned"] = True
+                    changed = True
+                    recovered_id = run_id
                 except UnknownProvider:
-                    # the journal names a provider not registered THIS
-                    # boot (a config change, a plugin not loaded yet). select()
-                    # raises UnknownProvider — a LookupError NOT in the except
-                    # tuple below — and recover_orphans() runs at server START,
-                    # so an uncaught raise here took the whole server down
-                    # on the very restart the journal exists to survive, until
-                    # the file was removed by hand. Treat it as unrecoverable-
-                    # for-now journal state: PRESERVE the entry (the provider may
-                    # register again next boot) and SKIP this run's provider-side
-                    # recovery, continuing to recover the rest (including this
-                    # SAME record's workdir sweep below).
-                    provider = None
-                if provider is not None:
-                    try:
-                        run_id = str(record["run_id"])
-                        capabilities = provider.describe()["capabilities"]
-                        # Capability-gated, same reasoning as the `cleanup`
-                        # check two lines below, which this file already had and
-                        # `cancel` did not: a provider that does not advertise
-                        # `cancel` (LocalExecutionProvider among them) raises
-                        # UnsupportedCapability unconditionally, and the `except`
-                        # below does not catch that (deliberately — a RuntimeError
-                        # there is a real defect, not unreadable journal state), so
-                        # an orphaned LOCAL-provider run left over from a crash
-                        # aborted THIS loop entirely — which runs at server
-                        # START, so it took the whole server down on the very
-                        # restart the journal exists to survive. For a provider that
-                        # cannot cancel, there is also nothing TO signal: a `local`
-                        # run is a subprocess of the now-dead PARENT process, already
-                        # gone with it, so recovery here is "nothing to do", not
-                        # "failed to do it".
-                        if capabilities.get("cancel"):
-                            provider.cancel(run_id)
-                        if capabilities.get("cleanup"):
-                            provider.cleanup(run_id)
-                        record["state"] = "recovered"
-                        record["cleaned"] = True
-                        changed = True
-                        recovered_id = run_id
-                    except (KeyError, OSError, ValueError, TypeError):
-                        # Orphan cleanup is best-effort per journal entry; keep sweeping remaining entries.
-                        pass
+                    # Not registered THIS boot (a config change, a plugin not
+                    # loaded yet). The record stays, as the provider may be back
+                    # at the next one.
+                    pass
+                except Exception as exc:
+                    # ANY failure costs this record only. A remote that is down
+                    # or a missing credential raises ProviderOperationFailure,
+                    # which ended server startup on every restart until the
+                    # remote came back. The record stays active and its owner's
+                    # lock file stays, so a later sweep tries again.
+                    with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
+                        # The code or type only: the text may carry a credential.
+                        print(f"codecalc: could not recover run {path.stem}, will "
+                              f"retry at a later start: "
+                              f"{getattr(exc, 'code', None) or type(exc).__name__}",
+                              file=sys.stderr)
             # The workdir sweep: independent of the branch above (see the
             # method docstring). `run_submit`'s in-memory `_Run` — the only
             # OTHER place that would ever release this — died with the old

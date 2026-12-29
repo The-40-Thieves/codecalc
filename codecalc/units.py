@@ -38,6 +38,10 @@ def _sympy():
     return _SYMPY, _U
 
 #: alias -> (sympy unit expression as string, is_temperature)
+#:
+#: Aliases are written with their real capitals, because case is part of a unit
+#: symbol: mW and MW are nine orders of magnitude apart, Mb and MB a factor of
+#: eight. _resolve() matches them exactly first.
 _UNITS: dict[str, tuple[str, bool]] = {
     # length
     "m": ("meter", False), "meter": ("meter", False), "meters": ("meter", False),
@@ -51,7 +55,7 @@ _UNITS: dict[str, tuple[str, bool]] = {
     "ft": ("foot", False), "foot": ("foot", False), "feet": ("foot", False),
     "in": ("inch", False), "inch": ("inch", False),
     "au": ("astronomical_unit", False), "ly": ("lightyear", False),
-    "lightyear": ("lightyear", False), "parsec": ("parsec", False),
+    "lightyear": ("lightyear", False), "parsec": ("parsec_iau", False),
     # mass
     "g": ("gram", False), "gram": ("gram", False), "grams": ("gram", False),
     "kg": ("kilogram", False), "kilogram": ("kilogram", False),
@@ -75,32 +79,36 @@ _UNITS: dict[str, tuple[str, bool]] = {
     "fps": ("foot/second", False), "knot": ("knot", False),
     "mach": ("mach", False), "c": ("speed_of_light", False),
     # energy / power
-    "j": ("joule", False), "joule": ("joule", False),
-    "kj": ("kilojoule", False), "kilojoule": ("kilojoule", False),
+    "J": ("joule", False), "joule": ("joule", False),
+    "kJ": ("kilojoule", False), "kilojoule": ("kilojoule", False),
     "cal": ("calorie", False), "calorie": ("calorie", False),
     "kcal": ("kilocalorie", False), "kilocalorie": ("kilocalorie", False),
-    "kwh": ("kilowatt_hour", False), "kwh_": ("kilowatt_hour", False),
-    "wh": ("watt_hour", False), "ev": ("eV", False), "electronvolt": ("eV", False),
-    "w": ("watt", False), "watt": ("watt", False),
-    "kw": ("kilowatt", False), "kilowatt": ("kilowatt", False),
-    "mw": ("megawatt", False), "megawatt": ("megawatt", False),
+    "kWh": ("kilowatt_hour", False), "kwh_": ("kilowatt_hour", False),
+    "Wh": ("watt_hour", False), "eV": ("eV", False), "electronvolt": ("eV", False),
+    "W": ("watt", False), "watt": ("watt", False),
+    "mW": ("milliwatt", False), "milliwatt": ("milliwatt", False),
+    "kW": ("kilowatt", False), "kilowatt": ("kilowatt", False),
+    "MW": ("megawatt", False), "megawatt": ("megawatt", False),
     "hp": ("horsepower", False), "horsepower": ("horsepower", False),
     # force / pressure
-    "n": ("newton", False), "newton": ("newton", False),
-    "pa": ("pascal", False), "pascal": ("pascal", False),
-    "kpa": ("kilopascal", False), "kilopascal": ("kilopascal", False),
-    "mpa": ("megapascal", False), "megapascal": ("megapascal", False),
+    "N": ("newton", False), "newton": ("newton", False),
+    "Pa": ("pascal", False), "pascal": ("pascal", False),
+    "mPa": ("millipascal", False), "millipascal": ("millipascal", False),
+    "kPa": ("kilopascal", False), "kilopascal": ("kilopascal", False),
+    "MPa": ("megapascal", False), "megapascal": ("megapascal", False),
     "bar": ("bar", False), "atm": ("atm", False), "torr": ("torr", False),
     "psi": ("pound_force/inch**2", False),
     # temperature
-    "k": ("kelvin", True), "kelvin": ("kelvin", True),
-    "celsius": ("celsius", True), "degc": ("celsius", True),
-    "°c": ("celsius", True), "f": ("fahrenheit", True),
-    "fahrenheit": ("fahrenheit", True), "degf": ("fahrenheit", True),
-    "°f": ("fahrenheit", True),
+    "K": ("kelvin", True), "kelvin": ("kelvin", True),
+    "celsius": ("celsius", True), "degC": ("celsius", True),
+    "°C": ("celsius", True), "f": ("fahrenheit", True),
+    "F": ("fahrenheit", True),
+    "fahrenheit": ("fahrenheit", True), "degF": ("fahrenheit", True),
+    "°F": ("fahrenheit", True),
     # volume
-    "l": ("liter", False), "liter": ("liter", False), "liters": ("liter", False),
-    "ml": ("milliliter", False), "milliliter": ("milliliter", False),
+    "L": ("liter", False), "l": ("liter", False),
+    "liter": ("liter", False), "liters": ("liter", False),
+    "mL": ("milliliter", False), "ml": ("milliliter", False), "milliliter": ("milliliter", False),
     "gal": ("gallon", False), "gallon": ("gallon", False),
     "quart": ("quart", False), "pint": ("pint", False),
     "cup": ("cup", False), "floz": ("fluid_ounce", False),
@@ -108,17 +116,90 @@ _UNITS: dict[str, tuple[str, bool]] = {
     "ha": ("hectare", False), "hectare": ("hectare", False),
     "acre": ("acre", False), "sqft": ("foot**2", False),
     "m2": ("meter**2", False), "km2": ("kilometer**2", False),
-    # data
-    "b": ("byte", False), "byte": ("byte", False), "bytes": ("byte", False),
-    "kb": ("kilobyte", False), "mb": ("megabyte", False),
-    "gb": ("gigabyte", False), "tb": ("terabyte", False),
-    "kib": ("kibibyte", False), "mib": ("mebibyte", False),
-    "gib": ("gibibyte", False),
+    # data: B is a byte, a lowercase b after a prefix is a bit
+    "B": ("byte", False), "byte": ("byte", False), "bytes": ("byte", False),
+    "kB": ("kilobyte", False), "KB": ("kilobyte", False),
+    "MB": ("megabyte", False), "GB": ("gigabyte", False),
+    "TB": ("terabyte", False), "KiB": ("kibibyte", False),
+    "MiB": ("mebibyte", False), "GiB": ("gibibyte", False),
+    "bit": ("bit", False), "bits": ("bit", False),
+    "kbit": ("kilobit", False), "Kb": ("kilobit", False),
+    "Mbit": ("megabit", False), "Mb": ("megabit", False),
+    "Gbit": ("gigabit", False), "Gb": ("gigabit", False),
+    "Tbit": ("terabit", False), "Tb": ("terabit", False),
+    "Kib": ("kibibit", False), "Mib": ("mebibit", False),
+    "Gib": ("gibibit", False),
+    # the words a refusal gives for the symbols above
+    "kilobyte": ("kilobyte", False), "kilobytes": ("kilobyte", False),
+    "megabyte": ("megabyte", False), "megabytes": ("megabyte", False),
+    "gigabyte": ("gigabyte", False), "gigabytes": ("gigabyte", False),
+    "terabyte": ("terabyte", False), "terabytes": ("terabyte", False),
+    "kibibyte": ("kibibyte", False), "mebibyte": ("mebibyte", False),
+    "gibibyte": ("gibibyte", False),
+    "kilobit": ("kilobit", False), "megabit": ("megabit", False),
+    "gigabit": ("gigabit", False), "terabit": ("terabit", False),
+    "kibibit": ("kibibit", False), "mebibit": ("mebibit", False),
+    "gibibit": ("gibibit", False),
     # frequency
-    "hz": ("hertz", False), "hertz": ("hertz", False),
-    "khz": ("kilohertz", False), "mhz": ("megahertz", False),
-    "ghz": ("gigahertz", False),
+    "Hz": ("hertz", False), "hertz": ("hertz", False),
+    "mHz": ("millihertz", False), "millihertz": ("millihertz", False),
+    "kHz": ("kilohertz", False), "MHz": ("megahertz", False),
+    "GHz": ("gigahertz", False),
+    "kilohertz": ("kilohertz", False), "megahertz": ("megahertz", False),
+    "gigahertz": ("gigahertz", False),
 }
+
+#: Spellings that are no alias here but do mean something, so folding their case
+#: onto an alias would answer a different question: spelling -> (what it could
+#: mean, the aliases to offer).
+_OTHER_MEANINGS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "b": ("b is the symbol for a bit, B for a byte", ("bit", "B")),
+    "C": ("C could be Celsius, the speed of light or the coulomb", ("°C", "c")),
+    "M": ("M is molar, or the prefix mega", ("m",)),
+    "G": ("G is the gauss or the prefix giga", ("g",)),
+    "kG": ("kG is the kilogauss", ("kg",)),
+    "mG": ("mG is the milligauss", ("mg",)),
+    "S": ("S is the siemens", ("s",)),
+    "mS": ("mS is the millisiemens", ("ms",)),
+    "H": ("H is the henry", ("h",)),
+    "Cal": ("a food Calorie is 1000 calories", ("cal", "kcal")),
+    "CAL": ("a food Calorie is 1000 calories", ("cal", "kcal")),
+    "Nm": ("Nm is the newton metre", ("nm",)),
+    "NM": ("NM is the nautical mile", ("nm",)),
+    "nM": ("nM is nanomolar", ("nm",)),
+    "uM": ("uM is micromolar", ("um",)),
+    "mM": ("mM is millimolar", ("mm",)),
+}
+
+
+def _resolve(name: str) -> tuple[tuple[str, bool] | None, str | None]:
+    """(unit, None) for `name`, or (None, why not).
+
+    The exact alias wins. Otherwise case is ignored only if every alias that
+    then matches names the same unit, and the spelling is not a symbol for
+    something else.
+    """
+    if name in _UNITS:
+        return _UNITS[name], None
+    if name in _OTHER_MEANINGS:
+        meaning, offer = _OTHER_MEANINGS[name]
+        return None, (f"unknown unit '{name}': {meaning}. Did you mean "
+                      f"{' or '.join(repr(k) for k in offer)}?")
+    low = name.lower()
+    matches = [k for k in _UNITS if k.lower() == low]
+    if not matches:
+        known = ", ".join(sorted(k for k in _UNITS if len(k) < 6))
+        return None, f"unknown unit '{name}'. Known: {known}"
+    offer = " or ".join(f"'{k}' ({_UNITS[k][0]})" for k in matches)
+    if len({_UNITS[k] for k in matches}) > 1:
+        return None, (f"unknown unit '{name}': it has more than one meaning. "
+                      f"Write {offer}, with those capitals.")
+    # "Mm", "Mg", "ML": a capital M is mega, so these are not milli-anything.
+    if name[0] == "M" and len(name) <= 3 and _UNITS[matches[0]][0].startswith("milli"):
+        return None, (f"unknown unit '{name}': a capital M means mega, and that unit "
+                      f"is not supported. Did you mean {offer}?")
+    return _UNITS[matches[0]], None
+
 
 #: aliases for units sympy lacks — built as composites of sympy quantities
 _COMPOSITES: dict[str, str] = {
@@ -137,6 +218,24 @@ _COMPOSITES: dict[str, str] = {
     "rydberg": "10973731.568160/meter",
     "wien_displacement_constant": "2.897771955e-3*meter*kelvin",
     "pound_force": "4.4482216152605*newton",
+    "acre": "4046.8564224*meter**2",
+    "ounce": "0.028349523125*kilogram",
+    "week": "7*day",
+    # IAU 2015: 648000/pi au. The grammar has no pi, so the metres are written out.
+    "parsec_iau": "3.085677581491367e16*meter",
+    # sympy's own are 9 m short of the IAU au, and its torr is the mmHg.
+    "astronomical_unit": "149597870700*meter",
+    "torr": "101325*pascal/760",
+    "kilobit": "kilo*bit",
+    "megabit": "mega*bit",
+    "gigabit": "giga*bit",
+    "terabit": "tera*bit",
+    "kibibit": "1024*bit",
+    "mebibit": "1048576*bit",
+    "gibibit": "1073741824*bit",
+    "milliwatt": "milli*watt",
+    "millipascal": "milli*pascal",
+    "millihertz": "milli*hertz",
     "kilobyte": "kilo*byte",
     "megabyte": "mega*byte",
     "gigabyte": "giga*byte",
@@ -233,14 +332,10 @@ def convert(value: float, from_unit: str, to_unit: str) -> dict:
     if not math.isfinite(value):
         return {"ok": False, "error": f"value must be finite, got {value!r}"}
 
-    fu = from_unit.strip().lower().replace(" ", "")
-    tu = to_unit.strip().lower().replace(" ", "")
-    fsrc = _UNITS.get(fu)
-    tsrc = _UNITS.get(tu)
+    fsrc, why_from = _resolve(from_unit.strip().replace(" ", ""))
+    tsrc, why_to = _resolve(to_unit.strip().replace(" ", ""))
     if fsrc is None or tsrc is None:
-        missing = fu if fsrc is None else tu
-        return {"ok": False,
-                "error": f"unknown unit '{missing}'. Known: {', '.join(sorted({k for k,_ in _UNITS.items() if len(k)<6}))}"}
+        return {"ok": False, "error": why_from or why_to}
 
     # temperature special case
     if fsrc[1] or tsrc[1]:
@@ -300,7 +395,7 @@ def _parse_unit(expr: str):
     sympy units module or the composites table — never user code."""
     # Bound in the ENCLOSING scope so the nested `atom` closure sees it; ruff's
     # F821 caught the first attempt, which bound it only in the outer body.
-    _, u = _sympy()
+    s, u = _sympy()
     toks, pos = _TOKEN_RE.findall(expr), 0
 
     def peek() -> str | None:
@@ -315,7 +410,10 @@ def _parse_unit(expr: str):
             raise ValueError("unexpected '**'")
         if _is_number(t):
             pos += 1
-            return float(t)
+            # Exact, like the caller's value: with floats here, 1 kWh -> kWh
+            # came out as 0.9999999999999999.
+            exact = Fraction(t)
+            return s.Rational(exact.numerator, exact.denominator)
         if t in _COMPOSITES:
             pos += 1
             return _parse_unit(_COMPOSITES[t])
@@ -341,7 +439,8 @@ def _parse_unit(expr: str):
             if exp_t is None or not _is_number(exp_t):
                 raise ValueError("bad exponent")
             pos += 1
-            return base ** float(exp_t)
+            exact = Fraction(exp_t)
+            return base ** s.Rational(exact.numerator, exact.denominator)
         return base
 
     def product():
@@ -414,7 +513,9 @@ def constants(name: str | None = None) -> dict:
         tgt = _parse_unit(target)
         _, u = _sympy()
         val = float(u.convert_to(expr, tgt).evalf(12) / tgt.evalf(12))
-        source = "sympy"
+        # A name defined in this file is this file's number, not sympy's.
+        source = ("sympy" if sym not in _COMPOSITES else
+                  "hardcoded (IAU)" if sym == "astronomical_unit" else "hardcoded (CODATA)")
     except Exception:
         val, source = None, None
     if val is None:

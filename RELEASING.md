@@ -16,6 +16,24 @@ The org convention (see the organization's CONTRIBUTING): semver tags `vX.Y.Z`, 
 4. Edit the Release body so it is the `CHANGELOG.md` section for this version, nothing else. The hub shows the first paragraph of it.
 5. Confirm the PyPI publish finished and `uvx 'codecalc[full]' --version` reports the new version.
 
+## Updating the PyPI publisher image
+
+Both PyPI jobs run `ghcr.io/pypa/gh-action-pypi-publish` by digest. `scripts/data/pypi_publisher_image.json` records which image was reviewed, and `scripts/check_publisher_image.py` stops the release when `release.yml` runs anything else. To move to a new version:
+
+1. **Source.** Pick the release tag, resolve it to a commit, and read the diff of that repository since the recorded `source_commit`. Look at `action.yml` for new inputs or changed defaults: a `docker://` step gets none of them, so a new one has to be added to `expected_job()` in the script.
+2. **Producer.** On that repository's Actions tab, open the build-and-push run for the tag. Its push log prints `<commit>: digest: sha256:...`. Several runs can push the same commit tag with different digests, so note the run whose digest matches step 3.
+3. **Digest.** Ask the registry, without running the image:
+
+   ```bash
+   docker buildx imagetools inspect --raw ghcr.io/pypa/gh-action-pypi-publish:<commit> | sha256sum
+   ```
+
+   It must equal the digest in the producer's log. If it does not, stop.
+4. Update the record, then both steps in `release.yml`. `python3 scripts/check_publisher_image.py` prints how each job differs from the one it expects. Run `python3 tests/test_publisher_image.py`. The pull request then asks the registry for the image (`publisher-image` workflow), and the release asks again before it uploads.
+5. Rehearse with `publish_to_testpypi` before the next real publish.
+
+As of v1.14.3 PyPA publishes no signed attestation for this image, so steps 1 to 3 are a comparison of public logs and registry bytes, not a verified signature.
+
 ## What the hub reads
 
 `hub.json` at the repository root (tagline, one measured claim with its source and date, install snippets per client, docs path). Update the claim's `measured_on` date whenever the number behind it is re-measured; the hub build rejects placeholder copy.

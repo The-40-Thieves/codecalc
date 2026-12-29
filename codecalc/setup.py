@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -116,6 +117,23 @@ def config_path(client: str, *, platform: str = sys.platform,
     return home / ".config" / "zed" / "settings.json"
 
 
+def _config_state(path: Path) -> str:
+    """"file", "absent" or "unreadable", for one client's config path.
+
+    Not `is_file()`: on an unreadable folder it raised before Python 3.14
+    (`codecalc setup` ended in a PermissionError) and answers False from 3.14,
+    which loses the difference between no config and one that cannot be seen
+    (THE-2135).
+    """
+    try:
+        mode = path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return "absent"
+    except OSError:
+        return "unreadable"
+    return "file" if stat.S_ISREG(mode) else "absent"
+
+
 def detect_client(explicit: str | None = None, *, platform: str = sys.platform,
                   home: Path | None = None, appdata: str | None = None,
                   cwd: Path | None = None) -> dict:
@@ -127,6 +145,10 @@ def detect_client(explicit: str | None = None, *, platform: str = sys.platform,
     EXISTING file; exactly one match resolves it, zero or several leave
     `client: None` so the caller asks the user to pass `--client` rather than
     guess which of several installed clients they meant.
+
+    `unreadable` lists the config paths that could not be looked at: one of
+    them may belong to the client meant, so `run_setup` does not `--write` to
+    an auto-detected client while there is one.
     """
     if explicit is not None:
         if explicit not in CLIENTS:
@@ -135,19 +157,23 @@ def detect_client(explicit: str | None = None, *, platform: str = sys.platform,
             "client": explicit,
             "path": config_path(explicit, platform=platform, home=home,
                                 appdata=appdata, cwd=cwd),
-            "found": [], "ambiguous": False,
+            "found": [], "ambiguous": False, "unreadable": [],
         }
-    found = [c for c in CLIENTS
-             if config_path(c, platform=platform, home=home, appdata=appdata,
-                            cwd=cwd).is_file()]
+    paths = {c: config_path(c, platform=platform, home=home, appdata=appdata,
+                            cwd=cwd)
+             for c in CLIENTS}
+    states = {c: _config_state(path) for c, path in paths.items()}
+    found = [c for c in CLIENTS if states[c] == "file"]
+    unreadable = [str(paths[c]) for c in CLIENTS if states[c] == "unreadable"]
     if len(found) == 1:
         return {
             "client": found[0],
             "path": config_path(found[0], platform=platform, home=home,
                                 appdata=appdata, cwd=cwd),
-            "found": found, "ambiguous": False,
+            "found": found, "ambiguous": False, "unreadable": unreadable,
         }
-    return {"client": None, "path": None, "found": found, "ambiguous": len(found) > 1}
+    return {"client": None, "path": None, "found": found,
+            "ambiguous": len(found) > 1, "unreadable": unreadable}
 
 
 def skill_destination(client: str, *, home: Path | None = None,
@@ -262,13 +288,17 @@ def _validate_client_section(existing: dict, client: str) -> str | None:
             f"not a JSON object; refusing to write — {_MANUAL_REMEDY}")
 
 
+class _UnsafePath(ValueError):
+    """A target or backup path the writers refuse to use."""
+
+
 def _validated_target_path(raw: Path) -> Path:
     """Resolve `raw` safely and reject NUL bytes or directory-only segments."""
     if "\x00" in str(raw):
-        raise ValueError("path contains NUL byte")
+        raise _UnsafePath("path contains NUL byte")
     resolved = raw.resolve(strict=False)
     if not resolved.name or resolved.name in (".", ".."):
-        raise ValueError(f"invalid target filename: {raw}")
+        raise _UnsafePath(f"invalid target filename: {raw}")
     return resolved
 
 
@@ -276,11 +306,61 @@ def _sibling_backup_path(target: Path) -> Path:
     """Derive `<target>.codecalc-bak` strictly inside `target.parent`."""
     backup = (target.parent / f"{target.name}.codecalc-bak").resolve(strict=False)
     if backup.parent != target.parent:
-        raise ValueError(f"backup path escapes target directory: {backup}")
+        raise _UnsafePath(f"backup path escapes target directory: {backup}")
     return backup
 
 
+#: What a path that cannot be read or written raises, and our own refusal of
+#: one. RuntimeError is a link loop under `resolve()` before Python 3.13.
+_WRITE_REFUSALS = (OSError, RuntimeError, UnicodeDecodeError, _UnsafePath)
+
+
+def _replace_file(target: Path, payload: str | bytes, *, private: bool = True) -> None:
+    """Put `payload` at `target` through a sibling temp file and a rename, so
+    a failure part-way (a full disk) leaves `target` as it was.
+
+    The temp file is readable by its owner only, which suits a config that may
+    hold a key. `private=False` keeps the mode of the file it replaces, or uses
+    the one a new file normally gets.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        binary = isinstance(payload, bytes)
+        with os.fdopen(fd, "wb" if binary else "w",
+                       encoding=None if binary else "utf-8") as f:
+            f.write(payload)
+        if not private:
+            if target.exists():
+                mode = stat.S_IMODE(target.stat().st_mode)
+            else:
+                umask = os.umask(0o077)
+                os.umask(umask)
+                mode = 0o666 & ~umask
+            tmp_path.chmod(mode)
+        tmp_path.replace(target)  # atomic on the same filesystem (POSIX + Windows)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def write_config(path: Path, client: str) -> dict:
+    """`_write_config`, refusing (`ok: false`) a path it cannot read or write.
+
+    Those raised out of `codecalc setup --write` as a traceback (THE-2135).
+    The config itself is only ever replaced whole, so it is left as it was.
+    """
+    written: dict[str, str] = {}
+    try:
+        return _write_config(path, client, written)
+    except _WRITE_REFUSALS as exc:
+        return {"ok": False, "path": str(path), "backup": written.get("backup"),
+                "error": f"cannot read or write it ({type(exc).__name__}: {exc}); "
+                         f"the config was not changed — {_MANUAL_REMEDY}"}
+
+
+def _write_config(path: Path, client: str, written: dict[str, str]) -> dict:
     """Write the merged config to `path`, backing up first. Refuses rather
     than corrupts on unparsable existing JSON, and writes ATOMICALLY so a
     hard interruption mid-write can never leave `path` truncated.
@@ -335,7 +415,8 @@ def write_config(path: Path, client: str) -> dict:
             return {"ok": False, "path": str(target), "backup": None,
                     "error": section_error}
         backup = _sibling_backup_path(target)
-        backup.write_text(raw, encoding="utf-8")
+        _replace_file(backup, raw)  # the original may hold a key
+        written["backup"] = str(backup)
     else:
         existing = {}
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -343,21 +424,22 @@ def write_config(path: Path, client: str) -> dict:
     merged = merge_config(existing, client)
     payload = json.dumps(merged, indent=2) + "\n"
 
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(payload)
-        tmp_path.replace(target)  # atomic on the same filesystem (POSIX + Windows)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    _replace_file(target, payload)
     return {"ok": True, "path": str(target), "backup": str(backup) if backup else None,
             "error": None}
 
 
 def write_skill(dest: Path) -> dict:
+    """`_write_skill`, refusing (`ok: false`) a path it cannot read or write."""
+    written: dict[str, str] = {}
+    try:
+        return _write_skill(dest, written)
+    except _WRITE_REFUSALS as exc:
+        return {"ok": False, "path": str(dest), "backup": written.get("backup"),
+                "error": f"cannot read or write it ({type(exc).__name__}: {exc})"}
+
+
+def _write_skill(dest: Path, written: dict[str, str]) -> dict:
     """Copy `codecalc/SKILL.md` to `dest`, backing up any file already
     there. Same care as `write_config`: never a silent overwrite."""
     target = _validated_target_path(dest)
@@ -367,10 +449,15 @@ def write_skill(dest: Path) -> dict:
                 "error": f"{src} does not exist in this install"}
     backup: Path | None = None
     if target.is_file():
+        # The replacement below needs only the folder, so ask the file itself:
+        # one made read-only is meant to stay as it is.
+        with target.open("r+b"):
+            pass
         backup = _sibling_backup_path(target)
         backup.write_bytes(target.read_bytes())
+        written["backup"] = str(backup)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(src.read_bytes())
+    _replace_file(target, src.read_bytes(), private=False)
     return {"ok": True, "path": str(target), "backup": str(backup) if backup else None,
             "error": None}
 
@@ -548,18 +635,33 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
         p(f"✓ grammar cache: {gc['grammars']} cached at {gc['path']}")
 
     # 4. client config
+    # A `--write` that did not write makes the verdict `not-ready`: a script
+    # must not read exit 0 as "configured".
+    unwritten: list[str] = []
+    # Auto-detection that could not see every candidate may have picked the
+    # wrong client, so it reports and does not write.
+    guessed = do_write and client is None and bool(detected["unreadable"])
+    if guessed:
+        unwritten.append(
+            "no client config or skill was written: could not read "
+            f"{', '.join(detected['unreadable'])} — pass --client=NAME")
+        do_write_client = False
+    else:
+        do_write_client = do_write
     if detected["client"] is not None:
         config = build_client_config(detected["client"])
         p(f"\n  MCP client config ({_CLIENT_KEY[detected['client']]}) for "
           f"{detected['path']}:")
         p(json.dumps(config, indent=2))
-        if do_write:
+        if do_write_client:
             result = write_config(detected["path"], detected["client"])
             if result["ok"]:
                 bak = f" (backup: {result['backup']})" if result["backup"] else " (new file)"
                 p(f"✓ wrote {result['path']}{bak}")
             else:
-                p(f"✗ refused to write {result['path']}: {result['error']}")
+                bak = f" (backup: {result['backup']})" if result["backup"] else ""
+                p(f"✗ refused to write {result['path']}: {result['error']}{bak}")
+                unwritten.append(f"the client config was not written to {result['path']}")
 
     # 5. skill
     skill_path = rep["skill_file"]
@@ -568,13 +670,15 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
         dest = skill_destination(detected["client"], home=home, cwd=cwd)
         if dest is not None:
             p(f"  destination for {detected['client']}: {dest}")
-            if do_write and skill_path:
+            if do_write_client and skill_path:
                 result = write_skill(dest)
                 if result["ok"]:
                     bak = f" (backup: {result['backup']})" if result["backup"] else " (new file)"
                     p(f"✓ copied skill to {result['path']}{bak}")
                 else:
-                    p(f"✗ could not copy skill: {result['error']}")
+                    bak = f" (backup: {result['backup']})" if result["backup"] else ""
+                    p(f"✗ could not copy skill: {result['error']}{bak}")
+                    unwritten.append(f"the skill was not copied to {result['path']}")
         else:
             p(f"  {detected['client']} has no known skills-directory convention — "
               "if it supports project/custom instructions, add SKILL.md's "
@@ -672,6 +776,9 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
     verdict, reasons = compute_verdict(
         client=detected, canaries=canaries, backend_kind=backend_kind,
         workspace_writable=rep["workspace"]["writable"])
+    if unwritten:
+        reasons = unwritten + reasons
+        verdict = "not-ready"
     p(f"\nverdict: {verdict.upper()}")
     for r in reasons:
         p(f"  - {r}")

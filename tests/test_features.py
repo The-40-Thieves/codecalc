@@ -672,6 +672,134 @@ check("  ...and the durations it reasoned over are exactly the canned ones (the 
       [r["duration_ms"] for r in _pub.get("runs", [])] == [49.0, 56.0, 107.0],
       f"-> {[r.get('duration_ms') for r in _pub.get('runs', [])]}")
 
+# THE-999: sizes whose work is hidden in the start-up time, then a step. All
+# three ratios exist, so the median used to decide alone.
+_STEP_SIZES = [250, 500, 1000, 2000, 4000]
+
+
+def _step(times):
+    return _public_benchmark(",".join(map(str, _STEP_SIZES)),
+                             dict(zip(_STEP_SIZES, times, strict=True)))
+
+
+_flat = _step([120.0, 124.0, 170.0, 1200.0, 1250.0])
+check("flat sizes and then a step: insufficient resolution, not O(c^n)",
+      _flat.get("estimate_basis") == "inconclusive"
+      and "insufficient resolution" in _flat.get("estimate", ""),
+      f"-> {_flat.get('estimate')!r} ratios={_flat.get('doubling_ratios')}")
+check("  ...and the start-up time and the scaling are in the result",
+      _flat.get("baseline_ms") == 120.0 and _flat.get("auto_scaled") is False,
+      f"-> baseline_ms={_flat.get('baseline_ms')} auto_scaled={_flat.get('auto_scaled')}")
+_hidden = _step([120.0, 124.0, 170.0, 720.0, 2520.0])
+check("two hidden sizes and then O(n^2) growth: the curve fit decides, not O(c^n)",
+      _hidden.get("estimate_basis") == "curve-fit"
+      and _hidden.get("estimate", "").startswith("O(n^2"),
+      f"-> {_hidden.get('estimate')!r} ratios={_hidden.get('doubling_ratios')}")
+# Real timings of the O(n^2) program in test_security.py on a hosted macOS runner.
+_mac = _step([165.0, 73.0, 178.0, 314.0, 1320.0])
+check("a slow first start does not turn O(n^2) into O(n)",
+      _mac.get("estimate", "").startswith("O(n^2"),
+      f"-> {_mac.get('estimate')!r} ratios={_mac.get('doubling_ratios')}")
+_jump = _step([120.0, 124.0, 170.0, 2300.0, 2350.0])
+check("a jump that the largest size does not continue is not O(c^n)",
+      _jump.get("estimate_basis") == "inconclusive",
+      f"-> {_jump.get('estimate')!r} ratios={_jump.get('doubling_ratios')}")
+_least_bad = _step([100.0, 104.0, 110.0, 160.0, 2400.0])
+check("the least bad of eight bad fits does not confirm the median",
+      _least_bad.get("estimate_basis") == "inconclusive",
+      f"-> {_least_bad.get('estimate')!r} ratios={_least_bad.get('doubling_ratios')}")
+_negative = _step([100.0, 104.0, 150.0, 180.0, 180.0])
+check("a fit that needs a start-up time below zero does not overrule the median",
+      _negative.get("estimate", "").startswith("O(n)"),
+      f"-> {_negative.get('estimate')!r} ratios={_negative.get('doubling_ratios')}")
+
+
+def _in_orders(pairs):
+    """The estimates for the same measurements, given in several orders."""
+    seen = []
+    for given in (sorted(pairs), sorted(pairs, reverse=True), pairs[1::2] + pairs[::2]):
+        left = list(given)
+        orig, _tools._measure = _tools._measure, lambda lang, code, sizes, *a, _left=left, **k: (
+            [{"n": n, "duration_ms": t} for n, t in _left], None)
+        try:
+            seen.append(_tools.benchmark("stubbed", sizes=",".join(str(n) for n, _ in given)))
+        finally:
+            _tools._measure = orig
+    return [(r.get("estimate"), r.get("doubling_ratios"), r.get("ratio_confidence")) for r in seen]
+
+
+for _what, _pairs, _class in (
+        ("exponential", list(zip(_STEP_SIZES, [120.0, 130.0, 160.0, 640.0, 40000.0])), "O(c^n)"),
+        ("one step crossed by two overlapping doublings",
+         [(1, 100.0), (5, 110.0), (6, 110.0), (10, 1500.0), (12, 1500.0), (14, 1500.0), (19, 1500.0)],
+         "inconclusive"),
+        ("a plateau at sizes that are nobody's double",
+         [(1, 100.0), (2, 110.0), (4, 1450.0), (8, 18000.0), (12, 18100.0), (16, 18200.0),
+          (20, 18250.0), (32, 18300.0)], "inconclusive"),
+        ("a plateau with no doubling after it",
+         [(1, 100.0), (2, 110.0), (4, 1450.0), (8, 18000.0), (12, 18100.0)], "inconclusive"),
+        ("a plateau between two jumps",
+         [(1, 100.0), (2, 110.0), (4, 1450.0), (5, 1460.0), (7, 1470.0), (14, 18000.0)],
+         "inconclusive (insufficient resolution"),
+        ("twelvefold per doubling, exactly", [(2, 1.0), (5, 10.0), (10, 120.0), (20, 1440.0)], "O(c^n)"),
+        ("a last stretch a little slower than the doublings",
+         [(1, 1.0), (2, 5.0), (4, 65.0), (8, 845.0), (16, 10985.0), (20, 24094.0)], "O(c^n)"),
+        ("a size too large for a float", [(1, 100.0), (2, 110.0), (4, 1450.0), (10**400, 18000.0)],
+         "inconclusive"),
+        ("a plateau after three jumps",
+         [(1, 100.0), (2, 110.0), (4, 1450.0), (8, 18000.0), (16, 220000.0), (24, 221000.0)],
+         "inconclusive"),
+        ("an exponential at sizes in between",
+         [(8, 100.4), (16, 103.0), (20, 110.0), (32, 6700.0), (40, 105000.0), (44, 420000.0)], ""),
+        ("an exponential that goes on past its doublings",
+         [(4, 100.0), (5, 106.0), (10, 1500.0), (20, 70000.0), (26, 700000.0)], "O(c^n)"),
+        ("a size of zero", [(0, 120.0), (1, 100.0), (2, 106.0), (4, 244.0), (8, 3556.0)], "inconclusive"),
+        ("a size given twice", [(1, 12.0), (3, 16.0), (6, 37.0), (5, 27.0), (10, 197.0), (21, 200.0),
+                                (20, 200.0), (20, 23258.0)], "inconclusive")):
+    _seen = _in_orders(_pairs)
+    check(f"{_what}: the same answer in every order of the sizes",
+          len({str(s) for s in _seen}) == 1 and str(_seen[0][0]).startswith(_class), f"-> {_seen}")
+    if _what == "a plateau between two jumps":
+        check("two jumps that are steps: the ratios are refused, not too few",
+              str(_seen[0][2]).startswith("refused (2 ratios"), f"-> {_seen[0][2]}")
+_poor = _public_benchmark("100,1000,10000,100000",
+                          {100: 20.0, 1000: 80.0, 10_000: 140.0, 100_000: 200.0})
+check("a poor fit does not step in for an impossible one",
+      _poor.get("estimate_basis") == "inconclusive", f"-> {_poor.get('estimate')!r}")
+_next = _public_benchmark("100,1000,10000,100000",
+                          {100: 100.0, 1000: 160.0, 10_000: 220.0, 100_000: 280.0})
+check("best_score is the score of the class that was named",
+      _next.get("estimate_basis") == "curve-fit"
+      and _next["best_score"]["class"] == _next["estimate"], f"-> {_next.get('estimate')!r} {_next.get('best_score')}")
+_exp = _step([120.0, 130.0, 160.0, 640.0, 40000.0])
+check("control: exponential growth past the start-up time is still O(c^n)",
+      _exp.get("estimate", "").startswith("O(c^n)"),
+      f"-> {_exp.get('estimate')!r} ratios={_exp.get('doubling_ratios')}")
+_slow = _step([305.0, 309.0, 328.0, 564.0, 24302.0])
+check("exponential growth is found on a host with a 300 ms start-up time too",
+      _slow.get("estimate", "").startswith("O(c^n)")
+      and _slow.get("ratio_confidence") == "robust",
+      f"-> {_slow.get('estimate')!r} ratios={_slow.get('doubling_ratios')}")
+check("a refused median is not called robust",
+      _flat.get("ratio_confidence", "").startswith("refused")
+      and _hidden.get("ratio_confidence", "").startswith("refused"),
+      f"-> {_flat.get('ratio_confidence')!r}")
+check("start-up time is named where it hides work, without advice to enlarge an exponential",
+      "start-up time" in _flat["estimate"] and "larger" not in _flat["estimate"],
+      f"-> {_flat.get('estimate')!r}")
+_mac2 = _step([37.0, 166.0, 214.0, 347.0, 1131.0])
+check("...nor where every doubling began with visible work",
+      "insufficient resolution" in _mac2["estimate"] and "start-up" not in _mac2["estimate"],
+      f"-> {_mac2.get('estimate')!r}")
+_small = _step([120.0, 180.0, 160.0, 1200.0, 1250.0])
+check("larger sizes are suggested where that can help",
+      "try larger ones" in _small["estimate"], f"-> {_small.get('estimate')!r}")
+_idle = _public_benchmark("100000000,200000000,400000000",
+                          {100_000_000: 90.0, 200_000_000: 91.0, 400_000_000: 90.0})
+check("work below the noise floor reports the start-up time too",
+      _idle.get("estimate_basis") == "noise-floor" and _idle.get("baseline_ms") == 90.0,
+      f"-> {_idle.get('estimate_basis')!r} baseline_ms={_idle.get('baseline_ms')}")
+
 # Round-3 cross-vendor review's own repro, through the SAME public path: sizes
 # [10,20,40] / durations [1000,1004,1064] (quadratic-ish, startup-dominated,
 # NOT exponential) -- on the code this fixes, the lone ratio (16.0) vacuously

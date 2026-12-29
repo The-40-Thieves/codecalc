@@ -3,6 +3,8 @@
 use num_bigint::{BigInt, BigUint};
 use num_traits::Zero;
 
+use crate::unicode;
+
 /// CPython refuses to turn an integer of more digits than this into text, or
 /// text of more digits into an integer (`sys.set_int_max_str_digits`).
 pub(crate) const MAX_STR_DIGITS: u32 = 4_300;
@@ -102,7 +104,10 @@ pub(crate) fn str_repr(s: &str) -> String {
                 out.push(c);
             }
             c if c.is_ascii_graphic() || c == ' ' => out.push(c),
-            c if c.is_alphanumeric() || (!c.is_ascii() && c.escape_debug().len() == 1) => {
+            c if c.is_alphanumeric()
+                || unicode::is_mark(c)
+                || (!c.is_ascii() && c.escape_debug().len() == 1) =>
+            {
                 out.push(c);
             }
             c => match c as u32 {

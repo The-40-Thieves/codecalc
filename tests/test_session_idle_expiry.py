@@ -33,6 +33,8 @@ import re as _re
 import shutil
 import sys
 import threading
+import time
+import types
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -479,6 +481,52 @@ for lang in WORKER_LANGS[:1]:
             finally:
                 sessions.stop(s)
         _with_ttl("0.05", _run)
+
+# ── Closing a worker: one stream that cannot close holds up no other ────────
+class _Stream:
+    def __init__(self, blocked: threading.Event | None = None) -> None:
+        self.blocked, self.closed = blocked, False
+
+    def close(self) -> None:
+        if self.blocked is not None:
+            self.blocked.wait(20)
+        self.closed = True
+
+
+def _closed_worker(blocked: threading.Event | None, no_threads: bool = False):
+    worker = object.__new__(sessions.Worker)
+    worker._close_lock, worker._closed = threading.Lock(), False
+    worker._proto = _Stream(blocked)
+    worker.proc = types.SimpleNamespace(
+        stdin=_Stream(), stdout=_Stream(), stderr=_Stream(),
+        wait=lambda timeout=None: 0, kill=lambda: None)
+
+    def _no_thread(_self) -> None:
+        raise RuntimeError("can't start new thread")
+
+    saved = sessions.executor._kill_group, threading.Thread.start
+    sessions.executor._kill_group = lambda _proc: None
+    if no_threads:
+        threading.Thread.start = _no_thread
+    began = time.perf_counter()
+    try:
+        worker.close()
+    finally:
+        sessions.executor._kill_group, threading.Thread.start = saved
+    return worker, time.perf_counter() - began
+
+
+_release = threading.Event()
+_w, _took = _closed_worker(_release)
+check("a worker's other streams close while one is blocked, and close() returns",
+      _w.proc.stdin.closed and _w.proc.stdout.closed and _w.proc.stderr.closed
+      and not _w._proto.closed and _took < 10, f"-> {_took:.1f}s")
+_release.set()
+try:
+    _closed_worker(None, no_threads=True)
+    check("close() does not raise when no thread can be started", True)
+except RuntimeError as _exc:
+    check("close() does not raise when no thread can be started", False, f"-> {_exc}")
 
 print(f"\n=== {len(FAILS)} FAILURE(S) ===" if FAILS else
       "\n=== SESSION IDLE-EXPIRY REAPS THE WORKER, NOT JUST THE BOOKKEEPING ===")

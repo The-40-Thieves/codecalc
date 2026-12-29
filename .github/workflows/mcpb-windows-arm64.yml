@@ -1,0 +1,96 @@
+# Starts the Claude Desktop bundle on native Windows ARM64.
+#
+# The bundle used to refuse that platform because cryptography had no
+# win_arm64 wheel. Whether every dependency still has one is decided on PyPI,
+# not here, so a release (which bumps mcpb/) asks again by running it.
+#
+# Path-filtered, so do NOT make this a required check: a pull request that
+# touches none of these files never reports it, and would wait for it forever.
+name: mcpb-windows-arm64
+
+on:
+  pull_request:
+    paths:
+      - mcpb/**
+      - pyproject.toml
+      - scripts/build_mcpb.py
+      - scripts/start_mcpb.py
+      - .github/workflows/mcpb-windows-arm64.yml
+  workflow_dispatch:
+    inputs:
+      from_pypi:
+        description: >-
+          Take codecalc from PyPI, as a user's machine does, instead of from a
+          wheel of this checkout. For after a release: run it on the tag.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pack-bundle:
+    name: pack the desktop bundle and a wheel of this checkout
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.17'
+      - run: python3 scripts/build_mcpb.py
+      # Pure Python on purpose: no native executor. release.yml's `verify` tests
+      # the real win_arm64 wheel; this is about the bundle and what it installs.
+      - run: uv build --wheel --out-dir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-and-wheel
+          path: |
+            dist/*.mcpb
+            dist/*.whl
+          if-no-files-found: error
+          retention-days: 3
+
+  start-bundle:
+    name: start the desktop bundle (windows-11-arm, py${{ matrix.python }})
+    needs: pack-bundle
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both ends of what the bundle's `requires-python = ">=3.11"` can pick.
+        python: ['3.11', '3.15']
+    env:
+      # The architecture is spelled out because this runner also runs x86-64
+      # Python, under emulation; start_mcpb.py checks what it really got.
+      UV_PYTHON: cpython-${{ matrix.python }}-windows-aarch64-none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle-and-wheel
+          path: dl
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.17'
+          enable-cache: false
+      - name: start it and call its tools
+        shell: bash
+        env:
+          # `dl` unless from_pypi was ticked; a pull request has no inputs.
+          WHEELS: ${{ !inputs.from_pypi && 'dl' || '' }}
+        run: |
+          set -euo pipefail
+          uv run --no-project python scripts/start_mcpb.py dl/*.mcpb ${WHEELS:+"$WHEELS"} --platform win-arm64

@@ -255,6 +255,39 @@ check("GH #395 fallback via analyze(unknown-lang): chained pipeline is O(n) / 1 
       and _fb.get("loops") == 1 and _fb.get("method") == "static-estimate",
       f"-> {_fb}")
 
+# ── 15. loops one AFTER another are linear, not constant (THE-2134) ─────────
+# The estimate handled exactly one loop at depth 1, so two or more in a row fell
+# through to O(1) "no loops" in the same result that reported `loops: 2`.
+# "nolang" has no grammar, which drives the regex fallback through analyze().
+_PY_TWO = "for i in a:\n    pass\nfor j in a:\n    pass\n"
+_LINEAR = "O(n) — with sort: O(n log n)"
+for _lbl, _lang, _src, _loops in (
+    ("python two", "python3", _PY_TWO, 2),
+    ("python three", "python3", _PY_TWO + "while x:\n    x -= 1\n", 3),
+    ("python one per function", "python3",
+     "def f(a):\n    for i in a:\n        pass\ndef g(a):\n    for i in a:\n        pass\n", 2),
+    ("python two beside a sort", "python3", "a.sort()\n" + _PY_TWO, 2),
+    ("node two", "node", "for (const x of a) {}\nwhile (y) {}\n", 2),
+    ("go two", "go", "package main\nfunc f(){\nfor i:=0;i<n;i++{}\nfor range a {}\n}\n", 2),
+    ("rust two", "rust", "fn f(){ for x in a {} while y {} }\n", 2),
+    ("c two", "c", "void f(){ for(;i<n;i++){} while(j){} }\n", 2),
+    ("fallback python two", "nolang", _PY_TWO, 2),
+    ("fallback braces two", "nolang", "for (;i<n;i++) {\n}\nwhile (j) {\n}\n", 2),
+):
+    _r = complexity.analyze(_src, _lang)
+    _how = "regex-fallback" if _lang == "nolang" else "tree-sitter"
+    check(f"THE-2134 sequential loops are linear ({_lbl})",
+          _r.get("analysis") == _how and _r.get("loops") == _loops
+          and _r.get("max_nesting") == 1 and _r.get("estimate") == _LINEAR
+          and _r.get("basis") == "1 loop level",
+          f"-> {_r.get('analysis')} loops={_r.get('loops')} "
+          f"{_r.get('estimate')!r} ({_r.get('basis')!r})")
+
+_r = complexity.analyze(
+    "for i in a:\n    for j in a:\n        pass\nfor k in a:\n    pass\n", "python3")
+check("THE-2134: a loop after a nested pair leaves O(n^2)",
+      _r.get("estimate") == "O(n^2)", f"-> {_r.get('estimate')!r}")
+
 print(f"\n=== {len(FAILS)} FAILURE(S) ===" if FAILS else
       "\n=== TREE-SITTER BEATS THE REGEX ON EVERY DIVERGENT CASE ===")
 sys.exit(1 if FAILS else 0)

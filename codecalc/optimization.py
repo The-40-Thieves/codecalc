@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import collections
 import json
 import re
 import secrets
@@ -27,7 +28,14 @@ import symtable
 import time
 
 from . import executor, stats, tools
-from .translation import DEFAULT_EDGE_INPUTS, verify_translation
+from .translation import (
+    DEFAULT_EDGE_INPUTS,
+    aggregate,
+    case_row,
+    classify_case,
+    vanished_output_side,
+    verify_translation,
+)
 
 #: Runs per size. Raised from 3: with 3-vs-3 timings the smallest one-sided
 #: Mann-Whitney p a single size can ever produce is 1/C(6,3) = 1/20, so no
@@ -152,12 +160,21 @@ def _timed(code: str, language: str, sizes: list[int], timeout: int = 30,
     genuinely slow baseline can spend real, n-dependent time on several
     rescale rounds with no alignment involved, so this backstop belongs here
     too, not only in `_align_sizes`.
+
+    `outputs` keeps every execution's whole result by size, including sizes
+    that were later rescaled away: `_compare_outputs` needs what was printed,
+    and `_align_sizes` the timings.
     """
+    outputs: dict[int, list[dict]] = {}
+
+    def keep(n: int, result: dict) -> None:
+        outputs.setdefault(n, []).append(result)
+
     call_timeout, err_msg = _bounded_timeout(timeout, deadline, REPEATS)
     if err_msg:
         return {"ok": False, "error": err_msg}
     runs, err = tools._measure(language, code, sizes, call_timeout, repeats=REPEATS,
-                               deadline=deadline)
+                               deadline=deadline, on_run=keep)
     if err:
         return {"ok": False, "error": err["error"]}
     for _ in range(_MAX_RESCALE_ROUNDS):
@@ -170,7 +187,7 @@ def _timed(code: str, language: str, sizes: list[int], timeout: int = 30,
         if err_msg:
             return {"ok": False, "error": err_msg}
         sub_runs, err = tools._measure(language, code, rescaled, call_timeout, repeats=REPEATS,
-                                       deadline=deadline)
+                                       deadline=deadline, on_run=keep)
         if err:
             break
         for i, r in zip(pending, sub_runs):
@@ -180,6 +197,7 @@ def _timed(code: str, language: str, sizes: list[int], timeout: int = 30,
         "sizes": [r["n"] for r in runs],
         "durations_ms": [r["duration_ms"] for r in runs],
         "all_runs_ms": [r["all_runs_ms"] for r in runs],
+        "outputs": outputs,
     }
 
 
@@ -198,11 +216,13 @@ def _remeasure_positions(data: dict, code: str, language: str, timeout: int,
     `_timed` uses, threaded through `_bounded_timeout` exactly the same way.
     """
     new_sizes = [n for _i, n in fixes]
+    outputs = {n: list(kept) for n, kept in data.get("outputs", {}).items()}
     call_timeout, err_msg = _bounded_timeout(timeout, deadline, REPEATS)
     if err_msg:
         return {"ok": False, "error": err_msg}
-    runs, err = tools._measure(language, code, new_sizes, call_timeout, repeats=REPEATS,
-                               deadline=deadline)
+    runs, err = tools._measure(
+        language, code, new_sizes, call_timeout, repeats=REPEATS, deadline=deadline,
+        on_run=lambda n, result: outputs.setdefault(n, []).append(result))
     if err:
         return {"ok": False, "error": err["error"]}
     sizes = list(data["sizes"])
@@ -212,7 +232,35 @@ def _remeasure_positions(data: dict, code: str, language: str, timeout: int,
         sizes[i] = r["n"]
         durations[i] = r["duration_ms"]
         all_runs[i] = r["all_runs_ms"]
-    return {"ok": True, "sizes": sizes, "durations_ms": durations, "all_runs_ms": all_runs}
+    return {"ok": True, "sizes": sizes, "durations_ms": durations, "all_runs_ms": all_runs,
+            "outputs": outputs}
+
+
+def _candidate_at(after: dict, fixes: list[tuple[int, int]]) -> dict:
+    """Put the candidate's own earlier runs at the baseline's n back in place
+    at the given `(index, n)` positions, where it has them.
+
+    It rescaled past those sizes for being too fast to time well there, not for
+    lack of a result, and only there did both programs run, so only there can
+    their output be compared: a time taken where the baseline never ran may be
+    the time of a wrong answer. A run is counted as at least 1 ms, the clock's
+    step, which can only make the candidate look slower.
+    """
+    after = {**after, **{key: list(after[key])
+                         for key in ("sizes", "durations_ms", "all_runs_ms")}}
+    taken = collections.Counter()
+    for i, n in fixes:
+        # Two positions can meet at one n (2000 scaled up, and 20000): each has
+        # run there itself, so each takes its own runs.
+        start, taken[n] = taken[n], taken[n] + REPEATS
+        timed = [max(float(r["duration_ms"]), 1.0)
+                 for r in after.get("outputs", {}).get(n, [])[start:start + REPEATS]
+                 if r.get("ok") and r.get("duration_ms") is not None]
+        if timed:
+            after["sizes"][i] = n
+            after["durations_ms"][i] = min(timed)
+            after["all_runs_ms"][i] = timed
+    return after
 
 
 def _align_sizes(before: dict, after: dict, original: str, candidate: str,
@@ -220,10 +268,9 @@ def _align_sizes(before: dict, after: dict, original: str, candidate: str,
                  deadline: float | None = None) -> tuple[dict, dict]:
     """Grow the CANDIDATE side up to the baseline's n at each position where
     the two sides disagree and the baseline cleared the floor there; never
-    grow the baseline. A position where the candidate scaled further than
-    the baseline is left mismatched on purpose (baseline@bn vs candidate@an,
-    disclosed as `size_after`); see below for why forcing
-    alignment there is both unsafe and unnecessary.
+    grow the baseline. Where the candidate scaled further than the baseline,
+    the candidate's earlier runs at the baseline's n are used instead; see
+    below for why growing the baseline there is unsafe and unnecessary.
 
     `_timed(original, ...)` and `_timed(candidate, ...)` each auto-scale every
     size INDEPENDENTLY (see `_timed`'s docstring) — so the two sides can now
@@ -267,11 +314,14 @@ def _align_sizes(before: dict, after: dict, original: str, candidate: str,
         arm expected to be cheaper there, and the shared budget bounds the
         case where it is not).
       - candidate n > baseline n (the candidate rescaled further, typically
-        because it is too fast to register): do NOTHING here. Never grow
+        because it is too fast to register): go back to the candidate's
+        own runs at the baseline's n (`_candidate_at`), which are the only
+        ones whose output can be compared. No new run. Never grow
         the baseline to meet it — measured live, a real O(n^2) baseline
         asked to run at a padded O(1) candidate's rescaled n timed out and
-        turned a genuine win into "baseline re-measurement failed". No
-        re-measurement, no shrinking. `_speedup` and
+        turned a genuine win into "baseline re-measurement failed". Only
+        where those runs were not kept is the position left mismatched, and
+        then `verify_optimization` does not accept it. `_speedup` and
         `_infer_speedup` (below) apply an ASYMMETRIC rule downstream: a
         position is usable whenever the BASELINE side is itself valid and
         floor-clearing, regardless of whether the candidate is — pairing
@@ -299,6 +349,7 @@ def _align_sizes(before: dict, after: dict, original: str, candidate: str,
         return before, after
     b_durs = before.get("durations_ms") or []
     fix_after: list[tuple[int, int]] = []
+    step_back: list[tuple[int, int]] = []
     for i, (bn, an) in enumerate(zip(b_sizes, a_sizes)):
         if bn == an:
             continue
@@ -306,15 +357,15 @@ def _align_sizes(before: dict, after: dict, original: str, candidate: str,
         if bn < an:
             # `after` scaled more. NEVER grow the baseline to meet it: the
             # baseline is floor-clearing at bn (or `_timed` would have
-            # rescaled it itself), so baseline@bn vs candidate@an is already
-            # a valid, conservative comparison (`_comparable_positions`
-            # discloses the pairing as `size_after`). Growing the SLOW arm
+            # rescaled it itself), and the candidate ran at bn on its way
+            # to an, so those runs are the ones to use. Growing the SLOW arm
             # to the FAST arm's n is exactly the runaway this fix exists to
             # stop — measured live: a real O(n^2) baseline asked to run at
             # a padded O(1) candidate's 5x-rescaled n timed out at 21s and
             # turned a genuine 37x win into "baseline re-measurement
-            # failed". Nothing to do at this position.
-            continue
+            # failed".
+            if bn in (after.get("outputs") or {}):
+                step_back.append((i, bn))
         else:
             # Symmetric: `before` scaled more. Grow `after` up to `bn` only
             # if `before` actually cleared the floor at its own bn.
@@ -324,6 +375,8 @@ def _align_sizes(before: dict, after: dict, original: str, candidate: str,
             # candidate, and shrinking it further cannot change that.
             if bd is not None and bd >= _VISIBILITY_FLOOR_MS:
                 fix_after.append((i, bn))
+    if step_back:
+        after = _candidate_at(after, step_back)
     if fix_after:
         after = _remeasure_positions(after, candidate, language, timeout, fix_after, deadline)
         if not after.get("ok"):
@@ -649,7 +702,8 @@ def _testable_positions(before: dict, after: dict,
     left these two further, narrower filters unfed-back, so a size excluded
     here could still set the headline median).
 
-    Applies exactly gates (c) and (b) from `_infer_speedup`'s docstring, in
+    A size that two positions ended on is kept once. Then this
+    applies exactly gates (c) and (b) from `_infer_speedup`'s docstring, in
     the same order, so `excluded`'s shape and content are unchanged from
     what `_infer_speedup` computed inline before this was extracted:
 
@@ -686,8 +740,16 @@ def _testable_positions(before: dict, after: dict,
     # computed from `alpha` rather than hard-coded so the two never drift.
     min_n = stats.min_testable_n(alpha)
     testable = []
+    counted = set()
     for e in comparable:
-        if len(e["b_sample"]) < min_n or len(e["a_sample"]) < min_n:
+        if e["size"] in counted:
+            # 1000 scaled up to 10000 beside a 10000 of its own: one size
+            # measured twice, which must not pass for two that agree
+            excluded.append({
+                "size": e["size"], "before_ms": e["before_ms"], "after_ms": e["after_ms"],
+                "reason": "a smaller size was scaled up to this one, which is already counted",
+            })
+        elif len(e["b_sample"]) < min_n or len(e["a_sample"]) < min_n:
             excluded.append({
                 "size": e["size"], "before_ms": e["before_ms"], "after_ms": e["after_ms"],
                 "reason": (f"fewer than {min_n} runs per side ({len(e['b_sample'])} "
@@ -697,6 +759,7 @@ def _testable_positions(before: dict, after: dict,
                           f"the null no matter how clean the separation"),
             })
         else:
+            counted.add(e["size"])
             testable.append(e)
 
     survivors = []
@@ -872,6 +935,9 @@ def _infer_speedup(before: dict, after: dict, alpha: float = ALPHA,
                           f"least {_MIN_COUNTED_SIZES} counted sizes are required "
                           f"— add sizes so more of them clear "
                           f"the floor")
+        if any("already counted" in e.get("reason", "") for e in excluded):
+            decision_basis += ("; sizes 10x apart can be scaled up to the same size, "
+                               "so use steps such as 2000, 5000, 10000")
     elif correction == "unanimity":
         decision_basis = (f"{sizes_rejecting}/{sizes_total} size(s) reject the null "
                           f"(after not faster, at its own ratio >= {min_speedup}x) at "
@@ -891,8 +957,9 @@ def _infer_speedup(before: dict, after: dict, alpha: float = ALPHA,
                            f"was unmeasurable, never cleared the "
                            f"{_VISIBILITY_FLOOR_MS}ms visibility floor within "
                            f"the rescale budget, had fewer than {min_n} runs per "
-                           f"side, or used the normal approximation on fewer than "
-                           f"{_NORMAL_APPROX_MIN_N} runs per side — see "
+                           f"side, used the normal approximation on fewer than "
+                           f"{_NORMAL_APPROX_MIN_N} runs per side, or met another "
+                           f"size after scaling — see "
                            f"sizes_below_floor")
     return {
         "test": "mann_whitney_u",
@@ -970,6 +1037,72 @@ def _accept_decision(sp: dict, min_speedup: float, inference: dict) -> tuple[boo
                   f"alpha={inference.get('effective_alpha', inference.get('alpha'))}")
 
 
+def _compare_outputs(before: dict, after: dict) -> list[tuple[int, str, str, dict, dict]]:
+    """Compare what the two programs printed at every size both ran at.
+
+    One `(n, outcome, reason, baseline run, candidate run)` per size, by
+    `classify_case`'s rules, except that a candidate run that timed out is no
+    difference: late in the budget it had less time than the baseline. A size
+    where the baseline did not finish, or where either program never started, is
+    left out: nothing was timed there.
+    """
+    rows = []
+    b_outputs, a_outputs = before.get("outputs") or {}, after.get("outputs") or {}
+    for n in sorted(b_outputs.keys() & a_outputs.keys()):
+        b_runs = [r for r in b_outputs[n] if r.get("ok")]
+        a_runs = [r for r in a_outputs[n] if r.get("timed_out") or not r.get("error")]
+        if not b_runs or not a_runs:
+            continue
+        first = b_runs[0]
+        varies = next((r for r in b_runs[1:] if classify_case(first, r)[0] == "mismatch"), None)
+        if varies is not None:
+            rows.append((n, "inconclusive", "the original does not repeat its own output",
+                         first, a_runs[0]))
+            continue
+        judged = [("inconclusive", "the candidate timed out", r) if r.get("timed_out")
+                  else (*classify_case(first, r), r) for r in a_runs]
+        # As in verify_translation: output missing from only some runs was lost.
+        if any(outcome == "match" for outcome, _, _ in judged):
+            judged = [("inconclusive", "the candidate printed nothing on some runs only", r)
+                      if vanished_output_side(first, r) == "target" else (outcome, reason, r)
+                      for outcome, reason, r in judged]
+        worst = min(judged, key=lambda j: ("mismatch", "inconclusive", "match").index(j[0]))
+        # `first` stood for all of the original's runs, and one of them was cut.
+        cut = next((r for r in b_runs if r.get("output_truncated")), None)
+        if worst[0] == "match" and cut is not None:
+            why = "output hit the output limit on one of the original's runs"
+            worst, first = ("inconclusive", why, worst[2]), cut
+        rows.append((n, worst[0], worst[1], first, worst[2]))
+    return rows
+
+
+#: How many sizes a sentence or a list in the result names.
+_LISTED = 5
+
+#: How many timed sizes get a row in `verification.cases`, by whether their
+#: outputs matched. The counts beside it cover them all.
+_MATCH_ROWS, _OTHER_ROWS = 20, 5
+
+
+def _listed(sizes: list[int]) -> str:
+    more = len(sizes) - _LISTED
+    return ", ".join(map(str, sizes[:_LISTED])) + (f" and {more} more" if more > 0 else "")
+
+
+def _size_cases(rows: list[tuple]) -> list[dict]:
+    """The `verification.cases` rows for the timed sizes: what was printed only
+    where it did not match, since every size and rescaling adds one."""
+    nothing = {"stdout": "", "stdout_raw": "", "stderr": ""}
+    same = [case_row(f"{n}\n", outcome,
+                     f"timed at size {n}: the outputs match and are not shown",
+                     {**b, **nothing}, {**a, **nothing})
+            for n, outcome, _, b, a in rows if outcome == "match"]
+    other = [case_row(f"{n}\n", *row) for n, *row in rows if row[0] != "match"]
+    # a proven difference is not the row to leave out
+    other.sort(key=lambda c: c["outcome"] != "mismatch")
+    return same[:_MATCH_ROWS] + other[:_OTHER_ROWS]
+
+
 #: The four phases `verify_optimization` reports progress for, in order —
 #: named here once so the tool docstring, this function and any test
 #: asserting the sequence all read the same four strings.
@@ -986,7 +1119,9 @@ def verify_optimization(original: str, candidate: str, language: str,
 
     Two gates, both measured, neither of them an opinion:
 
-      correctness  both programs run on the same inputs and must agree
+      correctness  both programs run on the same inputs and must agree,
+                   and again on what they print at every size they are timed
+                   at (`_compare_outputs`; no extra runs)
       speed        both are timed at the same sizes (`REPEATS` runs each);
                    the median ratio must clear `min_speedup`, EACH counted
                    size's OWN ratio must also clear it, AND a one-sided
@@ -1053,7 +1188,8 @@ def verify_optimization(original: str, candidate: str, language: str,
     #
     # Cost of the change, measured: 0.38s -> 0.67s per call.
     inputs = test_inputs if test_inputs else DEFAULT_EDGE_INPUTS
-    size_list = sizes or [2000, 5000, 10000, 20000]
+    # a size given twice would count the same runs as two sizes
+    size_list = list(dict.fromkeys(sizes or [2000, 5000, 10000, 20000]))
 
     ver = verify_translation(language, original, language, candidate, inputs,
                              timeout=timeout)
@@ -1114,9 +1250,55 @@ def verify_optimization(original: str, candidate: str, language: str,
     # (as `positions`), so a size's significance test never runs twice and
     # `speedup`/`inference` can never see a different filtered pool.
     positions = _testable_positions(before, after)
+
+    # The small inputs above agreed. A candidate can still be wrong only at the
+    # larger sizes, and its time there is then the time of a wrong answer. A
+    # difference counts at any size, and so do a cut output and a candidate that
+    # did not finish; another missing verdict only where the time is used.
+    cut = {n for side in (before, after) for n, runs in (side.get("outputs") or {}).items()
+           if any(r.get("output_truncated") for r in runs)}
+    used = {n for e in positions[0] for n in (e["size"], e.get("size_after", e["size"]))}
+    rows = [row for row in _compare_outputs(before, after)
+            if row[1] != "inconclusive" or row[0] in used | cut or row[4].get("timed_out")]
+    matched = {n for n, outcome, *_ in rows if outcome == "match"}
+    differ = [n for n, outcome, *_ in rows if outcome == "mismatch"]
+    unsure = {n: why for n, outcome, why, *_ in rows if outcome == "inconclusive"}
+    unpaired = used - matched - set(differ) - unsure.keys()
+    unsure.update(dict.fromkeys(unpaired, "the two programs were not both run there"))
+    cases = ver.get("cases", [])
+    ver = {**aggregate([*((c["outcome"], c["reason"]) for c in cases),
+                        *((outcome, why) for _, outcome, why, *_ in rows),
+                        *(("inconclusive", unsure[n]) for n in unpaired)],
+                       truncated=len(cut.intersection(n for n, *_ in rows))),
+           "cases": [*cases, *_size_cases(rows)]}
+    not_compared = sorted((after.get("outputs") or {}).keys() - matched - set(differ))
+    compared = {"up_to": max(matched, default=None), "not_compared": not_compared[:_LISTED],
+                "not_compared_count": len(not_compared)}
+    if differ or unsure:
+        if differ:
+            reason = f"not equivalent: the outputs differ at size {_listed(differ)}"
+            detail = ("the candidate does not reproduce the original's output at every "
+                      "size it was timed at, and a faster wrong answer is not an "
+                      "optimisation; see the last cases of verification")
+        else:
+            sizes = sorted(unsure)
+            reason = f"equivalence not verified at size {_listed(sizes)}"
+            detail = "; ".join(f"size {n}: {unsure[n]}" for n in sizes[:_LISTED])
+            if len(sizes) > _LISTED:
+                detail += f"; and {len(sizes) - _LISTED} more"
+            ver.update(passed=False, reason=ver["reason"] or f"could not verify: {detail}")
+        return {"ok": True, "accepted": False, "reason": reason,
+                "outputs_compared": compared,
+                "verification": ver, "detail": detail, "language": language}
+
     sp = _speedup(before, after, comparable=positions[0])
     inference = _infer_speedup(before, after, min_speedup=min_speedup, positions=positions)
     accepted, reason = _accept_decision(sp, min_speedup, inference)
+    if accepted:
+        reason += f"; outputs compared up to size {max(matched)}"
+        if not_compared:
+            reason += (f", and the candidate also ran at size {_listed(not_compared)}, "
+                       "where they were not compared")
     return {
         "ok": True,
         "accepted": accepted,
@@ -1124,6 +1306,7 @@ def verify_optimization(original: str, candidate: str, language: str,
         "speedup": sp,
         "inference": inference,
         "min_speedup": min_speedup,
+        "outputs_compared": compared,
         "verification": ver,
         "language": language,
     }

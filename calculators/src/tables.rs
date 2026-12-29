@@ -5,6 +5,7 @@ use crate::errors::{Code, MESSAGE_HINTS};
 use crate::expr::function_names;
 use crate::expr::screen::{CAPS, CapKind, DENIED_KEYWORDS, DENIED_OPS};
 use crate::logic::{name_part, name_start};
+use crate::unicode::is_mark;
 use crate::value::{Object, Value};
 
 fn words(list: &[&str]) -> Vec<Value> {
@@ -27,7 +28,7 @@ fn ranges(keep: fn(char) -> bool) -> Vec<Value> {
 }
 
 /// Everything that has to match `errors.py`, `safe_expr.py`, `exact.py` and
-/// the tokenizer of `logic.py`.
+/// the tokenizer of `logic.py`, and the marks that Python prints as they are.
 #[must_use]
 pub fn dump() -> Object {
     let mut remedies = Object::new();
@@ -75,5 +76,6 @@ pub fn dump() -> Object {
     out.set("functions", words(function_names()));
     out.set("name_start", ranges(name_start));
     out.set("name_part", ranges(name_part));
+    out.set("marks", ranges(is_mark));
     out
 }

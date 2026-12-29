@@ -24,6 +24,7 @@ import inspect
 import json
 import os
 import tempfile
+import threading
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -362,13 +363,30 @@ _run_supervisor = run_supervisor.RunSupervisor(
 )
 
 
+#: How long startup waits for recovery before serving anyway. A remote provider
+#: gets 10 s a call and there may be many records, so one that does not answer
+#: would otherwise hold the server back past a client's own startup timeout.
+_RECOVERY_WAIT_S = 5.0
+
+
 def _recover_on_start() -> list[str]:
     """Recover runs whose owner died. Called by `main()` when a server is about
     to run, never on import: `codecalc status`, a test, or any other importer
-    is not a restart and must not touch the journal."""
-    if _run_supervisor is None:
+    is not a restart and must not touch the journal.
+
+    The ids recovered within `_RECOVERY_WAIT_S`; empty if it is still going, in
+    which case it finishes in the background, or ends with the process and is
+    done again at a later start."""
+    supervisor = _run_supervisor
+    if supervisor is None:
         return []
-    return _run_supervisor.recover_orphans()
+    recovered: list[str] = []
+    worker = threading.Thread(
+        target=lambda: recovered.extend(supervisor.recover_orphans()),
+        name="codecalc-recover", daemon=True)
+    worker.start()
+    worker.join(_RECOVERY_WAIT_S)
+    return list(recovered)
 
 
 # one append-only audit sink for broker decisions and security-relevant
@@ -585,7 +603,8 @@ _COMPLETION_LIMIT = 100
 async def _complete_argument(ref, argument, context):
     """Prefix-complete `language`/`unit`/`provider`/`session_id`/`run_id`.
 
-    Case-sensitive, prefix-only (no fuzzy/substring matching — the SDK's own
+    Prefix-only, and case-sensitive except for unit names, where the point of
+    completing `gb` is to be offered `GB` and `Gb` (no fuzzy/substring matching — the SDK's own
     `Completion.values` contract is a ranked list of exact continuations, not
     a search result). `total` is the FULL match count before the 100-item
     cap; `has_more` is only true when the cap actually dropped something, so
@@ -605,7 +624,14 @@ async def _complete_argument(ref, argument, context):
         # that only asked for completions. Same empty shape the SDK itself
         # returns when a completion handler answers `None`.
         return Completion(values=[], total=None, has_more=None)
-    matches = [v for v in candidates if v.startswith(prefix)]
+    if argument.name == "unit":
+        low = prefix.lower()
+        # A whole name before a longer one (`kw`: kW, not kwh_), then the capitals as
+        # typed (`mW` before MW).
+        matches = sorted((v for v in candidates if v.lower().startswith(low)),
+                         key=lambda v: (v.lower() != low, not v.startswith(prefix)))
+    else:
+        matches = [v for v in candidates if v.startswith(prefix)]
     values = matches[:_COMPLETION_LIMIT]
     return Completion(values=values, total=len(matches), has_more=len(matches) > len(values))
 
@@ -2206,7 +2232,7 @@ def run_cancel(run_id: Annotated[str, Field(description="Id of a background run,
 
 
 @mcp.tool(group="calculator")
-def evaluate_expression(expression: Annotated[str, Field(description="Symbolic math expression to evaluate via SymPy, e.g. 'integrate(x**2, x)', 'diff(sin(x)*x, x)', 'series(sin(x), x, 0, 6)', 'sqrt(144) + 2**10'")]) -> dict[str, Any]:
+def evaluate_expression(expression: Annotated[str, Field(description="Symbolic math expression to evaluate via SymPy, e.g. 'integrate(x**2, x)', 'diff(sin(x)*x, x)', 'series(sin(x), x, 0, 6)', 'sqrt(144) + 2**10'. 'rate' is one name; for a product write x*y, not xy")]) -> dict[str, Any]:
     """Use evaluate_expression, not calc_exact, for something other than
     plain arithmetic on literal values. Symbolically evaluate to a value or
     closed form via sympify: 'sqrt(144) + 2**10'. Not simplification — for
@@ -2256,7 +2282,7 @@ def z3_check(smt2: Annotated[str, Field(description="SMT-LIB2 script to check fo
 
 
 @mcp.tool(group="calculator")
-def matrix(rows: Annotated[list[list[int | float | str]], Field(description="Row-major matrix as a JSON array of arrays; each entry is a number or a scalar expression string like 'sqrt(2)'")],
+def matrix(rows: Annotated[list[list[int | float | str]], Field(description="Row-major matrix as a JSON array of arrays; each entry is a number or a scalar expression string like 'sqrt(2)' ('xy' is one name, not x*y)")],
           op: Annotated[str, Field(description="Operation to apply: one of det, inverse, eigenvalues, transpose, rank, trace")]) -> dict[str, Any]:
     """Structured matrix operations: det, inverse, eigenvalues, transpose, rank, trace.
 
@@ -2664,14 +2690,16 @@ def session_run(session_id: Annotated[str, Field(description="Id of the session 
 
 @mcp.tool(group="calculator")
 def convert_units(value: Annotated[float, Field(description="Numeric quantity to convert, in `from_unit`")],
-                  from_unit: Annotated[str, Field(description="Source unit alias, e.g. 'mph', 'celsius', 'gb'; see list_units for all aliases")],
-                  to_unit: Annotated[str, Field(description="Target unit alias, e.g. 'km/h', 'fahrenheit', 'mib'; see list_units for all aliases")]) -> dict[str, Any]:
+                  from_unit: Annotated[str, Field(description="Source unit alias, e.g. 'mph', 'celsius', 'GB'; capitals matter; see list_units for all aliases")],
+                  to_unit: Annotated[str, Field(description="Target unit alias, e.g. 'km/h', 'fahrenheit', 'MiB'; capitals matter; see list_units for all aliases")]) -> dict[str, Any]:
     """Convert a value between units (dimensional analysis via sympy).
 
     Supports metric/imperial length, mass, time, speed, energy, power, force,
     pressure, temperature (°C/°F/K), volume, area, data sizes, frequency.
+    Capitals matter: mW is milliwatt and MW megawatt, MB megabyte and Mb
+    megabit. Another spelling is accepted only if it has one meaning.
     Examples: ('60','mph','km/h'), ('100','celsius','fahrenheit'),
-    ('1','gb','mib'). Use list_units for the full alias table.
+    ('1','GB','MiB'). Use list_units for the full alias table.
     """
     return units.convert(value, from_unit, to_unit)
 
@@ -2937,7 +2965,7 @@ def float_repr(x: Annotated[float, Field(description="Value to inspect as binary
 
 
 @mcp.tool(group="verification")
-def algebraic_equiv(a: Annotated[str, Field(description="First symbolic expression to compare for algebraic identity")],
+def algebraic_equiv(a: Annotated[str, Field(description="First symbolic expression to compare for algebraic identity; for a product write x*y, not xy, which is one name")],
                     b: Annotated[str, Field(description="Second symbolic expression to compare for algebraic identity")]) -> dict[str, Any]:
     """Are two expressions algebraically identical? 'is (a*b)/c the same as
     a*(b/c)?' answered exactly. Use symbolic(op="simplify"), not this, to
@@ -2966,9 +2994,9 @@ _SYMBOLIC_MODE_PARAMS = {
 
 @mcp.tool(group="calculator")
 def symbolic(op: Annotated[str, Field(description="Which symbolic operation to run: 'solve', 'solve_linear', 'simplify', or 'limit' (each has its own required params)")],
-            expr: Annotated[str | None, Field(description="Expression or equation to solve/simplify/take the limit of; required by op='solve'/'simplify'/'limit'")] = None,
+            expr: Annotated[str | None, Field(description="Expression or equation to solve/simplify/take the limit of; required by op='solve'/'simplify'/'limit'. For a product write x*y, not xy, which is one name")] = None,
             var: Annotated[str | None, Field(description="Variable to solve for or take the limit over; optional, default 'x'; used by op='solve'/'limit'")] = None,
-            point: Annotated[str | None, Field(description="Point `var` approaches for op='limit'; optional, default 'oo' (infinity)")] = None,
+            point: Annotated[str | None, Field(description="Point `var` approaches for op='limit'; optional, default 'oo' (infinity). Where the two sides of a finite point differ, `limit` is the right-hand one and `left_limit` the other")] = None,
             system: Annotated[str | None, Field(description="';'-separated equations for op='solve_linear' (non-linear systems work too, e.g. 'x**2 + y**2 = 5; x - y = -1'), e.g. 'x + y = 10; x - y = 2'; required by that op")] = None,
             variables: Annotated[str | None, Field(description="Comma-separated variable names for op='solve_linear', e.g. 'x, y'; required by that op")] = None) -> dict[str, Any]:
     """Symbolic algebra, selected by `op` — replaces the four former
@@ -3090,7 +3118,8 @@ def verify_optimization(original: Annotated[str, Field(description="Baseline pro
 
     Two gates, in order. Correctness: runs `candidate` against `original` on
     shared inputs — a faster-but-wrong candidate fails here and is never
-    timed. Speed: times both at increasing sizes; accepts only when the
+    timed. Speed: times both at increasing sizes, where their output must
+    match as well; accepts only when the
     median ratio clears `min_speedup` AND a one-sided Mann-Whitney U test
     rejects "not faster" at every counted size (2-3), or a
     Bonferroni-corrected majority above that — one size never accepts alone.
