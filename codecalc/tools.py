@@ -490,6 +490,10 @@ def _plausible_scores(fit: dict) -> list[dict]:
     return [s for s in fit.get("scores", []) if s["intercept"] >= -INTERCEPT_NOISE_TOLERANCE_MS]
 
 
+def _best_plausible(fit: dict) -> dict | None:
+    return next(iter(_plausible_scores(fit)), fit.get("best_score"))
+
+
 def _ratios_describe_data(label: str, ratios: list[float], fit: dict,
                           raw_ratios: list[float], resolved: list[bool]) -> bool:
     """Does the class from the ratio median hold up against the measurements?
@@ -569,10 +573,12 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
         if _ratios_describe_data(label, ratios, fit, raw_ratios, resolved):
             return label, "ratio-median"
         refused = label
-    max_error = (MAX_TRUSTED_RELATIVE_ERROR if refused is None
-                 else MAX_ERROR_AFTER_REFUSED_RATIOS)
+    best = _best_plausible(fit)
+    # Second choice, after the ratios or after a closer fit that was impossible:
+    # it has to describe the measurements closely.
+    second = refused is not None or best != fit.get("best_score")
+    max_error = MAX_ERROR_AFTER_REFUSED_RATIOS if second else MAX_TRUSTED_RELATIVE_ERROR
 
-    best = next(iter(_plausible_scores(fit)), fit.get("best_score"))
     n_pts = fit.get("n_points", 0)
     fit_is_trustworthy = (
         best is not None
@@ -863,7 +869,7 @@ def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000
         # spoke to the ratio path, and stayed silent when the curve fit or
         # neither estimator was the one deciding).
         "estimate_basis": estimate_basis,
-        "best_score": fit.get("best_score"),
+        "best_score": _best_plausible(fit),
         "candidate_scores": fit.get("scores", []),
         "doubling_ratios": ratios,
         # How much the median is actually doing. Two ratios make it a mean, so

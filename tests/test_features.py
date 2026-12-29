@@ -712,6 +712,15 @@ _negative = _step([100.0, 104.0, 150.0, 180.0, 180.0])
 check("a fit that needs a start-up time below zero does not overrule the median",
       _negative.get("estimate", "").startswith("O(n)"),
       f"-> {_negative.get('estimate')!r} ratios={_negative.get('doubling_ratios')}")
+_poor = _public_benchmark("100,1000,10000,100000",
+                          {100: 20.0, 1000: 80.0, 10_000: 140.0, 100_000: 200.0})
+check("a poor fit does not step in for an impossible one",
+      _poor.get("estimate_basis") == "inconclusive", f"-> {_poor.get('estimate')!r}")
+_next = _public_benchmark("100,1000,10000,100000",
+                          {100: 100.0, 1000: 160.0, 10_000: 220.0, 100_000: 280.0})
+check("best_score is the score of the class that was named",
+      _next.get("estimate_basis") == "curve-fit"
+      and _next["best_score"]["class"] == _next["estimate"], f"-> {_next.get('estimate')!r} {_next.get('best_score')}")
 _exp = _step([120.0, 130.0, 160.0, 640.0, 40000.0])
 check("control: exponential growth past the start-up time is still O(c^n)",
       _exp.get("estimate", "").startswith("O(c^n)"),
