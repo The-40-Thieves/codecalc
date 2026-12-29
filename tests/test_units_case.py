@@ -215,6 +215,9 @@ for typed, offered in [("gb", {"GB", "Gb", "Gbit"}), ("mw", {"mW", "MW"}),
 check("unit completion puts the capitals as typed first",
       (complete("unit", "mW")[0], complete("unit", "MW")[0]) == ("mW", "MW"),
       f"-> {complete('unit', 'mW')}")
+check("unit completion puts a whole name before a longer one",
+      (complete("unit", "kw")[0], complete("unit", "n")[0]) == ("kW", "N"),
+      f"-> {complete('unit', 'kw')}")
 check("language completion still reads case", complete("language", "PY") == [])
 
 r = server.convert_units(1, "furlong", "m")

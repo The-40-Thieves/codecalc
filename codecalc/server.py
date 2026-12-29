@@ -608,9 +608,10 @@ async def _complete_argument(ref, argument, context):
         return Completion(values=[], total=None, has_more=None)
     if argument.name == "unit":
         low = prefix.lower()
-        # What was typed with its capitals first: `mW` must not offer MW above mW.
+        # A whole name before a longer one (`kw`: kW, not kwh_), then the capitals as
+        # typed (`mW` before MW).
         matches = sorted((v for v in candidates if v.lower().startswith(low)),
-                         key=lambda v: not v.startswith(prefix))
+                         key=lambda v: (v.lower() != low, not v.startswith(prefix)))
     else:
         matches = [v for v in candidates if v.startswith(prefix)]
     values = matches[:_COMPLETION_LIMIT]
