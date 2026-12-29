@@ -976,6 +976,25 @@ def test_recover_orphans_refuses_a_workdir_with_mismatched_identity() -> None:
           record_after.get("workdir_cleaned") is True)
 
 
+def test_a_record_stays_readable_at_any_umask() -> None:
+    if os.name == "nt":
+        print("SKIP run record at a strict umask: POSIX modes")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        record = Path(tmp) / "run.json"
+        before = os.umask(0o777)
+        try:
+            run_supervisor.RunSupervisor._write_record(record, {"a": 1})
+            lock = run_supervisor._lock_file(Path(tmp) / "owner", os.O_CREAT)
+        finally:
+            os.umask(before)
+        mode = record.stat().st_mode & 0o777
+        check("a run record is the user's to read whatever the umask", mode == 0o600)
+        mode = (Path(tmp) / "owner").stat().st_mode & 0o777
+        check("... and so is its owner's lock file", lock is not None and mode == 0o600)
+        run_supervisor._close_lock(lock)
+
+
 def test_records_and_their_folders_belong_to_the_user_alone() -> None:
     if os.name == "nt":
         print("SKIP private run records: POSIX modes")
@@ -1002,6 +1021,7 @@ def test_records_and_their_folders_belong_to_the_user_alone() -> None:
 
 
 if __name__ == "__main__":
+    test_a_record_stays_readable_at_any_umask()
     test_records_and_their_folders_belong_to_the_user_alone()
     test_lifecycle_is_provider_bound_and_cleanup_is_idempotent()
     test_journal_is_bounded_and_orphans_are_reconciled()

@@ -119,6 +119,8 @@ def _lock_file(path: Path, flags: int) -> int | None:
         fd = os.open(path, os.O_RDWR | flags, 0o600)
         _lock_fds.add(fd)
     try:
+        if flags & os.O_CREAT and os.name != "nt":
+            os.fchmod(fd, 0o600)  # whatever the umask took away; others open it later
         if _try_lock(fd) and os.path.samestat(os.fstat(fd), path.stat()):
             return fd
     except FileNotFoundError:
@@ -620,6 +622,8 @@ class RunSupervisor:
         try:
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as record:
+                if os.name != "nt":
+                    os.fchmod(fd, 0o600)  # whatever the umask took away
                 record.write(json.dumps(payload, sort_keys=True))
             _retry_denied(lambda: temporary.replace(destination), wait)
         except BaseException:
