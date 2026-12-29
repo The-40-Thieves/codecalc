@@ -2441,6 +2441,13 @@ check("timed sizes: an output that was cut is not a match",
       and _v["verification"]["passed"] is False,
       f"-> {_v.get('reason')!r}")
 
+_v, _ = _fake_verify(lambda n, k: (100 + k, ok(str(n * 2), output_truncated=(n, k) == (3000, 2))),
+                     _fast)
+check("timed sizes: a cut output on one run of the original is not a match either",
+      _v.get("accepted") is False and _v["reason"] == "equivalence not verified at size 3000"
+      and "limit" in _v["detail"] and _v["verification"]["output_truncated"] == 1,
+      f"-> {_v.get('reason')!r}")
+
 _v, _ = _fake_verify(*[lambda n, k, ms=ms: (ms + k, str(n) if n < 3000 else "")
                        for ms in (100, 20)])
 check("timed sizes: two empty outputs are not a match",

@@ -1050,6 +1050,11 @@ def _compare_outputs(before: dict, after: dict) -> list[tuple[int, str, str, dic
                       if vanished_output_side(first, r) == "target" else (outcome, reason, r)
                       for outcome, reason, r in judged]
         worst = min(judged, key=lambda j: ("mismatch", "inconclusive", "match").index(j[0]))
+        # `first` stood for all of the original's runs, and one of them was cut.
+        cut = next((r for r in b_runs if r.get("output_truncated")), None)
+        if worst[0] == "match" and cut is not None:
+            why = "output hit the output limit on one of the original's runs"
+            worst, first = ("inconclusive", why, worst[2]), cut
         rows.append((n, worst[0], worst[1], first, worst[2]))
     return rows
 
