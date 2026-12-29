@@ -74,7 +74,7 @@ def _worker() -> None:
     real = worker.OPERATIONS["z3_check"]
 
     def z3_check(arguments, solving):
-        first = arguments["smt2"].split("\n", 1)[0].split()
+        first = arguments["smt2"].split("\n", 1)[0].split(None, 3)  # a path can hold spaces
         name, argument = (first[2], first[3] if len(first) > 3 else "") \
             if first[:2] == [";", "stand-in:"] else ("", "")
         if name == "sleep":
@@ -123,6 +123,7 @@ def _server() -> None:
     from codecalc import server, solver_process
 
     solver_process._command = worker_command
+    solver_process._SLOTS = threading.BoundedSemaphore(4)  # on one core, too
     sys.argv = ["codecalc"]
     server.main()
 
@@ -285,6 +286,24 @@ def check_failed_start() -> None:
         guarded._assign_windows_job = real_assign
     check("a failed start leaves no process and no open descriptor",
           not solver_process._LIVE and _descriptors() == before, f"-> {before} {_descriptors()}")
+
+
+def check_launcher() -> None:
+    """A virtual environment's python.exe is not what runs in the job on Windows."""
+    from codecalc import solver_process
+
+    kept = getattr(sys, "_base_executable", None)
+    env: dict[str, str] = {}
+    try:
+        for base, want in ((sys.executable + "-base", sys.executable + "-base"), (sys.executable, sys.executable)):
+            sys._base_executable = base
+            command = [sys.executable, "-P"]
+            solver_process._without_launcher(command, env)
+            check(f"the interpreter that is started is {'the base one' if base != sys.executable else 'this one'}",
+                  command == [want, "-P"], f"-> {command}")
+        check("...and it is told its environment", env == {"__PYVENV_LAUNCHER__": sys.executable}, f"-> {env}")
+    finally:
+        sys._base_executable = kept
 
 
 def check_import_path() -> None:
@@ -634,6 +653,7 @@ def main() -> int:
     check_outcomes()
     check_time()
     check_failed_start()
+    check_launcher()
     check_import_path()
     check_forks()
     check_slots()

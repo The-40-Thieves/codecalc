@@ -49,7 +49,6 @@ MAX_PROCESSES = min(4, os.cpu_count() or 1)
 #: the tool deadlines in mcp_middleware.py.
 QUEUE_SECONDS = 10
 
-_MAX_REPLY_BYTES = 4 * 1024 * 1024
 _STDERR_TAIL_BYTES = 4096
 
 #: Exit codes. z3 uses the first when its own memory limit is met.
@@ -64,6 +63,9 @@ _MEMORY_SIGNS = (b"out of memory", b"bad_alloc", b"MemoryError")
 
 #: Written before the reply once the input is read and solving starts.
 SOLVING = b"solving\n"
+
+#: 4 MB for the answer, and what the exchange itself adds.
+_MAX_REPLY_BYTES = 4 * 1024 * 1024 + len(SOLVING) + 1
 
 _RETRY = "reduce the work, or split it into smaller questions"
 _SPLIT = ("the server is unaffected and other calls keep working; simplify the input, "
@@ -108,6 +110,20 @@ def _command() -> list[str]:
     # -P keeps the server's current folder off the import path.
     return [sys.executable, "-P", "-c",
             guarded.FIND_PACKAGE + "from codecalc._solver_worker import main; main()", guarded._REPO_PARENT]
+
+
+def _without_launcher(command: list[str], env: dict[str, str]) -> None:
+    """Start the real interpreter, not the python.exe of a virtual environment.
+
+    On Windows that one starts the interpreter as a process of its own, which
+    could be running before the first is in the job, and so outlive it. The
+    variable tells the interpreter which environment it belongs to;
+    `multiprocessing` does the same.
+    """
+    base = getattr(sys, "_base_executable", None) or sys.executable
+    if command[0] == sys.executable and os.path.normcase(base) != os.path.normcase(sys.executable):
+        command[0] = base
+        env["__PYVENV_LAUNCHER__"] = sys.executable
 
 
 def _env() -> dict[str, str]:
@@ -196,6 +212,8 @@ def _start(seconds: float) -> tuple[subprocess.Popen, int | None]:
         if _closing or (caller and caller.gone):
             raise OSError("nobody is waiting for the answer")
         command, env = [*_command(), str(seconds), str(os.getpid())], _env()
+        if os.name == "nt":
+            _without_launcher(command, env)
         with guarded.FORK_LOCK:
             proc = subprocess.Popen(  # nosec B603  # nosemgrep
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
