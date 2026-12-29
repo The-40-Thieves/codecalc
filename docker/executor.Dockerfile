@@ -61,9 +61,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # The executor resolves its shim next to its own binary (current_exe()), so the
-# two travel together into one directory. Nothing else is added to the image.
+# two travel together into one directory. Beside them go only
+# the licence texts of what the binary contains.
 COPY --from=builder /build/target/release/codecalc-exec /usr/local/bin/codecalc-exec
 COPY --from=builder /build/target/release/blocknet.so /usr/local/bin/blocknet.so
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/codecalc-exec/
 
 # Default to an unprivileged UID. The strict runtime ALSO passes
 # `--user=65534:65534` at launch, so this is defense in depth, not the only
