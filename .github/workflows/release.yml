@@ -884,7 +884,7 @@ jobs:
       # v1.14.3, by the digest of the image that uploads. `uses: pypa/...@<sha>`
       # pinned only a wrapper that ran the image by TAG. A docker:// step gets no
       # defaults, so every input is written out: this `user` with a present,
-      # empty `password` selects trusted publishing. Keep the step identical to
+      # empty `password` selects trusted publishing. Keep this job identical to
       # what scripts/check_publisher_image.py renders; to change the image, see
       # RELEASING.md.
       - name: upload with the reviewed PyPA image

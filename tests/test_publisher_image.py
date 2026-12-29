@@ -92,6 +92,59 @@ for job in cpi.JOBS:
     rejected(f"{job}: no longer waiting for verify is refused",
              seed("needs: [build, verify]", "needs: [build]"), job)
 
+    # The review of this gate's first version got each of these past it.
+    last = "          attestations: 'true'\n"
+    rejected(f"{job}: a key after a blank line is refused",
+             seed(last, last + "\n        entrypoint: /bin/sh\n"), job)
+    rejected(f"{job}: a key after a comment is refused",
+             seed(last, last + "        # note\n        continue-on-error: true\n"), job)
+    rejected(f"{job}: a key after a comment at job level is refused",
+             seed(last, last + "  # note\n    continue-on-error: true\n"), job)
+    rejected(f"{job}: an `if:` that ignores a failed verify is refused",
+             seed("    if: github.event_name", "    if: always() && github.event_name"), job)
+    for key in ("env:\n      INPUT_USER: x", "defaults:\n      run:\n        shell: sh",
+                "container: python:3", "continue-on-error: true"):
+        rejected(f"{job}: job-level `{key.split(':')[0]}:` is refused",
+                 seed("    runs-on: ubuntu-latest\n", f"    runs-on: ubuntu-latest\n    {key}\n"), job)
+    rejected(f"{job}: an extra step is refused",
+             seed("    steps:\n", "    steps:\n      - run: echo hi\n"), job)
+
+check("comments, blank lines and an artifact action bump are not findings",
+      cpi.problems(RECORD, WORKFLOW.replace(
+          "      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2",
+          "\n      # moved on\n      - uses: actions/download-artifact@" + "a" * 40 + " # v9.0.0")) == [])
+
+for name, step in (("flow-style", "      - {name: x, uses: 'docker://ghcr.io/other/tool:latest'}\n"),
+                   ("wide-dash", "      -   uses: docker://ghcr.io/other/tool:latest\n")):
+    rejected(f"an unreviewed {name} container step is refused",
+             WORKFLOW.replace("  publish-crates:\n", "  extra:\n    steps:\n" + step + "  publish-crates:\n"),
+             "docker://")
+rejected("workflow-level env: is refused",
+         WORKFLOW.replace("\njobs:\n", "\nenv:\n  INPUT_USER: x\njobs:\n"), "env")
+
+for command in ("python3 scripts/check_publisher_image.py",
+                "python3 scripts/check_publisher_image.py --registry"):
+    run = f"        run: {command}\n"
+    rejected(f"`{command}` with continue-on-error is refused",
+             WORKFLOW.replace(run, run + "        continue-on-error: true\n"), "verify")
+    rejected(f"`{command}` with continue-on-error after a comment is refused",
+             WORKFLOW.replace(run, run + "\n        # note\n        continue-on-error: true\n"), "verify")
+    head, _, tail = WORKFLOW.partition(run)
+    leg = "if: matrix.id == 'linux-x86_64-musl'"
+    cut = head.rindex(leg)
+    rejected(f"`{command}` on a leg that does not exist is refused",
+             head[:cut] + "if: matrix.id == 'nowhere'" + head[cut + len(leg):] + run + tail, "verify")
+VERIFY = WORKFLOW.index("\n  verify:\n")
+for name, old, repl in (
+    ("continue-on-error on the job", "    needs: build\n", "    needs: build\n    continue-on-error: true\n"),
+    ("an if: on the job", "    needs: build\n", "    needs: build\n    if: always()\n"),
+    ("a matrix without the leg", "          - id: linux-x86_64-musl\n", "          - id: linux-other\n"),
+    ("a matrix exclude", "        include:\n",
+     "        exclude:\n          - id: linux-x86_64-musl\n        include:\n"),
+):
+    rejected(f"verify: {name} is refused",
+             WORKFLOW[:VERIFY] + WORKFLOW[VERIFY:].replace(old, repl, 1), "verify")
+
 rejected("a second, unreviewed container step is refused",
          WORKFLOW + "\n      - uses: docker://ghcr.io/other/tool:latest\n", "docker://")
 rejected("the gate no longer running before the publish jobs is refused",
@@ -136,7 +189,7 @@ check("the script exits 1 on a wrong producer",
 # When `verify` fails, publish-pypi is SKIPPED, the same result it has in a
 # registry-only dispatch for a version published earlier. Only `verify` tells
 # the two apart.
-registry_job = cpi.job_body(WORKFLOW, "publish-mcp-registry")
+registry_job = cpi.job_body(cpi.code_only(WORKFLOW), "publish-mcp-registry")
 check("publish-mcp-registry can see the result of verify",
       "    needs: [verify, publish-pypi]\n" in registry_job)
 check("publish-mcp-registry needs verify to have succeeded",

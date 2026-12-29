@@ -9,12 +9,16 @@ uploads: the wrapper runs `docker://ghcr.io/pypa/gh-action-pypi-publish:<commit>
 and that tag can be pushed again. So release.yml names the image by digest, and
 Docker refuses bytes that do not hash to it. What Docker cannot know is whether
 the digest in the workflow is the one somebody reviewed. That is this gate:
-`scripts/data/pypi_publisher_image.json` is the reviewed record, and the
-publishing step in each job must be, character for character, the step rendered
-from it.
+`scripts/data/pypi_publisher_image.json` is the reviewed record, and each
+publishing JOB must equal the job rendered from it, comments and blank lines
+aside. To change a publishing job, change `expected_job()` with it.
 
-The whole step rather than its `uses:` line, because a `docker://` step gets
-none of the defaults in the action's action.yml. Every input has to be written
+Whole jobs, because the first version compared the step and searched the job for
+a few lines, and `if: always()`, an `entrypoint:` after a comment and a
+`continue-on-error:` all got past it.
+
+Written-out inputs, because a `docker://` step gets none of the defaults in the
+action's action.yml. Every input has to be written
 out: `user: __token__` with a present, empty `password` is what selects trusted
 publishing, and the image stops on an unbound variable when either is absent.
 
@@ -30,6 +34,7 @@ STDLIB ONLY, and offline without `--registry`, like the other gates.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import pathlib
@@ -52,35 +57,108 @@ ATTEMPTS = 3
 
 JOBS = {
     "publish-pypi": {
-        "environment": "pypi", "repository_url": "https://upload.pypi.org/legacy/"},
+        "name": "publish to PyPI (trusted publishing)",
+        "input": "publish_to_pypi",
+        "environment": "pypi",
+        "stage": "stage wheels only (PyPI does not accept the standalone archives)",
+        "repository_url": "https://upload.pypi.org/legacy/",
+        "after": "",
+    },
     "publish-testpypi": {
-        "environment": "testpypi", "repository_url": "https://test.pypi.org/legacy/"},
+        "name": "rehearse the upload on TestPyPI",
+        "input": "publish_to_testpypi",
+        "environment": "testpypi",
+        "stage": "stage wheels only (an index does not accept the standalone archives)",
+        "repository_url": "https://test.pypi.org/legacy/",
+        "after": """\
+      - name: what to look at now
+        shell: bash
+        run: |
+          echo "Rehearsal uploaded. Check https://test.pypi.org/project/codecalc/ for:"
+          echo "  - the long description RENDERS (METADATA was 700 bytes once — see #111)"
+          echo "  - project URLs and classifiers are present"
+          echo "  - the licence shows as Apache-2.0"
+          echo "  - every platform wheel is listed, not just the first"
+""",
+    },
 }
+
+#: How `verify` must begin: straight after the checkout, on a leg that exists,
+#: with nothing that lets either step fail quietly.
+LEG = "linux-x86_64-musl"
+VERIFY_KEYS = ["name", "needs", "runs-on", "strategy", "steps"]
+VERIFY_LEG = f"          - id: {LEG}\n            os: ubuntu-latest\n          - id:"
+VERIFY_STEPS = f"""\
+    steps:
+      - uses: actions/checkout@<sha>
+      - name: the PyPI publisher image is the reviewed one
+        if: matrix.id == '{LEG}'
+        run: python3 scripts/check_publisher_image.py
+      - name: the registry still serves that image
+        if: matrix.id == '{LEG}'
+        run: python3 scripts/check_publisher_image.py --registry
+      - """
+
+#: Anything else at the top level (`env:`, `defaults:`) reaches into every job.
+WORKFLOW_KEYS = ["name", "on", "permissions", "concurrency", "jobs"]
 
 
 def load_record() -> dict:
     return json.loads(RECORD.read_text(encoding="utf-8"))
 
 
-def expected_step(record: dict, repository_url: str) -> str:
+def expected_job(record: dict, job: str) -> str:
+    want = JOBS[job]
     return f"""\
+    name: {want['name']}
+    needs: [build, verify]
+    if: github.event_name == 'workflow_dispatch' && inputs.{want['input']}
+    runs-on: ubuntu-latest
+    environment: {want['environment']}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@<sha>
+        with:
+          pattern: release-*
+          path: dl
+          merge-multiple: true
+      - name: {want['stage']}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp dl/*.whl dist/
+          ls -la dist/
       - name: upload with the reviewed PyPA image
         uses: docker://{record['image']}@{record['digest']}
         with:
           user: __token__
           password: ''
-          repository-url: {repository_url}
+          repository-url: {want['repository_url']}
           packages-dir: dist
           verify-metadata: 'true'
           skip-existing: 'false'
           verbose: 'true'
           print-hash: 'true'
           attestations: 'true'
-"""
+{want['after']}"""
 
 
-def job_body(workflow: str, job: str) -> str:
-    m = re.search(rf"^  {re.escape(job)}:\n((?:(?:    .*| *)\n)*)", workflow, re.M)
+def code_only(workflow: str) -> str:
+    """Without comments and blank lines, so neither can hide or end anything.
+
+    GitHub's own actions stay pinned by commit, but WHICH commit is Dependabot's
+    business and not this gate's.
+    """
+    kept = "".join(f"{line.rstrip()}\n" for line in workflow.splitlines()
+                   if line.strip() and not line.lstrip().startswith("#"))
+    return re.sub(r"(uses: actions/(?:checkout|download-artifact))@[0-9a-f]{40}(?: #.*)?$",
+                  r"\1@<sha>", kept, flags=re.M)
+
+
+def job_body(code: str, job: str) -> str:
+    m = re.search(rf"^  {re.escape(job)}:\n((?:    .*\n)*)", code, re.M)
     return m.group(1) if m else ""
 
 
@@ -99,34 +177,35 @@ def problems(record: dict, workflow: str) -> list[str]:
     if found:
         return found
 
-    rest = workflow
-    for job, want in JOBS.items():
-        body = job_body(workflow, job)
+    code = code_only(workflow)
+    keys = re.findall(r"^([^\s:]+):", code, re.M)
+    if keys != WORKFLOW_KEYS:
+        found.append(f"workflow: top-level keys are {keys}, expected {WORKFLOW_KEYS}")
+
+    rest = code
+    for job in JOBS:
+        body = job_body(code, job)
+        want = expected_job(record, job)
         if not body:
             found.append(f"{job}: no such job in the workflow")
-            continue
-        step = expected_step(record, want["repository_url"])
-        _, sep, after = body.partition(step)
-        if not sep:
-            found.append(f"{job}: the publishing step is not the reviewed one. Expected:\n{step}")
-        # The step must also END there: one more key could replace the entrypoint.
-        elif re.match(r" {8,}[^\s#]", after):
-            found.append(f"{job}: the publishing step has a key that was not reviewed")
-        for line in (f"    environment: {want['environment']}\n",
-                     "    needs: [build, verify]\n",
-                     "      id-token: write\n"):
-            if line not in body:
-                found.append(f"{job}: missing `{line.strip()}`")
-        rest = rest.replace(step, "", 1)
-
+        elif body != want:
+            diff = "".join(difflib.unified_diff(
+                want.splitlines(True), body.splitlines(True), "reviewed", "release.yml", n=1))
+            found.append(f"{job}: not the reviewed job:\n{diff}")
+        rest = rest.replace(f"  {job}:\n{body}", "", 1)
     for line in rest.splitlines():
-        if re.match(r"\s*(?:- )?uses:.*(?:docker://|gh-action-pypi-publish)", line):
+        if "docker://" in line or "gh-action-pypi-publish" in line:
             found.append(f"unreviewed publisher or docker:// step: {line.strip()}")
 
-    for command in ("python3 scripts/check_publisher_image.py",
-                    "python3 scripts/check_publisher_image.py --registry"):
-        if f"run: {command}\n" not in job_body(workflow, "verify"):
-            found.append(f"verify: does not run `{command}`, so it cannot stop the publishing jobs")
+    verify = job_body(code, "verify")
+    keys = re.findall(r"^    ([^\s:]+):", verify, re.M)
+    if keys != VERIFY_KEYS:
+        found.append(f"verify: keys are {keys}, expected {VERIFY_KEYS}")
+    if VERIFY_LEG not in verify or re.search(r"^ +exclude:", verify, re.M):
+        found.append(f"verify: the {LEG} leg, which runs this gate, is not certain to run")
+    if VERIFY_STEPS not in verify:
+        found.append("verify: does not begin with these steps, so nothing is sure to stop "
+                     f"the publishing jobs:\n{VERIFY_STEPS}")
     return found
 
 
