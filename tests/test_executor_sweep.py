@@ -1318,7 +1318,10 @@ else:
             os.close(os.pidfd_open(os.getpid()))
         except OSError:  # an old kernel, or a filter: the binary then ticks every 10 ms
             _watched = False
-    if EXE and not _watched:
+    if sys.platform == "darwin":
+        skip("rust: short programs are reported at their own length",
+             "the unit test of the exit watch covers it without a clock")
+    elif EXE and not _watched:
         skip("rust: short programs are reported at their own length", "pidfd_open is refused")
     elif EXE:
         _spread, _late = lateness_spread((12, 14.5, 17, 19.5), _rust_ms)

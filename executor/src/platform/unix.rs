@@ -987,6 +987,11 @@ mod wait_tests {
     /// The fastest run of each length counts, over ten rounds of ten at most:
     /// noise only adds time and more runs get past it, while a tick is in every
     /// run.
+    ///
+    /// Not on macOS, whose `sleep` is itself late by an amount that depends on
+    /// the length. The loop is the same there, and the test of the watch below
+    /// says without milliseconds that it waits for the exit.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_short_run_is_noticed_when_it_ends_not_at_the_next_tick() {
         if skip_without_exit_watch("a_short_run_is_noticed_when_it_ends") {
@@ -1063,13 +1068,22 @@ mod wait_tests {
         if skip_without_exit_watch("an announced exit is not asked for again") {
             return;
         }
-        let mut child = sh("exit 0").spawn().unwrap();
+        // One wait lasts until the program ends: a tick would come back at once.
+        let mut child = sh("exec sleep 0.4").spawn().unwrap();
         let pid = child.id() as libc::pid_t;
         let mut watch = ExitWatch::new(pid);
         assert!(watch.fd.is_some(), "this OS should offer an exit watch");
         let t = Instant::now();
         watch.wait(pid, Duration::from_secs(30));
-        assert!(t.elapsed() < Duration::from_secs(5));
+        let took = t.elapsed();
+        assert!(
+            took > Duration::from_millis(200),
+            "came back early: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(10),
+            "slept past the exit: {took:?}"
+        );
         assert!(watch.fd.is_none());
         child.wait().unwrap();
     }
