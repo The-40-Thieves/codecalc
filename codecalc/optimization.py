@@ -22,6 +22,7 @@ import ast
 import builtins
 import collections
 import json
+import math
 import re
 import secrets
 import symtable
@@ -429,10 +430,12 @@ def _time_in_turns(before: dict, after: dict, original: str, candidate: str, lan
             for turn in range(REPEATS):
                 for who, code, side, arm in arms if turn % 2 == 0 else reversed(arms):
                     n = pair[arm]
-                    # not a share of what is left: one of the two can take most of it
-                    limit, late = _bounded_timeout(timeout, deadline, 1)
-                    if late:
+                    # Not a share of what is left, as one of the two can take most of
+                    # it. In whole seconds, rounded up: a late end is seen below.
+                    left = timeout if deadline is None else deadline - time.monotonic()
+                    if left <= 0:
                         return before, after, _NO_TIME_FOR_TURNS
+                    limit = min(timeout, math.ceil(left))
                     result = executor.execute(language, code, stdin=f"{n}\n", timeout=limit)
                     if side.get("outputs") is not None:
                         side["outputs"].setdefault(n, []).append(result)
@@ -1121,7 +1124,9 @@ def _compare_outputs(before: dict, after: dict, rules: Rules = STRICT) -> list[t
         if not b_runs or not a_runs:
             continue
         first = b_runs[0]
-        varies = next((r for r in b_runs[1:] if judge(first, r, rules)[0] == "mismatch"), None)
+        # A run that timed out counts if it had printed something else by then.
+        varies = next((r for r in b_outputs[n] if r is not first and not r.get("error")
+                       and judge(first, r, rules)[0] == "mismatch"), None)
         if varies is not None:
             rows.append((n, "inconclusive", "the original does not repeat its own output",
                          first, a_runs[0]))

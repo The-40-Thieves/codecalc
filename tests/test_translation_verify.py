@@ -2648,6 +2648,10 @@ check("  ...one that had printed something else by then is a difference",
 _v = _in_turns(lambda n, k: "9" if k == 5 else tle())
 check("  ...as is a wrong answer before it", _v["reason"] == "not equivalent: the outputs differ at size 1000"
       and _v["verification"]["passed"] is False, f"-> {_v['reason']!r}")
+_v, _ = _fake_verify(lambda n, k: (100 + k, str(n * 2) if k < 5 else tle(stdout="9")), _fast)
+check("  ...an original that prints something else before a timeout does not repeat itself",
+      _v["accepted"] is False and _v["verification"]["passed"] is False
+      and "the original does not repeat its own output" in [c["reason"] for c in _v["verification"]["cases"]], f"-> {_v['reason']!r}")
 _v, _ = _fake_verify(lambda n, k: (100 + k if n < 3000 or k < 5 else 2 + k / 10, str(n * 2) if n < 3000 or k % 2 else "x"), _fast)
 check("  ...a size that is too fast to count by then is still checked",
       _v["accepted"] is False and _v["reason"] == "equivalence not verified at size 3000", f"-> {_v['reason']!r}")
@@ -2691,6 +2695,8 @@ for _name, _left, _seconds, _runs in (("none", 0, 1, 0), ("half a second", .5, 1
     _v, _limits = _with_clock(_left, {"original": _seconds, "candidate": _seconds})
     check(f"timed in turns: time left: {_name}: not accepted, and the reason says so", _v.get("accepted") is False
           and _v["reason"].startswith("not confirmed: the time ran out") and len(_limits) == _runs, f"-> {_v['reason']!r} {_limits}")
+_v, _limits = _with_clock(30.8, {"original": 1, "candidate": 1})
+check("  ...nor is a part of a second lost", _v["accepted"] is True and _limits[0] == 30 and _limits[-1] == 2, f"-> {_limits}")
 _v, _limits = _with_clock(50, {"original": 3, "candidate": .02})
 check("  ...a slow original may use most of what is left", _v["accepted"] is True and min(_limits) >= 3, f"-> {_limits}")
 
