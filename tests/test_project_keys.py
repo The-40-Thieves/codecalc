@@ -434,6 +434,19 @@ with swapped(keys, "allow", lambda *_: None):
     with on_macos(listed_at(given, others)):
         refused("macOS: a key is not taken from a file that others can read", lambda: keys.from_file(given), given)
 
+    # A name that chmod would read as an option.
+    dashed = home / "-dashed"
+    dashed.write_text(address.url().reveal(), encoding="utf-8")
+    dashed.chmod(0o600)
+    before = pathlib.Path.cwd()
+    os.chdir(home)
+    try:
+        with on_macos(listed_at(dashed, others)):
+            refused("macOS: the command has the whole path of a file that was given with a relative one",
+                    lambda: keys.from_file("-dashed"), pathlib.Path.cwd() / "-dashed")
+    finally:
+        os.chdir(before)
+
     # A folder gives its list to every new file in it.
     sizes = []
 
@@ -485,6 +498,13 @@ with swapped(keys, "allow", lambda *_: None):
         refused("real macOS: ... an invitation is not written there", lambda: keys.hand_over(guest, invitation),
                 invitation.parent)
         check("  ... and leaves nothing", list(invitation.parent.iterdir()) == [])
+        os.chdir(home)
+        try:
+            chmod("+a", "everyone allow read", dashed)
+            way_out(raised(lambda: keys.from_file("-dashed")))
+            check("real macOS: the command works for a name that starts with a hyphen", keys.from_file("-dashed") == address)
+        finally:
+            os.chdir(before)
         way_out(raised(lambda: keys.hand_over(guest, invitation)))
         keys.hand_over(guest, invitation)
         check("  ... until the list is gone", keys.from_file(invitation) == address)

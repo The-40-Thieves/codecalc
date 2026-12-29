@@ -245,6 +245,8 @@ def _check_list(path: Path, fd: int, *, change: bool = False, new: bool = False)
     except OSError as exc:
         raise KeyFileUnsafe(f"{path} does not say whether an access list opens it to other users "
                             f"({type(exc).__name__})") from None
+    # The whole path: one that starts with "-" would be an option to chmod.
+    path = path.absolute()
     if new:
         path = path.parent
         problem = "passes an access list on to new files that opens them to other users. Use another folder, or take"
