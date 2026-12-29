@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -44,6 +45,8 @@ _SWEEP_LIMIT_S = 300.0
 #: Finished remote runs kept beyond `max_completed` because their service has not
 #: confirmed that they are cleaned up. Past this the oldest record is dropped.
 _MAX_UNCLEANED = 256
+#: How the name of every dependency folder begins, in the temporary directory.
+_WORKDIR_PREFIX = "codecalc-deps-"
 _WINDOWS = os.name == "nt"
 #: The name `_write_record` writes a record under before renaming it.
 _TEMPORARY = re.compile(r"(.+)\.[0-9a-f]{32}\.tmp")
@@ -296,6 +299,49 @@ def _release_workdir(workdir: str, identity: tuple[int, int] | None) -> bool:
         return identity is None  # cannot tell now
     return (executor._rmtree_checked(workdir, identity) or identity is None
             or executor._dir_identity(workdir) != identity)
+
+
+def _release_recorded_workdir(record: dict) -> bool:
+    """Settle the dependency folder that a record names; True if the record changed.
+
+    Recovery removes only the dependency folders that codecalc makes: a folder
+    whose name begins with `_WORKDIR_PREFIX`, directly in this process's own
+    temporary directory. That directory is compared as a directory, not as
+    text, since one has several spellings (/var and /private/var on macOS,
+    short names and letter case on Windows), and this process's own is used.
+
+    Any other folder is left, and said once. One that another codecalc, with
+    another temporary directory, may have made stays named in the record: a
+    start with that directory removes it. `workdir_temp` helps to tell that
+    case, and older records lack it.
+    """
+    workdir = Path(str(record["workdir"]))
+    try:
+        found = os.lstat(workdir)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        record["workdir_cleaned"] = True  # gone, or never a path
+        return True
+    waits = False
+    # A Windows junction looks like a plain folder except for its reparse tag.
+    if (workdir.is_absolute() and workdir.name.startswith(_WORKDIR_PREFIX)
+            and not getattr(found, "st_reparse_tag", 0)):
+        temporary = Path(tempfile.gettempdir())
+        if temporary.samefile(workdir.parent):
+            identity = record.get("workdir_identity")
+            if not _release_workdir(str(temporary / workdir.name),
+                                    tuple(identity) if identity else None):
+                return False
+            record["workdir_cleaned"] = True
+            return True
+        waits = Path(str(record.get("workdir_temp") or workdir.parent)) == workdir.parent
+    if waits and record.get("workdir_left"):
+        return False  # said at an earlier start
+    record["workdir_left" if waits else "workdir_cleaned"] = True
+    with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
+        print(f"codecalc: left the folder {str(workdir)!r}, which a run record names: "
+              + ("it is not in this process's temporary directory" if waits else
+                 "it is not a dependency folder that codecalc makes"), file=sys.stderr)
+    return True
 
 
 def _unowned_is_abandoned(record: dict) -> bool:
@@ -564,6 +610,7 @@ class RunSupervisor:
             payload["workdir"] = run.workdir
             payload["workdir_identity"] = run.workdir_identity
             payload["workdir_cleaned"] = run.workdir_cleaned
+            payload["workdir_temp"] = tempfile.gettempdir()
         self._write_record(self._path(run.handle.run_id), payload, wait=wait)
 
     @staticmethod
@@ -1313,17 +1360,12 @@ class RunSupervisor:
             # OTHER place that would ever release this — died with the old
             # process, so a journal entry naming a workdir that was never
             # marked cleaned is exactly as orphaned as an active run's
-            # provider-side state. `executor._rmtree_checked` re-derives the
-            # SAME identity check `_collect()` uses, so a path that has since
-            # been repurposed (astronomically unlikely for a `codecalc-deps-`
-            # temp dir, checked anyway) is refused rather than blindly removed.
+            # provider-side state. Only a folder that codecalc makes is
+            # removed (`_release_recorded_workdir`), after the SAME identity
+            # check `_collect()` uses.
             try:
                 if record.get("workdir") and not record.get("workdir_cleaned"):
-                    identity = record.get("workdir_identity")
-                    if _release_workdir(str(record["workdir"]),
-                                        tuple(identity) if identity else None):
-                        record["workdir_cleaned"] = True
-                        changed = True
+                    changed = _release_recorded_workdir(record) or changed
             except (KeyError, OSError, ValueError, TypeError):
                 # Best-effort orphaned workdir removal; never fail startup on stale paths.
                 pass
