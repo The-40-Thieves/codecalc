@@ -185,6 +185,7 @@ for expr, want in (("N(pi)", "3.14159265358979"), ("N(pi, 20)", "3.1415926535897
 # ═══ one letter before one argument is a product, except f g h F G H ═══════
 for expr, want in (("n(n+1)/2", "n**2/2 + n/2"), ("P(1+r)^2", "P*r**2 + 2*P*r + P"),
                    ("p(1-p)", "-p**2 + p"), ("k(x-1)", "k*x - k"), ("2m(v+1)", "2*m*v + 2*m"),
+                   ("y(x+1)", "x*y + y"), ("u(1-u)", "-u**2 + u"), ("k(x)", "k*x"), ("y(x) + y", "x*y + y"),
                    ("p^2 (1-p)", "-p**3 + p**2"), ("f(x) + f", "f*x + f")):
     r = ev(expr)
     check(f"{expr} is a product and says so", r.get("expanded") == want
@@ -258,7 +259,8 @@ for label, r in (
 ):
     check(f"{label}: an unknown function call is refused by name", refused(r, "'foo'"), f"-> {r}")
 for expr, word in (("f(x)", "f*(...)"), ("G(x)", "'G'"), ("mu(x+1)", "'mu'"), ("π(1+r)", "'π'"),
-                   ("C(n, k)", "'C'"), ("k()", "'k'"), ("p^k(1-p)", "'k'"),
+                   ("C(n, k)", "'C'"),
+                   ("y(x)", "'y'"), ("u(t) + 1", "'u'"), ("diff(y(x), x)", "'y'"), ("k()", "'k'"), ("p^k(1-p)", "'k'"),
                    ("log10^2(x)", "log10(...)"), ("abs**2(x)", "abs(...)"),
                    ("abs**2 x", "abs(...)"), ("round^2(x)", "round"),
                    ("2x3yz", "'x3yz'"), ("2ab3c", "'ab3c'"), ("rate (x+1)", "'rate'"), ("x(x, 1)", "'x'"),
@@ -281,14 +283,16 @@ for alias, target in safe_expr._FUNCTION_ALIASES.items():
     check(f"alias {alias} -> {target} bypasses no per-name cap",
           target not in safe_expr._FUNCTION_ARG_CAPS
           and target not in safe_expr._EXTRA_BOUNDED_POSITIONS)
-for expr in ("abs(23)**3628800", "2**abs(10**9)", "2**(1 + abs(-10**9))", "abs(factorial(100000))", "log10(factorial(100000))", "min(9**9**9**9, 1)",
+for expr in ("abs(23)**3628800", "2**abs(10**9)", "2**(1 + abs(-10**9))",
+             "2**(10**9*sin(pi/2))", "2**exp(log(10**9))", "2**tan(atan(10**9))", "abs(factorial(100000))", "log10(factorial(100000))", "min(9**9**9**9, 1)",
              "ceil(10**100000)", "abs(9**9**9)"):
     started = time.monotonic()
     r = ev(expr)
     took = time.monotonic() - started
     check(f"{expr} still hits the ceiling, promptly", r.get("code") == "resource_exhausted"
           and took < 2.0, f"-> {took:.2f}s {r}")
-for expr, want in (("2**abs(-3)", "8"), ("abs(3+4*I)", "5"), ("abs(x)**2", "Abs(x)**2")):
+for expr, want in (("2**abs(-3)", "8"), ("2**sin(pi/2)", "2"), ("exp(log(5))", "5"),
+                   ("1/sin(0)", "zoo"), ("sin(pi/3)**2", "3/4"), ("abs(3+4*I)", "5"), ("abs(x)**2", "Abs(x)**2")):
     check(f"{expr} still evaluates", ev(expr).get("expression") == want, f"-> {ev(expr)}")
 for expr in ("abs(__import__)", "abs(x).real", "foo('x')"):
     r = ev(expr)

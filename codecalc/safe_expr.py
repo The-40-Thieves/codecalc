@@ -2717,14 +2717,16 @@ def reject_unsafe(expression: str) -> str | None:
 
 def _folding_global_dict() -> dict:
     """`safe_global_dict()` for the scan of the REAL functions, except that
-    those which can turn a number into a large number do so at once.
-
-    SymPy's `evaluate=False` holds these back, unlike `ceiling` or `Max`, so
-    a power of one reached the scan with a base or exponent it could not size.
-    Their arguments have already passed the first scan.
+    those SymPy's `evaluate=False` would hold back evaluate at once, as
+    `ceiling` and `Max` always do. Held back, a power of one reaches the scan
+    with a base or exponent it cannot size. Their arguments have already
+    passed the first scan. The roots stay held back: they have a cap of their
+    own, which reads the unevaluated power.
     """
+    from sympy.parsing.sympy_parser import EvaluateFalseTransformer
+
     g = safe_global_dict()
-    for name in ("Abs", "re", "im", "conjugate", "log", "ln"):
+    for name in set(EvaluateFalseTransformer.functions) - {"sqrt", "cbrt"}:
         def fold(*args, _real=g[name], evaluate=None):
             return _real(*args)
         g[name] = fold
@@ -3481,7 +3483,7 @@ def _expression_touches_table_or_unprotected_operator(expression: str) -> bool:
 #   abs(x), log10(x), ...         the SymPy function of that meaning, below
 #   n(n+1), P(1+r), rate(rate+1)  a product, said in `note`: one letter before
 #                                 one argument, or a name also used on its own
-#   f(x), foo(x), 1/x(x+1)        refused: a call of a function nobody defined,
+#   f(x), y(x), foo(x), 1/x(x+1)  refused: a call of a function nobody defined,
 #                                 or a product missing its `*`; the caller knows
 #   diff(ax, x)                   refused: x only occurs inside `ax`
 #   sin x, sin 2x, sin^2 x        the function of just that, when nothing after
@@ -3529,6 +3531,10 @@ _LETTERS_WITH_INDEX = re.compile(r"[^\W\d_]{2,}_[0-9]+")
 #: Single letters that conventionally name functions. Any other single letter
 #: before one argument is a factor: `P(1+r)`, `n(n+1)`.
 _FUNCTION_LETTERS = frozenset("fghFGH")
+
+#: The unknowns of a differential equation: functions in `y(x)` and `u(t)`,
+#: where the argument is a bare x or t, and factors in `y(x+1)`.
+_UNKNOWN_FUNCTION_LETTERS = frozenset("yu")
 
 #: Functions that take a variable after their expression, and how many
 #: expressions come first. `diff(ax, x)` is 0 when `ax` is one name.
@@ -3820,7 +3826,9 @@ def _make_explicit(expression: str, local_dict: dict | None,
             # Touching after / or ** there are still two readings: 1/x(x+1),
             # p^k(1-p). A space, as in p^k (1-p), settles it.
             factor = name in alone or (
-                len(name) == 1 and name.isascii() and name not in _FUNCTION_LETTERS)
+                len(name) == 1 and name.isascii() and name not in _FUNCTION_LETTERS
+                and not (name in _UNKNOWN_FUNCTION_LETTERS
+                         and tokens[i + 2].text in ("x", "t") and tokens[i + 3].text == ")"))
             if (factor and _arguments_of(tokens, i + 1)[0] == 1
                     and not (i and tokens[i - 1].text in _TIGHT_OPERATORS
                              and after.start == tok.end)):
