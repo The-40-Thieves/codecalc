@@ -1,0 +1,9 @@
+{
+  "image": "ghcr.io/pypa/gh-action-pypi-publish",
+  "digest": "sha256:411241df99067c98b6d08fd8e26d14e86740a22460599c2af571e6dc26e27ffc",
+  "version": "v1.14.3",
+  "source_repository": "https://github.com/pypa/gh-action-pypi-publish",
+  "source_commit": "7245906fb61fa33a13554f9d5fb856fe61758086",
+  "producer_run": "https://github.com/pypa/gh-action-pypi-publish/actions/runs/39474053036",
+  "reviewed_on": "2026-12-21"
+}

@@ -256,6 +256,9 @@ jobs:
       - name: calc parity
         shell: bash
         run: uv run --no-sync --no-build python tests/test_calc_port.py
+      - name: PyPI publisher image (reviewed digest and producer)
+        shell: bash
+        run: uv run --no-sync --no-build python tests/test_publisher_image.py
       # The translate/optimize correctness gate. Also pure: classify_case and aggregate take
       # executor result dicts, so the decision logic runs here without a sandbox or two runtimes.
       # That split is why this suite exists at all — the old logic could only be reached by actually

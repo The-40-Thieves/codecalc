@@ -463,6 +463,16 @@ jobs:
             mode: wheel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Here because both PyPI jobs need `verify`: a digest or producer that is
+      # not the reviewed one fails this leg, and neither job starts.
+      - name: the PyPI publisher image is the reviewed one
+        if: matrix.id == 'linux-x86_64-musl'
+        run: python3 scripts/check_publisher_image.py
+      # Only when an upload was asked for: a registry outage must not stop a tag
+      # build, or a dispatch that publishes somewhere else.
+      - name: the registry still serves that image
+        if: matrix.id == 'linux-x86_64-musl' && (inputs.publish_to_pypi || inputs.publish_to_testpypi)
+        run: python3 scripts/check_publisher_image.py --registry
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ matrix.id }}
@@ -873,9 +883,24 @@ jobs:
           mkdir -p dist
           cp dl/*.whl dist/
           ls -la dist/
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      # v1.14.3, by the digest of the image that uploads. `uses: pypa/...@<sha>`
+      # pinned only a wrapper that ran the image by TAG. A docker:// step gets no
+      # defaults, so every input is written out: this `user` with a present,
+      # empty `password` selects trusted publishing. Keep this job identical to
+      # what scripts/check_publisher_image.py renders; to change the image, see
+      # RELEASING.md.
+      - name: upload with the reviewed PyPA image
+        uses: docker://ghcr.io/pypa/gh-action-pypi-publish@sha256:411241df99067c98b6d08fd8e26d14e86740a22460599c2af571e6dc26e27ffc
         with:
+          user: __token__
+          password: ''
+          repository-url: https://upload.pypi.org/legacy/
           packages-dir: dist
+          verify-metadata: 'true'
+          skip-existing: 'false'
+          verbose: 'true'
+          print-hash: 'true'
+          attestations: 'true'
 
   publish-testpypi:
     name: rehearse the upload on TestPyPI
@@ -906,10 +931,19 @@ jobs:
           mkdir -p dist
           cp dl/*.whl dist/
           ls -la dist/
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      # The same reviewed image as publish-pypi above, pointed at TestPyPI.
+      - name: upload with the reviewed PyPA image
+        uses: docker://ghcr.io/pypa/gh-action-pypi-publish@sha256:411241df99067c98b6d08fd8e26d14e86740a22460599c2af571e6dc26e27ffc
         with:
-          packages-dir: dist
+          user: __token__
+          password: ''
           repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist
+          verify-metadata: 'true'
+          skip-existing: 'false'
+          verbose: 'true'
+          print-hash: 'true'
+          attestations: 'true'
       - name: what to look at now
         shell: bash
         run: |
@@ -955,10 +989,8 @@ jobs:
     # validates the `mcp-name: io.github.the-40-thieves/codecalc` ownership
     # marker (see README.md) against the LIVE PyPI project description, so a
     # publish attempted before publish-pypi finishes would 404/mismatch even
-    # though this job itself has nothing to do with PyPI's API. `needs:
-    # publish-pypi` also pulls in build+verify transitively, since
-    # publish-pypi already needs both.
-    needs: publish-pypi
+    # though this job itself has nothing to do with PyPI's API.
+    needs: [verify, publish-pypi]
     # server.json (repo root, official registry schema) already
     # exists — see that commit. This job is the automation half: same
     # opt-in-only, dispatch-gated posture as publish-pypi/testpypi/crates
@@ -968,10 +1000,13 @@ jobs:
     # already-live PyPI package + marker). `needs.publish-pypi.result` +
     # always() is required because a plain `needs:` skips this job whenever
     # publish-pypi is skipped. Never runs if publish-pypi actually failed.
+    # `verify` is asked for by name because a failed verify ALSO leaves
+    # publish-pypi skipped, and that version never reached PyPI.
     if: >-
       always()
       && github.event_name == 'workflow_dispatch'
       && inputs.publish_to_mcp_registry
+      && needs.verify.result == 'success'
       && (needs.publish-pypi.result == 'success' || needs.publish-pypi.result == 'skipped')
     runs-on: ubuntu-latest
     # Mirrors publish-pypi/publish-testpypi/publish-crates above: an
