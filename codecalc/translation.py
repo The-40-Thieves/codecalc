@@ -172,13 +172,15 @@ def _limited(run: dict) -> bool:
             or code in (-9, -24, -25)  # SIGKILL, SIGXCPU, SIGXFSZ
             or text.rstrip().endswith("signal: killed")  # `go run`, of the program
             or (code == 1 and _NO_MEMORY_EXIT.search(text) is not None)
-            or (_aborted(code) and _NO_MEMORY_SIGNAL.search(text) is not None))
+            or (_aborted(run) and _NO_MEMORY_SIGNAL.search(text) is not None))
 
 
-def _aborted(code: int | None) -> bool:
-    """Did a program abort? A signal is below 0, or 134 where a shell or Node says
-    it. Windows has a status from 0x80000000, or 3 from the C library's `abort`."""
-    return code is not None and (code < 0 or code in (3, 134) or code >= 0x80000000)
+def _aborted(run: dict) -> bool:
+    """Did a program abort? A signal is below 0. Windows has none: there it is a
+    status from 0x80000000, 3 from the C library's `abort`, or 134 from Node."""
+    code = run.get("exit_code")
+    return code is not None and (code < 0 or code >= 0x80000000 or (
+        code in (3, 134) and str(run.get("platform")).startswith("win")))
 
 
 def _printed_all(run: dict) -> bool:
@@ -196,7 +198,7 @@ def _stopped_after_other_text(a: dict, b: dict) -> bool:
             run.get("phase") == "compile" or run.get("output_error") or _never_started(run) for run in (a, b)):
         return False
     # stopped inside a character, which then reads as U+FFFD
-    a_out, b_out = (_start_of(run.get("stdout", "").rstrip("\ufffd")) if _limited(run) and not run.get("output_truncated")
+    a_out, b_out = (_start_of(run.get("stdout", "").rstrip("\ufffd")) if _limited(run) and not _kept_stdout(run)[1]
                     else _kept_stdout(run)[0] for run in (a, b))
     if _printed_all(a):
         return not _may_begin(b_out, a_out)

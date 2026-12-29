@@ -3730,6 +3730,8 @@ for _name, _a, _b, _want in (
         ("the source failed by itself after xyz, the port was stopped after x", rte(stdout="xyz"), tle(stdout="x"), "inconclusive"),
         ("the source ran out of memory after x, the port failed by itself after xyz with a cut stderr",
          rte(stdout="x", verdict="MLE", exit_code=-9), rte(stdout="xyz", **_long_err), "inconclusive"),
+        ("the same after x and a space", rte(stdout="x ", verdict="MLE", exit_code=-9, **_long_err), rte(stdout="xy"), "mismatch"),
+        ("the same after x and a space, which can end the line", rte(stdout="x ", verdict="MLE", exit_code=-9, **_long_err), rte(stdout="x\ny"), "inconclusive"),
         ("the same with other text", rte(stdout="a", verdict="MLE", exit_code=-9), rte(stdout="xyz", **_long_err), "mismatch"),
         ("the source was killed by a signal after x, which can lose the rest", rte(stdout="x", exit_code=-11), tle(stdout="xyz"), "inconclusive")):
     check(f"limit: {_name}: {_want}", classify_case(_a, _b)[0] == _want, f"-> {classify_case(_a, _b)}")
@@ -3748,8 +3750,10 @@ for _name, _run, _want in (
         ("C++", rte("terminate called after throwing an instance of 'std::bad_alloc'\n  what():  std::bad_alloc\n", exit_code=-6), True),
         ("Rust", rte("memory allocation of 8589934592 bytes failed\n", exit_code=-6), True),
         ("Rust on Windows", rte("memory allocation of 8589934592 bytes failed\n", exit_code=0xC0000409), True),
-        ("C++ on Windows", rte("terminate called after throwing an instance of 'std::bad_alloc'\n", exit_code=3), True),
-        ("Node on Windows", rte("FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n", exit_code=134), True),
+        ("C++ on Windows", rte("terminate called after throwing an instance of 'std::bad_alloc'\n", exit_code=3, platform="win32"), True),
+        ("Node on Windows", rte("FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n", exit_code=134, platform="windows"), True),
+        ("the same text with exit code 3 on Linux", rte("memory allocation of 4096 bytes failed\n", exit_code=3, platform="linux"), False),
+        ("the same text with 134 on Linux", rte("memory allocation of 4096 bytes failed\n", exit_code=134, platform="linux"), False),
         ("Rust's text and an ordinary exit", rte("memory allocation of 8589934592 bytes failed\n"), False),
         ("Go", rte("fatal error: runtime: out of memory\n\ngoroutine 1 [running]:\nmain.main()\nexit status 2\n"), True),
         ("Java", rte('Exception in thread "main" java.lang.OutOfMemoryError: Java heap space\n\tat Main.main(Main.java:3)\n'), True),
