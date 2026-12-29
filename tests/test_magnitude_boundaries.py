@@ -25,6 +25,8 @@ from fractions import Fraction
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from sympy import Function, Integer, Mul, Pow, Rational, Symbol, pi
+
 from codecalc import logic
 from codecalc import safe_expr as se
 
@@ -1310,6 +1312,128 @@ check(
     and "unbounded number of digits" not in _sp_1562[1],
     repr(_sp_1562),
 )
+
+# ---------------------------------------------------------------- round 3 (THE-1563)
+# The functions with the most survivors after round 2: the exact-rational
+# resolver, the true-power estimate and the elementary-function bounds, plus
+# what was left in `_resolve_arg_magnitude`.
+
+LOG10_3 = math.log10(3)
+LOG10_LN10 = math.log10(math.log(10))
+THREE_HALVES = LOG10_3 - LOG10_2
+MARKER_VIOLATION = "2**20000 % x"  # refused by the marker resolver, not by the caller
+MARKER_TEXT = (
+    "the left operand of '%' is too large to reduce against this modulus: "
+    "computing it would take an unbounded amount of time and memory"
+)
+CAP_TEXT = (
+    f"an argument to factorial() exceeds the limit of {MAX_HEAVY}: "
+    "computing it would take an unbounded amount of time and memory"
+)
+QUIET = "(pi/1000)**2"  # no value found and no reason given, though its slots are (0, 6)
+
+
+def rational(node):
+    """The uncached body: the cached wrapper turns an exception into None, which
+    would hide a broken branch behind the answer for "not exactly resolvable"."""
+    return se._resolve_exact_rational_uncached(tree(node) if isinstance(node, str) else node, {})
+
+
+def true_pow(node):
+    return se._true_pow_magnitude(tree(node) if isinstance(node, str) else node, {})
+
+
+def elementary(node):
+    return se._elementary_function_magnitude(tree(node) if isinstance(node, str) else node, {})
+
+
+for _expr, _want in (
+    ("0.5", Fraction(1, 2)), ("1.5 + 1", Fraction(5, 2)), ("1/2 + 1/3 + 1/5", Fraction(31, 30)),
+    ("3/4 - 1/4", Fraction(1, 2)), ("1**(-5)", 1), ("0**0", 1), ("2**699", 2**699),
+    ("1**2000", 1), ("3 << 2", 12), ("3 << 0", 3), ("(1/3) << 2", Fraction(4, 3)), ("0 << 2000", 0),
+    ("40 >> 3", 5), ("40 >> 0", 40), ("17 % 5", 2), ("17 % 1", 0), ("(-7) % 3", 2),
+    ("17 // 5", 3), ("17 // 1", 17), ("(-7) // 2", -4), ("(7/2) // (2/3)", 5),
+):  # fmt: skip
+    _got = rational(_expr)
+    check(f"exact rational: {_expr} = {str(_want)[:12]}", _got is not None and Fraction(_got.p, _got.q) == _want)
+for _expr, _why in (
+    ("1e-400", "a Float whose denominator is past the 700-bit guard"), ("2**700", "701 bits"),
+    ("2**699 + 2**699", "a sum past the guard"), ("2**699 << 1", "a shift past the guard"),
+    ("1**2001", "exponent past 2000"), ("0**(-1)", "division by zero"), ("2**(1/2)", "irrational"),
+    ("x + 1", "a symbol in a sum"), ("pi", "no exact value"),
+    ("x << 3", "unknown left"), ("3 << x", "unknown count"), ("3 << (1/2)", "count not an integer"),
+    ("3 << (-1)", "negative count"), ("0 << 2001", "count past 2000"),
+    ("7 >> x", "unknown count"), ("(1/2) >> 1", "left not an integer"), ("8 >> (1/2)", "count not an integer"),
+    ("8 >> (-1)", "negative count"), ("x % 3", "unknown left"), ("17 % 0", "zero divisor"),
+    ("(1/2) % 3", "left not an integer"), ("3 % (1/2)", "divisor not an integer"),
+    ("5 // x", "unknown divisor"), ("17 // 0", "zero divisor"),
+):  # fmt: skip
+    check(f"exact rational: {_expr} is None ({_why})", rational(_expr) is None)
+
+for _node, _want in (
+    ("2**100*3**50", 100 * LOG10_2 + 50 * LOG10_3), ("x*2**100", 100 * LOG10_2), ("2**100*x", 100 * LOG10_2),
+    ("pi*2**10", 1 + 10 * LOG10_2), ("pi*x", 1.0), ("5*(2**10 + 3**5)", math.log10(5) + 10 * LOG10_2),
+    (f"({MARKER_VIOLATION})*2**100", 100 * LOG10_2), (f"{QUIET}*2**100", 100 * LOG10_2),
+    (Mul(Rational(3, 2), Pow(2, 10, evaluate=False), evaluate=False), THREE_HALVES + 10 * LOG10_2),
+    ("2**2 + 3**2", 2 * LOG10_3), ("3**2 + 2**2", 2 * LOG10_3), ("x + 2**100", 100 * LOG10_2),
+    ("x + 1000", 3.0), ("x + 2**1", LOG10_2), ("x + 5*(2**10 + 3**5)", math.log10(5) + 10 * LOG10_2),
+    (f"({MARKER_VIOLATION}) + 2**100", 100 * LOG10_2), (f"{QUIET} + 2**2", 2 * LOG10_2),
+    (Rational(3, 2) + Symbol("x"), THREE_HALVES),
+    ("2.5", math.log10(2.5)), ("0.01", 2.0), ("1.0", 0.0), ("100.0**5", 10.0), ("0.01**5", 10.0),
+    ("1.0**5", 0.0), ("2**0", 0.0), ("1**9", 0.0), ("10**5", 5.0), ("2**pi", 10 * LOG10_2),
+    (Pow(Integer(10), 1, evaluate=False), 1.0), (Pow(Rational(2, 3), 5, evaluate=False), 5 * THREE_HALVES),
+):  # fmt: skip
+    _got = true_pow(_node)
+    check(f"true power: {_node} = {_want:.6g}", _got is not None and close(_got, _want), f"-> {_got}")
+for _expr in ("x*y", "x + y", "0.0", "0.0**5", "x**5", "2**x", f"2**({MARKER_VIOLATION})", f"2**({QUIET})", "sin(2)"):
+    check(f"true power: {_expr} is unknown", true_pow(_expr) is None)
+
+_BIG_LITERAL = "7" * 300  # a literal is cheap to coerce at any size
+_DEAR = "polygamma(300, 1)"  # over 200 digits and not a literal
+for _node, _log in (
+    ("sign(5)", 0.0), (f"sign({_BIG_LITERAL})", 0.0), ("sign(polygamma(3, 1))", 0.0), ("sign(pi*2**10)", 0.0),
+    (Function("sign")(1, 2), 0.0), ("Max()", 0.0), ("Max(2, 3)", LOG10_3), ("Min(5, 1000)", 3.0),
+    ("Max(1/1000, 1/10)", -1.0), ("Max(1000/7, 1)", 3 - math.log10(7)), ("Max(pi*2**10, 2)", 1 + 10 * LOG10_2),
+    (f"Max({_BIG_LITERAL}, 2)", math.log10(int(_BIG_LITERAL))),
+    ("log(1)", 0.0), ("log(2)", math.log10(math.log(2))), ("log(1000)", math.log10(math.log(1000))),
+    ("log(1/1000)", math.log10(math.log(1000))), ("log(1000/7)", math.log10(math.log(1000 / 7))),
+):  # fmt: skip
+    _got = elementary(_node)
+    check(f"elementary: {str(_node)[:30]} is bounded by 10**{_log:.6g}",
+          _got is not None and close(_got[0], _log) and _got[1:] == (True, None), f"-> {_got}")  # fmt: skip
+for _expr in ("sign(x)", "Max(x, 2)", "log(x)", "log(10, 2)"):
+    check(f"elementary: {_expr} is left to the caller", elementary(_expr) is None)
+for _expr, _text in (
+    (f"sign({MARKER_VIOLATION})", MARKER_TEXT), (f"Max({MARKER_VIOLATION}, 1)", MARKER_TEXT),
+    (f"log({MARKER_VIOLATION})", MARKER_TEXT),
+    (f"sign({_DEAR})", ("the argument to sign() cannot be safely coerced to a number: computing it would take "
+                       "an unbounded amount of time and memory")),
+    (f"Max({_DEAR}, 2)", ("an argument to Max() cannot be safely coerced to a number: computing it would take "
+                         "an unbounded amount of time and memory")),
+):  # fmt: skip
+    check(f"elementary: {_expr} is refused, all slots", elementary(_expr) == (0.0, False, _text), f"-> {elementary(_expr)}")
+
+for _node, _num, _den in (
+    ("2.5", math.log10(2.5), 0.0), ("exp(2)", 2 * LOG10E, 0.0),
+    ("floor(1000/7)", 3 - math.log10(7), 0.0), ("ceiling(1000/7)", 3 - math.log10(7), 0.0),
+    (f"floor({_BIG_LITERAL})", math.log10(int(_BIG_LITERAL)), 0.0),
+    ("Abs(1/1000)", 0.0, 3.0), ("Max(2, 1000)", 3.0, 0.0), ("sign(5)", 0.0, 0.0),
+    ("sin(2)**pi", 0.0, 0.0), ("2**pi", 10 * LOG10_2, 0.0), ("pi**(1/2)", 0.5, 0.0),
+    (Pow(pi, Rational(3, 2)), 1.5, 0.0), (Pow(Rational(3, 2), pi, evaluate=False), 10 * THREE_HALVES, 0.0),
+    ("pi*1000", 4.0, 0.0), ("pi*(1/1000)", -2.0, 0.0), ("pi + 1/1000", math.log10(10 + 1 / 1000), 0.0),
+):  # fmt: skip
+    _got = resolve(_node) if isinstance(_node, str) else se._resolve_arg_magnitude(_node, {})
+    check(f"resolve: {str(_node)[:30]} = ({_num:.6g}, {_den:g})", value_is(_got, _num, _den, True), f"-> {_got}")
+for _expr in ("pi + x", "x*pi", "2**x", "pi**(10**400)", QUIET):
+    check(f"resolve: {_expr} is unresolved, no reason", unresolved_quiet(resolve(_expr)))
+for _expr, _text in (
+    ("factorial(3000)", CAP_TEXT), ("floor(factorial(3000))", CAP_TEXT), ("Max(factorial(3000), 1)", CAP_TEXT),
+    ("factorial(3000)**pi", CAP_TEXT), ("2**(pi*factorial(3000))", CAP_TEXT), ("pi*factorial(3000)", CAP_TEXT),
+    ("pi + factorial(3000)", CAP_TEXT), (f"floor({MARKER_VIOLATION})", MARKER_TEXT),
+    (f"floor({_DEAR})", ("the argument to floor() cannot be safely coerced to a number: computing it would take "
+                        "an unbounded amount of time and memory")),
+):  # fmt: skip
+    check(f"resolve: {_expr} is refused, all slots", resolve(_expr) == (0.0, 0.0, False, _text), f"-> {resolve(_expr)}")
 
 # ---------------------------------------------------------------- output and timing
 
