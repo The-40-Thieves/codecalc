@@ -17,6 +17,13 @@ on:
       - scripts/start_mcpb.py
       - .github/workflows/mcpb-windows-arm64.yml
   workflow_dispatch:
+    inputs:
+      from_pypi:
+        description: >-
+          Take codecalc from PyPI, as a user's machine does, instead of from a
+          wheel of this checkout. For after a release: run it on the tag.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -81,6 +88,9 @@ jobs:
           enable-cache: false
       - name: start it and call its tools
         shell: bash
+        env:
+          # `dl` unless from_pypi was ticked; a pull request has no inputs.
+          WHEELS: ${{ !inputs.from_pypi && 'dl' || '' }}
         run: |
           set -euo pipefail
-          uv run --no-project python scripts/start_mcpb.py dl/*.mcpb dl --machine ARM64
+          uv run --no-project python scripts/start_mcpb.py dl/*.mcpb ${WHEELS:+"$WHEELS"} --machine ARM64
