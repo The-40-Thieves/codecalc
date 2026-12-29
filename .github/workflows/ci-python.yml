@@ -531,7 +531,8 @@ jobs:
       - name: offline guarantee (no network calls anywhere)
         run: uv run --no-sync --no-build python tests/test_offline.py
       # On every OS, because each one keeps a key file from other users in its own
-      # way: Windows by an access list that is read back, the others by modes.
+      # way: Windows by an access list that is read back, the others by modes,
+      # macOS also by the access list beside them.
       # Needs no database.
       - name: project keys (which key may be where, and who can read the file)
         run: uv run --no-sync --no-build python tests/test_project_keys.py
