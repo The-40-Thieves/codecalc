@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/The-40-Thieves/codecalc/main/docs/contract/result-v1.schema.json",
   "title": "codecalc execution result",
-  "description": "The result contract for codecalc's execution tools, version 1.26.0. Generated from codecalc/contract.py by scripts/check_contract.py \u2014 edit the module, not this file.",
+  "description": "The result contract for codecalc's execution tools, version 1.27.0. Generated from codecalc/contract.py by scripts/check_contract.py \u2014 edit the module, not this file.",
   "type": "object",
   "required": [
     "ok",
@@ -58,6 +58,9 @@
     },
     {
       "$ref": "#/$defs/benchmark_result"
+    },
+    {
+      "$ref": "#/$defs/plan_order"
     }
   ],
   "$defs": {
@@ -3018,6 +3021,149 @@
           "items": {
             "type": "object"
           }
+        }
+      }
+    },
+    "plan_order": {
+      "title": "a plan_order result",
+      "description": "The `plan_order` tool's result (1.27.0): steps that depend on each other, in an order with the fewest parallel waves, or the cycle that rules one out. No other shape has `outcome`. It carries no `grade`: `wave_count_proven_minimal` and `proven_by` say what was proven and how. A refused request, a plan over the size limit and a solver process that failed are `rejected` above.",
+      "type": "object",
+      "required": [
+        "ok",
+        "outcome",
+        "order",
+        "waves",
+        "wave_count",
+        "wave_count_proven_minimal",
+        "proven_by",
+        "cycle",
+        "critical_path",
+        "slack",
+        "reason"
+      ],
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "verdict"
+            ]
+          },
+          {
+            "required": [
+              "backend"
+            ]
+          }
+        ]
+      },
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "ordered",
+            "cyclic",
+            "unknown"
+          ],
+          "description": "ordered: there is a schedule. cyclic: the dependencies allow none, see `cycle`. unknown: the solver ran out of time, see `reason`. Not called `verdict`: that key says how a run ended, and nothing ran here."
+        },
+        "order": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Every step after all it depends on: `waves`, one after the other."
+        },
+        "waves": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "Steps in one wave can run at the same time. Of all schedules with the fewest waves, the one that puts the first step of the input as early as possible, then the second, and so on. Within a wave: input order."
+        },
+        "wave_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "wave_count_proven_minimal": {
+          "type": "boolean",
+          "description": "Whether it is proven that no schedule has fewer waves, given these dependencies, exclusions and capacity. True exactly when `outcome` is ordered: a schedule that is not proven minimal is never returned."
+        },
+        "proven_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "graph",
+            "solver",
+            null
+          ],
+          "description": "What rules out fewer waves. graph: counting, by the longest chain, the capacity or a group of steps that must all be apart. solver: z3 found that one wave fewer is impossible."
+        },
+        "cycle": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Only when cyclic: each step has to come before the next, and the first is repeated at the end. There can be other cycles."
+        },
+        "critical_path": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "steps",
+            "total_cost"
+          ],
+          "properties": {
+            "steps": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "total_cost": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "description": "The chain of dependencies with the highest total cost. Null unless every step has a cost. Leaves out exclusions and capacity, which can make the plan take longer."
+        },
+        "slack": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          },
+          "description": "For each step, how much later it could start without making the critical path longer. Null when `critical_path` is."
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Only when unknown. For people, not a branch target."
         }
       }
     }
