@@ -16,8 +16,10 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -213,6 +215,33 @@ class FakeProvider(providers.LocalExecutionProvider):
             self.on_cancel()
 
 
+class FailingProvider(providers.LocalExecutionProvider):
+    """Raises whatever a test puts in `failures`, by method name."""
+
+    provider_id = "broken"
+
+    def __init__(self) -> None:
+        self.failures: dict[str, Exception] = {}
+
+    def _maybe_fail(self, operation: str) -> None:
+        if operation in self.failures:
+            raise self.failures[operation]
+
+    def describe(self) -> dict:
+        self._maybe_fail("describe")
+        result = super().describe()
+        result["provider_id"] = self.provider_id
+        result["capabilities"]["cancel"] = True
+        result["capabilities"]["cleanup"] = True
+        return result
+
+    def cancel(self, run_id: str) -> None:
+        self._maybe_fail("cancel")
+
+    def cleanup(self, run_id: str) -> None:
+        self._maybe_fail("cleanup")
+
+
 def _supervisor(root: str, provider=None, **kwargs) -> run_supervisor.RunSupervisor:
     registry = providers.ProviderRegistry(default_provider_id="fake")
     registry.register(provider or FakeProvider())
@@ -293,7 +322,6 @@ def test_lock_is_held_before_the_first_record() -> None:
 
 
 def test_two_supervisors_in_one_process_see_each_other_as_live() -> None:
-    import threading
     release = threading.Event()
     with _tmp() as root:
         one, two = _supervisor(root), _supervisor(root)
@@ -349,6 +377,101 @@ def test_overlapping_and_interrupted_recovery() -> None:
               lock.exists() and [_state(p) for p in paths] == ["recovered", "running"])
         check("and the next sweep finishes the rest",
               _supervisor(root).recover_orphans() == ["r2"] and not lock.exists())
+
+
+def test_a_provider_that_fails_does_not_stop_recovery() -> None:
+    """A remote that is down, or a credential that is gone, raises out of
+    cancel() or cleanup(). That ended the sweep, and with it server startup."""
+    for operation, failure in (
+        ("cancel", providers.ProviderOperationFailure("broken", "cancel")),
+        ("cleanup", providers.ProviderOperationFailure("broken", "cleanup")),
+        ("cancel", providers.UnsupportedCapability("broken", "cancel")),
+        ("cancel", RuntimeError("Bearer hunter2")),
+        ("describe", RuntimeError("Bearer hunter2")),
+    ):
+        label = f"{operation} raises {type(failure).__name__}"
+        with _tmp() as root:
+            broken = FailingProvider()
+            registry = providers.ProviderRegistry(default_provider_id="fake")
+            registry.register(FakeProvider())
+            registry.register(broken)
+            broken.failures[operation] = failure  # after register(), which describes
+            lock = _dead_owner(root, "dead")
+            down = _put(root, "a_down", owner="dead", provider_id="broken")
+            up = _put(root, "b_up", owner="dead")
+            old = _put(root, "c_old", provider_id="broken")
+            supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                recovered = supervisor.recover_orphans()
+            check(f"{label}: the other run is still recovered",
+                  recovered == ["b_up"] and _state(up) == "recovered", recovered)
+            check(f"{label}: the failed runs stay active, with their owner's lock",
+                  _state(down) == _state(old) == "running" and lock.exists())
+            check(f"{label}: it says which run, without the failure's own text",
+                  "a_down" in said.getvalue() and "hunter2" not in said.getvalue(),
+                  said.getvalue())
+            broken.failures.clear()
+            again = supervisor.recover_orphans()
+            check(f"{label}: a later sweep recovers them",
+                  sorted(again) == ["a_down", "c_old"] and not lock.exists(), again)
+
+    with _tmp() as root:
+        path = Path(root) / "a_bare.json"
+        path.write_text('{"state": "running"}', encoding="utf-8")
+        up = _put(root, "b_up")
+        with contextlib.redirect_stderr(io.StringIO()):
+            recovered = _supervisor(root).recover_orphans()
+        check("a record naming no provider is left, and the next one recovered",
+              recovered == ["b_up"] and _state(path) == "running", recovered)
+
+
+def test_an_unreachable_remote_does_not_stop_the_server() -> None:
+    """The real entry point and the real remote strict provider."""
+    platform_name = providers.strict_host_platform()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed = probe.getsockname()[1]
+    for label, authorization in (("unreachable", "Bearer test"), ("no credential", "")):
+        with _tmp() as root:
+            path = _put(root, "r1", provider_id=f"{platform_name}-strict")
+            saved = dict(os.environ)
+            os.environ["CODECALC_STRICT_URL"] = f"http://127.0.0.1:{closed}"
+            os.environ["CODECALC_STRICT_AUTHORIZATION"] = authorization
+            try:
+                code = _codecalc(Path(root))
+            finally:
+                os.environ.clear()
+                os.environ.update(saved)
+            check(f"remote {label}: the server starts and keeps the record",
+                  code == 0 and _state(path) == "running", (code, _state(path)))
+
+
+def test_a_slow_provider_does_not_hold_up_startup() -> None:
+    from codecalc import server
+    release = threading.Event()
+    with _tmp() as root:
+        path = _put(root, "r1")
+        provider = FakeProvider()
+        provider.on_cancel = lambda: release.wait(60)
+        saved = server._run_supervisor, server._RECOVERY_WAIT_S
+        server._run_supervisor = _supervisor(root, provider)
+        server._RECOVERY_WAIT_S = 0.2
+        try:
+            began = time.monotonic()
+            recovered = server._recover_on_start()
+            took = time.monotonic() - began
+            check("startup goes on while a provider has not answered",
+                  took < 10 and recovered == [] and _state(path) == "running",
+                  (took, recovered))
+            release.set()
+            for thread in threading.enumerate():
+                if thread.name == "codecalc-recover":
+                    thread.join(30)  # before the folder it works in is removed
+            check("and that recovery still finishes", _state(path) == "recovered")
+        finally:
+            release.set()
+            server._run_supervisor, server._RECOVERY_WAIT_S = saved
 
 
 def test_lock_file_stays_while_a_record_is_unrecovered() -> None:
@@ -1176,6 +1299,9 @@ if __name__ == "__main__":
             test_lock_is_held_before_the_first_record,
             test_two_supervisors_in_one_process_see_each_other_as_live,
             test_overlapping_and_interrupted_recovery,
+            test_a_provider_that_fails_does_not_stop_recovery,
+            test_an_unreachable_remote_does_not_stop_the_server,
+            test_a_slow_provider_does_not_hold_up_startup,
             test_lock_file_stays_while_a_record_is_unrecovered,
             test_an_unread_record_keeps_its_owners_lock,
             test_a_corrupt_record_holds_back_only_its_own_owner,
