@@ -1264,7 +1264,8 @@ def _write_scratch_nofollow(target: Path, content: str) -> None:
     is.
     """
     fd = os.open(target, _SCRATCH_WRITE_FLAGS, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    # newline="": the code as it was given, also on Windows.
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
         fh.write(content)
 
 
