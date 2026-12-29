@@ -2572,6 +2572,8 @@ for _how, _cand in (("a slower", lambda n, k: (20 + k, str(n))),
           [(e["size"], "already counted" in e.get("reason", ""))
            for e in _inf.get("sizes_below_floor", [])] == [(10000, True)],
           f"-> {_inf.get('sizes_below_floor')}")
+    check("  ...and the answer says which sizes to use instead",
+          "2000, 5000, 10000" in str(_inf.get("decision_basis")), f"-> {_inf.get('decision_basis')}")
 
 
 # ── what the comparison of the timed sizes leaves out, it says ──────────────

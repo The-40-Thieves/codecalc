@@ -935,6 +935,9 @@ def _infer_speedup(before: dict, after: dict, alpha: float = ALPHA,
                           f"least {_MIN_COUNTED_SIZES} counted sizes are required "
                           f"— add sizes so more of them clear "
                           f"the floor")
+        if any("already counted" in e.get("reason", "") for e in excluded):
+            decision_basis += ("; sizes 10x apart can be scaled up to the same size, "
+                               "so use steps such as 2000, 5000, 10000")
     elif correction == "unanimity":
         decision_basis = (f"{sizes_rejecting}/{sizes_total} size(s) reject the null "
                           f"(after not faster, at its own ratio >= {min_speedup}x) at "
