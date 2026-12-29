@@ -1,8 +1,22 @@
 ---
 title: "The codecalc result contract"
 ---
-**Current version: `1.26.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/99bd4eae1d2dbec2ab0163e8dd5daad0d2699df4/docs/contract/result-v1.schema.json) ·
-Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/99bd4eae1d2dbec2ab0163e8dd5daad0d2699df4/codecalc/contract.py)
+**Current version: `1.27.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/5a68f027e91f37d8e83405dfe104daac04767e12/docs/contract/result-v1.schema.json) ·
+Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/5a68f027e91f37d8e83405dfe104daac04767e12/codecalc/contract.py)
+
+`1.27.0` is a MINOR bump over `1.26.0`: a fourteenth shape, `plan_order`, for the
+new tool of that name. No existing shape changes.
+
+* **`outcome`** is `ordered`, `cyclic` or `unknown`. It is not called `verdict`
+  because that key says how a run ended. Every other key is always there too, and
+  null where it does not apply.
+* **`wave_count_proven_minimal` (boolean) and `proven_by` (`graph`, `solver` or
+  null)** say whether fewer waves are ruled out, and by what. A schedule that is not
+  proven to have the fewest waves is not returned: the outcome is `unknown` then.
+* **No `grade`.** Of the four grades, `solver_proven` means one thing, that z3 answered
+  `unsat` to the caller's formula, and most plans never reach z3. `ungraded` would sit on
+  a result that is proven. So the two fields above say it, as `verdict` does for
+  each branch of `branch_reachability`, which has no grade either.
 
 `1.26.0` is a MINOR bump over `1.25.0`, additively. For `verify_translation`, the
 `verification` inside a `verify_optimization` result, and `benchmark`:
@@ -839,10 +853,10 @@ still works exactly as before.
 
 ---
 
-## The thirteen shapes
+## The fourteen shapes
 
 Every result carries `ok` and `contract_version`, and a client discriminates
-the thirteen shapes in this order:
+the fourteen shapes in this order:
 
 | Shape | Discriminator | What it is |
 |---|---|---|
@@ -859,6 +873,7 @@ the thirteen shapes in this order:
 | **session_snapshot_result** | `action` present | `session_snapshot`'s result: archived or restored a session's workspace files. `action` (`save`/`restore`/`list`/`delete`) picks which of the four success shapes applies; see below. |
 | **branch_reachability** | `supported`/`dead_count`/`reachable_count`/`unknown_count` present, no `verdict`/`backend` | `branch_reachability`'s result (added `1.16.0`): every if/elif/else arm and while/for(range) loop in one python3 function, decided reachable/dead/unknown by z3. |
 | **benchmark_result** | `estimate_basis` present | `benchmark`'s success result (added `1.26.0`): one program timed at growing sizes, and the growth class that fits. |
+| **plan_order** | `outcome` present | `plan_order`'s result (added `1.27.0`): dependent steps in an order with the fewest parallel waves, or the cycle that rules one out, and the critical path when every step has a cost. |
 
 The first six are **execution** shapes — their discriminators only ever
 fire for something that ran code (or explicitly refused to). The next three,
@@ -1687,8 +1702,8 @@ identity is a byte encoding plus a digest over it:
 
 | Artifact | Where |
 |---|---|
-| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/99bd4eae1d2dbec2ab0163e8dd5daad0d2699df4/docs/contract/computation-spec-v1.schema.json) |
-| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/99bd4eae1d2dbec2ab0163e8dd5daad0d2699df4/docs/contract/computation-spec-v1.vectors.json) |
+| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/5a68f027e91f37d8e83405dfe104daac04767e12/docs/contract/computation-spec-v1.schema.json) |
+| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/5a68f027e91f37d8e83405dfe104daac04767e12/docs/contract/computation-spec-v1.vectors.json) |
 | Implementation | `codecalc/spec_identity.py` |
 | Version | `COMPUTATION_SPEC_VERSION` — **1.0.0** |
 
