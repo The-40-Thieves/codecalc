@@ -14,7 +14,10 @@ scripts/data/pypi_publisher_image.json; this suite feeds it the real workflow
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import hashlib
+import io
 import pathlib
 import subprocess
 import sys
@@ -93,6 +96,9 @@ rejected("a second, unreviewed container step is refused",
          WORKFLOW + "\n      - uses: docker://ghcr.io/other/tool:latest\n", "docker://")
 rejected("the gate no longer running before the publish jobs is refused",
          WORKFLOW.replace("run: python3 scripts/check_publisher_image.py", "run: true"), "verify")
+rejected("the registry check no longer running before the publish jobs is refused",
+         WORKFLOW.replace("run: python3 scripts/check_publisher_image.py --registry", "run: true"),
+         "verify")
 rejected("a missing job is refused, not skipped",
          WORKFLOW.replace("\n  publish-testpypi:\n", "\n  renamed:\n"), "publish-testpypi")
 
@@ -125,6 +131,42 @@ check("the script exits 0 on the matching workflow", exit_code(WORKFLOW) == 0)
 check("the script exits 1 on a wrong digest", exit_code(WORKFLOW.replace(DIGEST, OTHER_DIGEST)) == 1)
 check("the script exits 1 on a wrong producer",
       exit_code(WORKFLOW.replace("ghcr.io/pypa/", "ghcr.io/someone-else/")) == 1)
+
+# ── the registry check, against a stub: no network here ─────────────────────
+MANIFEST = b'{"schemaVersion": 2}'
+SERVED = {**RECORD, "digest": "sha256:" + hashlib.sha256(MANIFEST).hexdigest()}
+_real_run, _real_sleep = cpi.subprocess.run, cpi.time.sleep
+cpi.time.sleep = lambda _s: None
+
+
+def served(record: dict, *replies: tuple[int, bytes]) -> tuple[bool, list[list[str]]]:
+    calls: list[list[str]] = []
+
+    def fake(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
+        code, out = replies[min(len(calls), len(replies) - 1)]
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, code, out, b"stub stderr")
+
+    cpi.subprocess.run = fake
+    with contextlib.redirect_stdout(io.StringIO()):
+        return cpi.registry_problem(record) is None, calls
+
+
+try:
+    ok, calls = served(SERVED, (0, MANIFEST))
+    check("registry: the reviewed bytes pass", ok and len(calls) == 1, f"-> {calls}")
+    check("registry: it asks for the image by digest, and does not run it",
+          calls[0] == ["docker", "buildx", "imagetools", "inspect", "--raw",
+                       f"{SERVED['image']}@{SERVED['digest']}"], f"-> {calls[0]}")
+    ok, calls = served(SERVED, (0, MANIFEST + b" "))
+    check("registry: changed manifest bytes are refused", not ok)
+    ok, calls = served(SERVED, (1, b""))
+    check("registry: a missing image is refused, after retries",
+          not ok and len(calls) == cpi.ATTEMPTS, f"-> {len(calls)} calls")
+    ok, calls = served(SERVED, (1, b""), (0, MANIFEST))
+    check("registry: one failed request does not stop a release", ok and len(calls) == 2)
+finally:
+    cpi.subprocess.run, cpi.time.sleep = _real_run, _real_sleep
 
 print(f"\n=== {len(FAILS)} FAILURE(S) ===" if FAILS else "\n=== PUBLISHER IMAGE OK ===")
 sys.exit(1 if FAILS else 0)

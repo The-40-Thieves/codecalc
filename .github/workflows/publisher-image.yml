@@ -1,0 +1,36 @@
+# Asks ghcr.io whether it still serves the image both PyPI jobs in release.yml
+# upload with, when a pull request changes that image or how it is checked.
+# release.yml asks again in `verify`, before anything is uploaded.
+#
+# Path-filtered, so do NOT make this a required check: a pull request that
+# touches none of these files never reports it, and would wait for it forever.
+name: publisher-image
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/publisher-image.yml
+      - scripts/check_publisher_image.py
+      - scripts/data/pypi_publisher_image.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publisher-image:
+    name: PyPI publisher image is reviewed and still served
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the workflow uses the reviewed image
+        run: python3 scripts/check_publisher_image.py
+      - name: the registry still serves that image
+        run: python3 scripts/check_publisher_image.py --registry

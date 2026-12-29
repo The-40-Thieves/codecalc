@@ -29,7 +29,7 @@ Both PyPI jobs run `ghcr.io/pypa/gh-action-pypi-publish` by digest. `scripts/dat
    ```
 
    It must equal the digest in the producer's log. If it does not, stop.
-4. Update the record, then both steps in `release.yml`. `python3 scripts/check_publisher_image.py` prints the exact step it expects. Run `python3 tests/test_publisher_image.py`.
+4. Update the record, then both steps in `release.yml`. `python3 scripts/check_publisher_image.py` prints the exact step it expects. Run `python3 tests/test_publisher_image.py`. The pull request then asks the registry for the image (`publisher-image` workflow), and the release asks again before it uploads.
 5. Rehearse with `publish_to_testpypi` before the next real publish.
 
 As of v1.14.3 PyPA publishes no signed attestation for this image, so steps 1 to 3 are a comparison of public logs and registry bytes, not a verified signature.
