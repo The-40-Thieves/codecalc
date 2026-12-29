@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_left, bisect_right
 
-from . import errors, loopscan, parsing
+from . import errors, loopscan, parsing, registry
 
 #: The most the regex analyser reads. Its time grows with the length of the
 #: source, and this keeps the slowest shapes well inside the tool's deadline.
@@ -85,6 +85,7 @@ _DASH_COMMENTS = ("lua", "haskell", "sql")
 _SLASH_COMMENTS = ("c", "cpp", "csharp", "gleam", "go", "java", "javascript", "kotlin",
                    "php", "rust", "swift", "typescript", "zig", None)
 _HASKELL_BLOCK_RE = re.compile(r"\{-|-\}")
+_ZSH_EXPANSION_RE = re.compile(r"\$\{[^{}\n]*\}")
 _LUA_LONG_RE = re.compile(r"(?:--)?\[(=*)\[")
 
 
@@ -99,6 +100,9 @@ def _strip_strings_and_comments(code: str, grammar: str | None = None) -> str:
         if grammar == "lua" and code[i] in "-[" and (m := _LUA_LONG_RE.match(code, i)):
             blk, i = _scan_block_comment(code, i, f"]{m.group(1)}]")
             out.append(blk)
+        elif grammar == "zsh" and code[i] == "$" and (m := _ZSH_EXPANSION_RE.match(code, i)):
+            out.append(" " * len(m.group()))  # text to replace, or `#`, is no code
+            i = m.end()
         elif grammar == "haskell" and code.startswith("{-", i):
             depth = 0
             for m in _HASKELL_BLOCK_RE.finditer(code, i):  # these comments nest
@@ -164,7 +168,7 @@ def _count_loops(code: str, grammar: str | None = None) -> tuple[int, int]:
     if grammar == "bash":
         return loopscan.bash_loops(code)
     if grammar in ("python", "mojo"):
-        return loopscan.python_loops(code)
+        return loopscan.python_loops(code, mojo=grammar == "mojo")
     cleaned = _strip_strings_and_comments(code, grammar)
     if grammar == "lua":
         # `until` closes a `repeat`, which is already counted.
@@ -322,8 +326,10 @@ def _find_recursion_cycle(graph: dict[str, dict[str, None]]) -> str:
 
 def _detect_recursion(code: str, grammar: str | None = None) -> tuple[bool, str]:
     """Detect direct or mutual recursion across declarations, lambdas, and arrows."""
-    if grammar == "bash":
-        return False, ""  # a shell call has no brackets, so `f(` is never one
+    if grammar in ("bash", "zsh"):
+        # Not looked for, so `f() { f; }` is missed, as it is with the grammar: a shell
+        # call is a plain word, and `f(`, all that the search below knows, is never one.
+        return False, ""
     hit = _find_recursion_cycle(_call_graph(_strip_strings_and_comments(code, grammar)))
     return (True, hit) if hit else (False, "")
 
@@ -370,8 +376,11 @@ def analyze(code: str, language: str = "python3") -> dict:
     else:
         # No grammar for this language, or the parser rejected the input. Say so
         # rather than reporting a heuristic as though it were a parse.
-        loops, depth = _count_loops(code, facts.grammar)
-        recursive, fn = _detect_recursion(code, facts.grammar)
+        # zsh shares Bash's grammar, but has loops that Bash's scanner cannot end:
+        # `repeat 3 { }`, `foreach ... end`, `while (x) { }`, `for x (a b) y`.
+        dialect = "zsh" if registry.canonical(language) == "zsh" else facts.grammar
+        loops, depth = _count_loops(code, dialect)
+        recursive, fn = _detect_recursion(code, dialect)
         analysis = "regex-fallback"
 
     # These two stay textual: "does this call a sort" and "does this use a hash

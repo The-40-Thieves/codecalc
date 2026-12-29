@@ -15,7 +15,6 @@ from __future__ import annotations
 import ast
 import re
 from bisect import bisect_left
-from collections import deque
 from dataclasses import dataclass
 
 # ── Bash ────────────────────────────────────────────────────────────────────
@@ -26,9 +25,20 @@ _QUOTES = r"\$'(?:[^'\\]|\\.)*'?|'[^']*'|"
 _CODE_RE = re.compile(
     r"\n|[^\S\n]+|\\.?|" + _QUOTES + _EXPANSION +
     r"|\(\(|;;&?|;&|<<<"
-    r"|<<(?P<dash>-?)[ \t]*(?P<end>(?:[^\s;&|()<>\"'\\`$]|\\.|'[^'\n]*'|\"[^\"\n]*\")+)"
-    r"|[^\s;&|()<>\"'`$\\]+|.", re.S)
-_NAME_RE = re.compile(r"[ \t]+[^\s;&|()<>\"'`$\\]+")
+    r"|<<(?P<dash>-?)[ \t]*(?P<end>(?:[^\s;&|()<>\"'\\`$]|\\.|\$?'[^'\n]*'"
+    r"|\$?\"(?:[^\"\\\n]|\\.)*\"|\$(?!\())+)"
+    r"|[^\s;&|()<>\"'`$\\](?:[^\s;&|()<>\"'`$\\]|\\\n)*|.", re.S)
+_DELIMITER_QUOTE_RE = re.compile(r"\\(.)|\$?'([^'\n]*)'|\$?\"((?:[^\"\\\n]|\\.)*)\"", re.S)
+#: What may stand between a word and the reserved word after it.
+_BETWEEN_RE = {word: re.compile(rest) for word, rest in (
+    ("function", r"[ \t]+[^\s;&|()<>\"'`$\\]+"),
+    ("for", r"[ \t]+\w+[ \t]+(?=do\s)"), ("select", r"[ \t]+\w+[ \t]+(?=do\s)"),
+    ("time", r"(?:[ \t]+-p(?=\s))?(?:[ \t]+--(?=\s))?"),
+    ("coproc", (r"[ \t]+(?!(?:while|until|for|select|if|case|time)\s)\w+"
+                r"(?=[ \t]*\(|[ \t]+(?:\{|\[\[|while|until|for|select|if|case)[\s(])")))}
+#: Two operands side by side: `((while ready` is a command, `((while + 1` a sum.
+_OPERAND_RE = re.compile(r"[ \t]*\(|[ \t]+(?:[\w$\"'\[~.]|![ \t]|:[ \t]*;)"
+                         r"|[ \t]*<[ \t]*[\w./]{1,80}[ \t]+\w")
 #: Kinds of text, and what matters in each. `text'` is `${...}` in a string or a
 #: here-document, where a single quote is an ordinary character.
 _TEXT_RE = {kind: re.compile(r"\\.?|" + rest + _EXPANSION, re.S) for kind, rest in (
@@ -55,22 +65,48 @@ class _Frame:
     resume: int = 0        # ... and where the line after it starts
 
 
+def _unquoted(m: re.Match) -> str:
+    """A quoted piece of a here-document's delimiter, without its quotes."""
+    return m[1] or m[2] or re.sub(r"\\([\\\"$`])", r"\1", m[3] or "")
+
+
+def _line_index(s: str, joined: bool) -> dict[str, list[tuple[int, int]]]:
+    index: dict[str, list[tuple[int, int]]] = {}
+    start = at = 0
+    parts: list[str] = []
+    for line in s.split("\n"):
+        at += len(line) + 1
+        if joined and (len(line) - len(line.rstrip("\\"))) % 2:
+            parts.append(line[:-1])
+            continue
+        text = "".join([*parts, line])
+        index.setdefault(text, []).append((start, at))
+        if text[:1] == "\t":  # `<<-` takes any number of tabs
+            index.setdefault("\t\n" + text.lstrip("\t"), []).append((start, at))
+        start, parts = at, []
+    return index
+
+
 def bash_loops(code: str) -> tuple[int, int]:
     s = code.replace("\r\n", "\n").replace("\r", "\n")
     i, limit = 0, len(s)
     loops = deepest = 0
     stack = [_Frame("code")]
     command, word = True, False  # can a command start here; are we inside a word
-    pending: deque[tuple[str, str, int]] = deque()  # here-documents not begun yet
+    # Here-documents: announced on this line, and (last first) those to be read now.
+    pending: list[tuple[str, str, int]] = []
+    due: list[tuple[str, str, int]] = []
     line_start = False
-    lines: dict[str, list[int]] = {}  # where each line is, by its text
+    # Where lines start and the next one does, by their text; the second is for
+    # here-documents without quotes, where a backslash joins a line to the next.
+    lines: list[dict[str, list[tuple[int, int]]]] = []
 
     def push(kind: str, command: bool = False) -> _Frame:
         top, at = stack[-1], len(stack)
         new = _Frame(kind, top.depth, top.paren, top.tick, top.nested, top.quiet, command)
         if kind in ("(", "((", "list", "case"):
             new.paren = at
-        elif kind not in ("for", "loop", "{"):
+        elif kind not in ("for", "loop", "{", "[["):
             new.paren = -1
         if kind in ("`", "heredoc"):
             new.tick = at if kind == "`" else -1
@@ -80,23 +116,25 @@ def bash_loops(code: str) -> tuple[int, int]:
         stack.append(new)
         return new
 
+    def not_a_sum() -> None:
+        """`((cd x; y); z)`: the innermost `((` turn out to be two brackets."""
+        for frame in stack[-2:]:
+            frame.kind = "(" if frame.kind == "((" else frame.kind
+
     while True:
         # `cat <<E $(` goes on over the lines of the `$( )`; its text starts after them.
-        if line_start and pending and pending[0][2] >= stack[-1].nested:
-            dash, end, _ = pending.popleft()
-            name = re.sub(r"\\(.)|['\"]", r"\1", end)
-            if not lines:
-                at = 0
-                for line in s.split("\n"):
-                    lines.setdefault(line, []).append(at)
-                    if line[:1] == "\t":  # `<<-` takes any number of tabs
-                        lines.setdefault("\t\n" + line.lstrip("\t"), []).append(at)
-                    at += len(line) + 1
-            found = [at[k] for key in (name, "\t\n" + name)[:1 + len(dash)]
-                     if (at := lines.get(key)) and (k := bisect_left(at, i)) < len(at)]
-            stop = min(found, default=limit)
+        while line_start and pending and pending[-1][2] >= stack[-1].nested:
+            due.append(pending.pop())
+        if line_start and due and due[-1][2] >= stack[-1].nested:
+            dash, end, _ = due.pop()
+            name = _DELIMITER_QUOTE_RE.sub(_unquoted, end)
+            lines = lines or [_line_index(s, False), _line_index(s, True)]
+            keys = (name, "\t\n" + name)[:1 + len(dash)]
+            found = [at[k] for key in keys if (at := lines[name == end].get(key))
+                     and (k := bisect_left(at, (i, 0))) < len(at)]
+            stop, resume = min(found, default=(limit, limit))
             if stop < limit:  # one that never ends is read as code
-                resume = min((s.find("\n", stop) + 1) or limit, limit)
+                resume = min(resume, limit)
                 if name == end:  # not quoted, so its expansions are run
                     body = push("heredoc")
                     body.limit, body.resume = limit, resume
@@ -147,7 +185,7 @@ def bash_loops(code: str) -> tuple[int, int]:
         elif part.isspace():
             command, word = could_start, False
             if part == "\n":
-                command, line_start = top.kind != "list", True
+                command, line_start = top.kind not in ("list", "[["), True
         elif part[0] == "#" and not in_word and top.kind != "((":
             i = s.find("\n", start, limit)
             i = limit if i < 0 else i
@@ -157,13 +195,16 @@ def bash_loops(code: str) -> tuple[int, int]:
             if top.kind == "((":
                 for _ in part:
                     push("((")
-            elif top.pattern and before not in ("<", ">"):
-                pass  # `case x in (a)`
-            elif in_word and before in tuple("=@?*+!"):  # an array, or a pattern
+            elif before in ("<", ">"):
+                push("(")
+                i = start + 1
+            elif top.pattern:
+                command = False  # `case x in (a)`
+            elif top.kind == "[[" or (in_word and before in tuple("=@?*+!")):  # array, pattern
                 push("list")
                 command, i = False, start + 1
-            else:  # `<(` belongs to a word; after `( )` or `f()` a command can start
-                push(part, before not in ("<", ">"))
+            else:  # after `( )` or `f()` a command can start
+                push(part, True)
                 if part == "((":
                     push(part)
         elif part == ")":
@@ -177,23 +218,40 @@ def bash_loops(code: str) -> tuple[int, int]:
                     command, word = closed.command, not closed.command
                     del stack[top.paren:]
         elif part[0] in ";&|":
-            command, word = top.kind != "list", False
+            command = top.kind not in ("list", "[[") and not (top.pattern and part == "|")
+            word = False
+            if part == ";" and top.kind == "[[":
+                stack.pop()  # never closed: `;` cannot stand in it
             if len(part) > 1 and top.kind == "case":
                 top.pattern = True
             elif part == ";" and top.kind == "((" and not (
                     stack[-2].command and stack[-3].kind == "for"):  # `for ((a; b; c))`
-                for frame in stack[-2:]:  # `((cd x; y); z)`: no sum, but commands in brackets
-                    frame.kind = "(" if frame.kind == "((" else frame.kind
+                not_a_sum()
         elif part[0] in "<>":
             word = False
             if m["end"] and top.kind != "((":
                 pending.append((m["dash"], m["end"], top.nested))
-        elif could_start and not in_word and top.kind != "((" and s[i:i + 1] not in tuple("\"'`$"):
+        elif part == "in" and top.pattern and not in_word:
+            command, word = True, False  # `case x in esac`
+        elif part == "]]" and top.kind == "[[" and not in_word:
+            stack.pop()
+            command, word = True, False
+        elif could_start and not in_word and s[i:i + 1] not in tuple("\"'`$"):
+            part = part.replace("\\\n", "")
+            if top.kind == "((":
+                if part == "!":
+                    command = True
+                if not (part[-1] == "_" or part[-1].isalnum() or part in ("{", "[[")) or not _OPERAND_RE.match(s, i, limit):
+                    continue
+                not_a_sum()
             # A word where a command can start: is it a reserved one?
             if part == "esac" and top.kind == "case":
                 stack.pop()
             elif top.pattern:
                 continue
+            elif part == "[[":
+                push("[[")
+                word = False
             elif part == "case":
                 push("case").pattern = True
             elif part in ("for", "select", "while", "until"):
@@ -214,8 +272,8 @@ def bash_loops(code: str) -> tuple[int, int]:
                 push("{")
             elif part == "}" and top.kind in ("{", "for{"):
                 stack.pop()
-            elif part == "function" and (name := _NAME_RE.match(s, i, limit)):
-                i, command, word = name.end(), True, False
+            if part in _BETWEEN_RE and (between := _BETWEEN_RE[part].match(s, i, limit)):
+                i, command, word = between.end(), True, False
             if part in _BEFORE_COMMAND:
                 command, word = True, False
 
@@ -230,15 +288,15 @@ _PY_TOKEN_RE = re.compile(
     r"|#[^\n]*|\\\n|\n[ \t\f]*|[^\W\d]\w*|[^\s\\]", re.S)
 #: These start a statement, so a bracket still open before one was never closed.
 _STATEMENTS = {"def", "class", "while", "with", "try", "except", "finally", "return",
-               "import", "raise", "elif", "fn", "struct"}
+               "import", "raise", "elif"}
 
 
-def python_loops(code: str) -> tuple[int, int]:
+def python_loops(code: str, mojo: bool = False) -> tuple[int, int]:
     code = code.replace("\r\n", "\n").replace("\r", "\n")
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, MemoryError, RecursionError):
-        return _scan_python(code)
+        return _scan_python(code, mojo)
     loops = deepest = 0
     todo: list[tuple[ast.AST, int]] = [(tree, 0)]
     while todo:
@@ -264,14 +322,16 @@ def python_loops(code: str) -> tuple[int, int]:
     return loops, deepest
 
 
-def _scan_python(code: str) -> tuple[int, int]:
+def _scan_python(code: str, mojo: bool = False) -> tuple[int, int]:
     """For source that does not parse: statements nest by indent, clauses by bracket."""
     loops = deepest = 0
     indents: list[int] = []  # of the loop statements around this line
     # Per open bracket: clauses so far, deepest nesting before the first clause
-    # (it runs inside them all) and after it, and whether an iterable is being read.
+    # (it runs inside them all) and after it, and where in a clause this is: 2 up to
+    # its `in`, 1 in the iterable, 0 elsewhere.
     brackets: list[list[int]] = []
     indent, first = 0, True
+    statements = _STATEMENTS | {"fn", "struct"} if mojo else _STATEMENTS
 
     def close() -> None:
         nonlocal deepest
@@ -281,7 +341,7 @@ def _scan_python(code: str) -> tuple[int, int]:
             deepest = max(deepest, len(indents) + inner)
         elif brackets[-1][0]:
             outer = brackets[-1]
-            outer[2] = max(outer[2], outer[0] - outer[3] + inner)
+            outer[2] = max(outer[2], outer[0] - (outer[3] == 1) + inner)
         else:
             brackets[-1][1] = max(brackets[-1][1], inner)
 
@@ -292,7 +352,7 @@ def _scan_python(code: str) -> tuple[int, int]:
             continue
         if part[0] in "#\\":
             continue
-        if first and part in _STATEMENTS:
+        if first and part in statements:
             while brackets:
                 close()
         if first and not brackets:
@@ -305,9 +365,11 @@ def _scan_python(code: str) -> tuple[int, int]:
         elif part == "for":
             loops += 1
             brackets[-1][0] += 1
+            brackets[-1][3] = 2
+        elif part == "if" and brackets:
             brackets[-1][3] = 0
-        elif part in ("in", "if") and brackets:
-            brackets[-1][3] = int(part == "in" and brackets[-1][0] > 0)
+        elif part == "in" and brackets and brackets[-1][3] == 2:
+            brackets[-1][3] = 1
         elif part in ("(", "[", "{"):
             brackets.append([0, 0, 0, 0])
         elif part in (")", "]", "}") and brackets:
