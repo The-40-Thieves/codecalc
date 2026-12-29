@@ -15,6 +15,9 @@ MARKER = "<masked>"
 #: How much of each compared text `compare` returns, to be shown.
 _SHOWN = 400
 
+#: How much of that is before the first difference, where the start is not shown.
+_BEFORE = 200
+
 #: How many characters `compare` changes, one at a time, spread over the text.
 _PROBES = 8
 
@@ -71,8 +74,12 @@ def _spans(text: str, masks: list[str]) -> list[tuple[int, int]]:
 
 
 def _hide(text: str, masks: list[str], marker: str) -> str:
+    return _cover(text, _spans(text, masks), marker)
+
+
+def _cover(text: str, spans: list[tuple[int, int]], marker: str) -> str:
     kept, at = [], 0
-    for start, end in _spans(text, masks):
+    for start, end in spans:
         kept += [text[at:start], marker]
         at = end
     return "".join([*kept, text[at:]])
@@ -127,6 +134,53 @@ def _close(a: str, b: str, rel: str, abs_: str) -> bool:
                 for x, y in zip(_FLOAT.findall(a), _FLOAT.findall(b), strict=True)))
 
 
+def _uncovered(at: int, spans: list[tuple[int, int]], marker: str) -> int:
+    """Where in a text the character is that is at `at` in what `_cover` made of it."""
+    more = 0        # how much longer the text is, up to there
+    for start, end in spans:
+        if at < start - more:
+            break
+        if at < start - more + len(marker):
+            return start
+        more += end - start - len(marker)
+    return at + more
+
+
+def _first_difference(a: str, b: str, rel: str, abs_: str) -> tuple[int, int]:
+    """Where two texts that are not the same first differ, in each: under a
+    tolerance, numbers that are close enough can have different lengths."""
+    at_a = at_b = 0
+    if rel != "0" or abs_ != "0":
+        for x, y in zip(_FLOAT.finditer(a), _FLOAT.finditer(b), strict=False):
+            if a[at_a:x.start()] != b[at_b:y.start()] or not _within(x.group(), y.group(), rel, abs_):
+                break
+            at_a, at_b = x.end(), y.end()
+    a, b = a[at_a:], b[at_b:]
+    alike = next((i for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y), min(len(a), len(b)))
+    return at_a + alike, at_b + alike
+
+
+def difference(a: str, b: str, spans: tuple[list[tuple[int, int]], list[tuple[int, int]]] = ([], []),
+               marker: str = MARKER, rel: str = "0", abs_: str = "0") -> list[dict]:
+    """Where two normalized texts that are not the same first differ, for each:
+    `at`, the place in the text without what its `spans` cover; `shown`, the part
+    around it, which begins at `start`; and `written`, the place in the text itself."""
+    texts = [_cover(text, found, marker) for text, found in zip((a, b), spans, strict=True)]
+    places = _first_difference(*texts, rel, abs_)
+    return [{"at": at, "start": max(0, at - _BEFORE), "shown": text[max(0, at - _BEFORE):][:_SHOWN],
+             "written": _uncovered(at, found, marker)}
+            for text, at, found in zip(texts, places, spans, strict=True)]
+
+
+def written_around(raw: str, at: int) -> str:
+    """The part of an output around `at`, a place in what `normalize` made of it:
+    that keeps the lines, and what is before the spaces at the end of each."""
+    before = normalize(raw)[:at]
+    line, column = before.count("\n"), at - (before.rfind("\n") + 1)
+    starts = [0, *(m.end() for m in re.finditer(r"\r\n|\r|\n", raw))]
+    return raw[max(0, starts[line] + column - _BEFORE):][:_SHOWN]
+
+
 def _changes(text: str, masks: list[str], loose: bool) -> list[str]:
     """`text` with one thing changed that the comparison has to notice, in several
     places: characters from the first to the last, the first one after the first
@@ -174,21 +228,24 @@ def compare(a: str, b: str, masks: list[str] | tuple[str, ...] = (),
     no longer calls them the same. False where the masks leave nothing to change.
     Only meaningful where `same` is true. `undecoded`: what is left has U+FFFD,
     which stands for any byte that is not UTF-8. `a` and `b` are the start of the
-    compared texts.
+    compared texts. `difference` is None where they are the same.
 
     A mask can take forever: with any, call this where it can be stopped.
     """
     marker = MARKER
     while marker in a or marker in b:  # printing it is not being masked
         marker = f"<{marker}>"
-    hidden_a, hidden_b = _hide(a, masks, marker), _hide(b, masks, marker)
+    spans = _spans(a, masks), _spans(b, masks)
+    hidden_a, hidden_b = _cover(a, spans[0], marker), _cover(b, spans[1], marker)
     loose = rel != "0" or abs_ != "0"
 
     def same(x: str) -> bool:
         return _close(x, hidden_b, rel, abs_) if loose else x == hidden_b
 
     changes = _changes(a, list(masks), loose)
-    return {"same": same(_hide(normalize(a), masks, marker)),
+    alike = same(_hide(normalize(a), masks, marker))
+    return {"same": alike,
+            "difference": None if alike else difference(a, b, spans, marker, rel, abs_),
             "undecoded": "\ufffd" in hidden_a or "\ufffd" in hidden_b,
             "noticed": bool(changes) and not any(
                 same(_hide(normalize(text), masks, marker)) for text in changes),

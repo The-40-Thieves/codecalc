@@ -33,7 +33,7 @@ from collections.abc import Callable
 
 from . import errors, executor, guarded, input_gen
 from .comparison import NORMALIZE_TOLERANCE as NORMALIZE_TOLERANCE  # part of this module's interface
-from .comparison import compare, timed_compare
+from .comparison import compare, difference, timed_compare, written_around
 from .comparison import normalize as _normalize
 
 #: default edge-case inputs (each is stdin for the program)
@@ -450,12 +450,46 @@ def judge(a: dict, b: dict, rules: Rules = STRICT) -> tuple[str, str, dict, dict
         return "inconclusive", TRUNCATED_REASON, a, b
     found = _compared(a, b, rules)
     a, b = {**a, "compared": found["a"], "noticed": found["noticed"]}, {**b, "compared": found["b"]}
+    if found["difference"]:
+        a["difference"], b["difference"] = found["difference"]
     if found["same"]:  # what is left, that both printed something, is unchanged
         text = a.get("stdout", "")
         if not found["undecoded"]:  # a mask covers those bytes
             text = text.replace(_UNDECODED, "?")
         return (*classify_case({**a, "stdout": text}, {**b, "stdout": text}), a, b)
     return (*classify_case(a, b), a, b)
+
+
+def around_difference(a: dict, b: dict) -> tuple[dict, dict, str]:
+    """Two runs that `judge` found to differ, as `case_row` should show them: the
+    part around the first difference in place of the start. And where that is, for
+    the reason."""
+    if "difference" in a:
+        places = a["difference"], b["difference"]
+    else:
+        texts = [_normalize(run.get("stdout", "")) for run in (a, b)]
+        if texts[0] == texts[1]:
+            return a, b, ""
+        places = difference(*texts)
+    shown = [{**run, "compared": place["shown"], "stdout": written_around(run.get("stdout", ""), place["written"])}
+             for run, place in zip((a, b), places, strict=True)]
+    first = places[0]
+    where = f"stdout differs from character {first['at'] + 1} on"
+    if first["start"]:
+        where += f", and what is shown begins at character {first['start'] + 1}"
+    return shown[0], shown[1], where
+
+
+def how_it_ended(run: dict) -> str:
+    """How a run ended, if not well; else empty."""
+    code = run.get("exit_code")
+    if run.get("ok"):
+        return ""
+    if run.get("timed_out"):
+        return "was stopped at the time limit"
+    if code:
+        return f"was killed by signal {-code}" if code < 0 else f"exited with code {code}"
+    return "printed more than the output limit" if run.get("verdict") == "OLE" else "did not finish"
 
 
 def noticed(a: dict, b: dict, rules: Rules = STRICT) -> bool:

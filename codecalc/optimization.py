@@ -38,7 +38,9 @@ from .translation import (
     Rules,
     _side,
     aggregate,
+    around_difference,
     case_row,
+    how_it_ended,
     judge,
     left_unchecked,
     noticed,
@@ -1207,12 +1209,16 @@ def _size_cases(rows: list[tuple]) -> list[dict]:
     for n, outcome, reason, b, a in rows:
         if outcome == "match":
             continue
-        case = case_row(f"{n}\n", outcome, reason, b, a)
-        if varies := a.get("original_varies"):
-            # Its first run and the candidate's can look the same, and then nothing shows the difference.
-            case |= {"reason": f"{reason}: both sides show the original, its first run and one that differed",
-                     "target": _side(varies, "source")}
-        other.append(case)
+        varies = a.get("original_varies")
+        if varies is None:
+            other.append(case_row(f"{n}\n", outcome, reason, b, a))
+            continue
+        # Its first run and the candidate's can look the same, and then nothing shows the difference.
+        first, later, where = around_difference(b, varies)
+        ended = how_it_ended(varies)
+        said = [f"{reason}: both sides show the original, its first run and one that differed" + (f" and {ended}" if ended else "")]
+        case = case_row(f"{n}\n", outcome, "; ".join([*said, where] if where else said), first, later)
+        other.append(case | {"target": _side(later, "source")})
     # a proven difference is not the row to leave out
     other.sort(key=lambda c: c["outcome"] != "mismatch")
     return same[:_MATCH_ROWS] + other[:_OTHER_ROWS]
