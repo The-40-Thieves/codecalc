@@ -22,6 +22,7 @@ tests/test_mcp_protocol.py for why that is a trap rather than a detail.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 from contextlib import asynccontextmanager
@@ -57,7 +58,12 @@ class StdioTransport:
 
 
 def _server_params(env: dict[str, str] | None = None) -> StdioServerParameters:
-    base = {"PYTHONPATH": str(REPO_ROOT), "PATH": __import__("os").environ.get("PATH", "")}
+    base = {"PYTHONPATH": str(REPO_ROOT), "PATH": os.environ.get("PATH", "")}
+    # A run that names its executor means the server's runs too; without these the
+    # server would use bin/ or the Python fallback, and nothing would say so.
+    for name in ("CODECALC_EXEC_BIN", "CODECALC_REQUIRE_NATIVE", "LLVM_PROFILE_FILE"):
+        if name in os.environ:
+            base[name] = os.environ[name]
     if env:
         base.update(env)
     return StdioServerParameters(
