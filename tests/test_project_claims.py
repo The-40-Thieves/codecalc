@@ -1546,7 +1546,7 @@ def by_hand(name: str) -> bool:
 
 def free(name: str) -> bool | dict:
     """Whether the job is free, if everybody agrees; else what each one says."""
-    said = {"by hand": by_hand(name), "the outbox": guest.run(lambda tx: outbox._claimable(tx, jobs[name]))}
+    said = {"by hand": by_hand(name), "the outbox": guest.run(lambda tx: outbox._claimable(tx, gus, jobs[name]))}
     with owner.transaction() as aside:
         # A claim passes over what is locked, so it can only get this one.
         aside.execute("select 1 from codecalc.jobs where id <> %s for update", jobs[name])
@@ -1585,6 +1585,10 @@ check("... nor with hidden ones only", free("low") is False, free("low"))
 record_again("low", 1)
 record_again("high", 1)
 check("with visible cases it is free", free("low") is True and why_stuck("low") == "", (free("low"), why_stuck("low")))
+query(url, f"update codecalc.members set languages = '{{\"rust\": \"1.9\"}}' where id = '{gus}'")
+check("a member is not told to claim a job in a language it does not have", guest.run(
+    lambda tx: (outbox._claimable(tx, gus, jobs["low"]), claims.claim(tx, gus))) == (False, None))
+query(url, f"update codecalc.members set languages = '{{\"node\": \"22\"}}' where id = '{gus}'")
 check("what calls it is not, and that is nothing to report", free("high") is False and why_stuck("high") == "",
       (free("high"), why_stuck("high")))
 visible_pass("low")
