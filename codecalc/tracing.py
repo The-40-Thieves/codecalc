@@ -983,6 +983,10 @@ def execute_trace(language: str, code: str, stdin: str = "", timeout: int = 30,
     refusal = _refuse_unsupported_language(language)
     if refusal is not None:
         return refusal
+    # Here too: the target file below is written before executor.execute is reached.
+    refusal = executor.refuse_unencodable(code, stdin)
+    if refusal is not None:
+        return refusal
 
     max_events = max(1, min(int(max_events), 200_000))
 

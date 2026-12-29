@@ -35,7 +35,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import contract, registry
+from . import contract, errors, registry
 
 #: POSIX-only stdlib. `resource` does not exist on Windows at all, so importing
 #: it unconditionally made `import codecalc` fail there before any code ran.
@@ -1788,6 +1788,23 @@ def no_net_kernel_enforcement_available() -> bool:
         return _NO_NET_KERNEL_ENFORCEMENT
 
 
+def refuse_unencodable(code: str, stdin: str) -> dict | None:
+    """The refusal for text that no program can be given, or None.
+
+    A lone surrogate is legal in a Python str and in JSON and has no UTF-8 form,
+    so writing it out raises. Asked before anything is spawned or written: it
+    used to raise out of the fallback after its child had started.
+    """
+    for name, text in (("code", code), ("stdin", stdin)):
+        try:
+            text.encode()
+        except UnicodeEncodeError as exc:
+            return errors.error_result(
+                errors.VALIDATION,
+                f"{name} is invalid Unicode text: it has a lone surrogate at character {exc.start}")
+    return None
+
+
 def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: int = 10,
                           workdir: str | None = None, max_memory_mb: int = 0,
                           max_output_kb: int = 0, max_cpu: int = 0,
@@ -1800,6 +1817,9 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
     older server" on exactly the failure paths where knowing the contract
     matters most.
     """
+    refused = refuse_unencodable(code, stdin)
+    if refused is not None:
+        return refused
     if _rust:
         stdin_path = None
         try:
@@ -1807,7 +1827,10 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
             # large inputs. Also avoids any shell-quoting concerns entirely.
             if stdin:
                 import tempfile as _tf
-                with _tf.NamedTemporaryFile(mode="w", prefix="codecalc-stdin-",
+                # utf-8 by name: the binary reads this file as UTF-8, and the
+                # default here is the locale's encoding (cp1252 on Windows).
+                with _tf.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                            prefix="codecalc-stdin-",
                                             suffix=".txt", delete=False) as f:
                     f.write(stdin)
                     stdin_path = f.name
@@ -2017,6 +2040,10 @@ async def execute_stream(spec, on_progress=None) -> dict:
                           "Build it for progress updates.")
         return result
 
+    refused = refuse_unencodable(spec.code, spec.stdin)
+    if refused is not None:
+        return contract.stamp(refused)
+
     # A supplied workdir (the execution service's per-run dependency directory,
     # issue #352) is the one the program must run in, and its owner removes it.
     # Only a directory allocated here is ours to delete. Same truthiness test as
@@ -2041,7 +2068,8 @@ async def execute_stream(spec, on_progress=None) -> dict:
             args += ["--no-net"]
         if spec.stdin:
             with tempfile.NamedTemporaryFile(
-                mode="w", prefix="cc-stdin-", suffix=".txt", delete=False
+                mode="w", encoding="utf-8",  # as the binary reads it
+                prefix="cc-stdin-", suffix=".txt", delete=False
             ) as stdin_file:
                 stdin_file.write(spec.stdin)
                 stdin_path = stdin_file.name
