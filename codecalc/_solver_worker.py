@@ -62,24 +62,40 @@ def _limit_memory() -> bool:
     return True
 
 
-def _peak_bytes() -> int:
-    """Peak resident memory where it has to be watched (macOS), else 0."""
+def _footprint() -> int:
+    """This process's memory as macOS counts it, compressed pages included, or 0
+    if the system will not say. Resident memory leaves those out, so a process
+    could outgrow its limit under memory pressure without ever showing it."""
+    import ctypes
+
+    try:
+        ask = ctypes.CDLL(None).proc_pid_rusage
+    except (AttributeError, OSError):
+        return 0
+    # struct rusage_info_v0: a 16-byte id, then ten 64-bit numbers.
+    info = (ctypes.c_uint64 * 12)()
+    ask.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    return info[9] if ask(os.getpid(), 0, ctypes.byref(info)) == 0 else 0
+
+
+def _used_bytes() -> int:
+    """Memory in use where it has to be watched (macOS), else 0."""
     if sys.platform != "darwin":
         return 0
     import resource
 
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return max(_footprint(), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
 
 def _watch(deadline: float, server_pid: int) -> None:
     """End this process at the deadline, over the memory limit, or once the server
     is gone. The server enforces the deadline too; this covers its absence."""
-    ceiling = max(CEILING_MB * 1024 * 1024, _peak_bytes())
+    ceiling = max(CEILING_MB * 1024 * 1024, _used_bytes())
     while True:
         time.sleep(_WATCH_SECONDS)
         if time.monotonic() >= deadline:
             os._exit(EXIT_TIME)
-        if _peak_bytes() > ceiling:
+        if _used_bytes() > ceiling:
             os._exit(EXIT_MEMORY)
         # On Windows the server's job object does this.
         if os.name != "nt" and os.getppid() != server_pid:

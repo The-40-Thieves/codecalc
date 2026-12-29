@@ -288,6 +288,23 @@ def check_failed_start() -> None:
           not solver_process._LIVE and _descriptors() == before, f"-> {before} {_descriptors()}")
 
 
+def check_memory_watch() -> None:
+    """macOS has no limit to set, so the worker watches what it uses. Resident
+    memory leaves compressed pages out; the footprint counts them."""
+    from codecalc import _solver_worker as worker
+
+    if sys.platform != "darwin":
+        check("memory is watched on macOS only", worker._used_bytes() == 0)
+        return
+    before = worker._footprint()
+    kept = bytearray(b"x") * (256 << 20)
+    after = worker._footprint()
+    check("the footprint is read", 1 << 20 < before < 4 << 30, f"-> {before}")
+    check("the footprint grows with what is allocated", after - before > 200 << 20, f"-> {after - before}")
+    check("...and is what the watch goes by", worker._used_bytes() >= after - (32 << 20))
+    del kept
+
+
 def check_launcher() -> None:
     """A virtual environment's python.exe is not what runs in the job on Windows."""
     from codecalc import solver_process
@@ -653,6 +670,7 @@ def main() -> int:
     check_outcomes()
     check_time()
     check_failed_start()
+    check_memory_watch()
     check_launcher()
     check_import_path()
     check_forks()
