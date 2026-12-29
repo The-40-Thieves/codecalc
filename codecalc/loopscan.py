@@ -87,6 +87,22 @@ def _line_index(s: str, joined: bool) -> dict[str, list[tuple[int, int]]]:
     return index
 
 
+def _starts_with_line(s: str, at: int, name: str, dash: str) -> tuple[int, int]:
+    """Where the line at `at`, joined to those after it, ends if it is `name`. It reads
+    no further than `name` is long."""
+    i = at
+    while dash and s[i:i + 1] == "\t" and i - at < 99:
+        i += 1
+    joins = len(name) + 1
+    for ch in name + "\n":
+        while joins and s[i:i + 2] == "\\\n":
+            i, joins = i + 2, joins - 1
+        if s[i:i + 1] not in (ch, "" if ch == "\n" else ch):
+            return len(s), len(s)
+        i += 1
+    return at, i
+
+
 def bash_loops(code: str) -> tuple[int, int]:
     s = code.replace("\r\n", "\n").replace("\r", "\n")
     i, limit = 0, len(s)
@@ -132,6 +148,8 @@ def bash_loops(code: str) -> tuple[int, int]:
             keys = (name, "\t\n" + name)[:1 + len(dash)]
             found = [at[k] for key in keys if (at := lines[name == end].get(key))
                      and (k := bisect_left(at, (i, 0))) < len(at)]
+            if name == end and s[i - 2:i] == "\\\n":  # after `# \`, no join from the line before
+                found.append(_starts_with_line(s, i, name, dash))
             stop, resume = min(found, default=(limit, limit))
             if stop < limit:  # one that never ends is read as code
                 resume = min(resume, limit)
@@ -200,8 +218,10 @@ def bash_loops(code: str) -> tuple[int, int]:
                 i = start + 1
             elif top.pattern:
                 command = False  # `case x in (a)`
-            elif top.kind == "[[" or (in_word and before in tuple("=@?*+!")):  # array, pattern
-                push("list")
+            elif top.kind in ("[[", "list") or (in_word and before in tuple("=@?*+!")):
+                # An array, a pattern, or a group in `[[ ]]`: `( x )]]` ends there too, but
+                # not `=~ (x)]]`, which is one word.
+                push("list", not in_word and s[max(0, start - 9):start].rstrip()[-1:] not in ("~", "="))
                 command, i = False, start + 1
             else:  # after `( )` or `f()` a command can start
                 push(part, True)
@@ -236,7 +256,7 @@ def bash_loops(code: str) -> tuple[int, int]:
         elif part == "]]" and top.kind == "[[" and not in_word:
             stack.pop()
             command, word = True, False
-        elif could_start and not in_word and s[i:i + 1] not in tuple("\"'`$"):
+        elif could_start and not in_word and s[i:i + 1] not in tuple("\"'`$\\"):
             part = part.replace("\\\n", "")
             if top.kind == "((":
                 if part == "!":
