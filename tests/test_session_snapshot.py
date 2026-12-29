@@ -52,7 +52,7 @@ import time
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from codecalc import errors, execution_service, registry, sessions
+from codecalc import errors, execution_service, executor, registry, sessions
 
 FAILS: list[str] = []
 SKIPS: list[str] = []
@@ -880,10 +880,24 @@ def _test_folders_are_private():
                 restored = sessions._session_dir(r["session_id"])
                 check(f"a restored session's folder is private (replace={replace})",
                       not (found := _open_to_others(restored)), f"-> {found}")
-            for sid in sids:
-                sessions.stop(sid)
+            for bits in (0o277, 0o777):
+                os.umask(bits)
+                fresh = base / f"umask-{bits:o}" / "sessions" / "one"
+                executor.make_private_dir(fresh)
+                os.umask(0)
+                modes = [oct(p.stat().st_mode & 0o777) for p in (fresh.parents[1], fresh.parent, fresh)]
+                check(f"new folders can be used by their owner at umask {bits:04o}",
+                      modes == ["0o700"] * 3, f"-> {modes}")
+            kept = base / "kept"
+            kept.mkdir(mode=0o750)
+            executor.make_private_dir(kept / "new")
+            executor.make_private_dir(kept)
+            check("a folder that exists keeps its mode", kept.stat().st_mode & 0o777 == 0o750)
     finally:
         os.umask(before)
+        with mock.patch.object(sessions, "SESSION_ROOT", base / "above" / "sessions"):
+            for sid in sids:
+                sessions.stop(sid)
         shutil.rmtree(base, ignore_errors=True)
 
 

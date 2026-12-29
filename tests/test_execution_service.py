@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -968,6 +970,65 @@ def test_execute_code_stream_kills_the_process_on_caller_cancellation() -> None:
         check(f"rust: cancelling execute_code_stream mid-run leaves no "
               f"codecalc-exec process behind (still running: {sorted(survived)})",
               survived == set())
+
+
+def test_a_cancelled_stream_ends_what_the_program_started() -> None:
+    """The program's own children end with it, however the caller cancels: by
+    the task, or by an anyio scope, which ends every further await at once."""
+    if executor._rust is None or os.name == "nt":
+        print("SKIP a cancelled stream ends the program's children "
+              "(no codecalc-exec binary, or Windows, where a job object does it)")
+        return
+    import anyio
+
+    code = ("import pathlib, subprocess, time\n"
+            "child = subprocess.Popen(['sleep', '60'])\n"
+            "pathlib.Path('new').write_text(str(child.pid))\n"
+            "pathlib.Path('new').rename('pid')\ntime.sleep(60)\n")
+
+    def _alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        with contextlib.suppress(OSError):
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        return True
+
+    async def scenario(folder: str, by_scope: bool) -> bool:
+        spec = providers.ComputationSpec("python3", code, timeout=90, workdir=folder)
+        ready = Path(folder, "pid")
+
+        async def started() -> None:
+            for _ in range(100):
+                if ready.exists():
+                    return
+                await asyncio.sleep(0.1)
+
+        if by_scope:
+            async with anyio.create_task_group() as group:
+                group.start_soon(executor.execute_stream, spec)
+                await started()
+                group.cancel_scope.cancel()
+        else:
+            task = asyncio.create_task(executor.execute_stream(spec))
+            await started()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        pid = int(ready.read_text())
+        for _ in range(30):
+            if not _alive(pid):
+                return True
+            await asyncio.sleep(0.1)
+        os.kill(pid, signal.SIGKILL)
+        return False
+
+    for by_scope in (False, True):
+        with tempfile.TemporaryDirectory(prefix="codecalc-cancel-") as folder:
+            ended = asyncio.run(scenario(folder, by_scope))
+        check("rust: a stream cancelled by " + ("an anyio scope" if by_scope else "its task")
+              + " ends what the program started", ended)
 
 
 def test_session_service_reads_bounded_files_and_runs_workspace_entries() -> None:
@@ -2364,6 +2425,7 @@ if __name__ == "__main__":
     test_a_real_compiled_run_on_the_rust_backend_reports_only_user_artifacts()
     test_execute_code_stream_drains_output_larger_than_the_pipe_buffer()
     test_execute_code_stream_kills_the_process_on_caller_cancellation()
+    test_a_cancelled_stream_ends_what_the_program_started()
     test_session_service_reads_bounded_files_and_runs_workspace_entries()
     test_session_file_pagination_is_shared_and_cursor_based()
     test_mcp_session_adapters_delegate_to_the_shared_service()

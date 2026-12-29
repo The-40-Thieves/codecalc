@@ -1266,6 +1266,8 @@ def _write_scratch_nofollow(target: Path, content: str) -> None:
     """
     fd = os.open(target, _SCRATCH_WRITE_FLAGS, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        if not IS_WINDOWS:
+            os.fchmod(fd, 0o600)  # whatever the umask took away
         fh.write(content)
 
 
@@ -1330,14 +1332,27 @@ _NODE_SIBLING_SHIM_NAME = "_codecalc_node_sibling_shim.js"
 PRIVATE_DIR_MODE = 0o777 if IS_WINDOWS else 0o700
 
 
+def _mkdir_private(d: Path) -> None:
+    """Make one folder. FileExistsError if the name is taken."""
+    d.mkdir(mode=PRIVATE_DIR_MODE)
+    # A umask can take the owner's rights away as well; only then is it changed.
+    if not IS_WINDOWS and d.lstat().st_mode & 0o700 != 0o700:
+        d.chmod(PRIVATE_DIR_MODE)
+
+
 def make_private_dir(d: Path, *, exist_ok: bool = True) -> None:
     """Create a folder, and each missing one above it, for the current user only.
     `parents=True` would give the ones above the default mode. A folder that
     exists keeps its mode."""
     for parent in reversed(d.parents):
         if not parent.is_dir():
-            parent.mkdir(mode=PRIVATE_DIR_MODE, exist_ok=True)
-    d.mkdir(mode=PRIVATE_DIR_MODE, exist_ok=exist_ok)
+            with contextlib.suppress(FileExistsError):
+                _mkdir_private(parent)
+    try:
+        _mkdir_private(d)
+    except FileExistsError:
+        if not (exist_ok and d.is_dir()):
+            raise
 
 
 def _reset_run_scratch_dir(workdir: str) -> Path:
@@ -1388,7 +1403,7 @@ def _reset_run_scratch_dir(workdir: str) -> Path:
     try:
         st = d.lstat()
     except FileNotFoundError:
-        d.mkdir(mode=PRIVATE_DIR_MODE)
+        _mkdir_private(d)
         return d
     if not stat.S_ISDIR(st.st_mode):
         raise OSError(
@@ -1407,7 +1422,7 @@ def _reset_run_scratch_dir(workdir: str) -> Path:
         raise OSError(
             f"refusing to reset the runner scratch directory {d}: its "
             "identity changed between being scanned and being removed")
-    d.mkdir(mode=PRIVATE_DIR_MODE)
+    _mkdir_private(d)
     return d
 
 
@@ -2134,21 +2149,36 @@ def execute(language: str, code: str, stdin: str = "", timeout: int = 10,
         max_cpu=max_cpu, no_net=no_net))
 
 
-#: How a file that a program can replace is opened: only to read, without waiting
-#: for anything, and not through a link. Windows has neither of the last two flags
-#: and needs O_BINARY to get the bytes as they are.
-_PLAIN_READ_FLAGS = (os.O_RDONLY | _O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-                     | getattr(os, "O_BINARY", 0))
+def _open_to_read(path: Path) -> int:
+    """Open a file that a program can replace: only to read, without waiting for
+    anything, and not through a link."""
+    if not IS_WINDOWS:
+        return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    # `os.open` would keep the program from removing or renaming the file.
+    import ctypes
+    import msvcrt
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CreateFileW.argtypes = (ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                     ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                                     ctypes.c_void_p)
+    # GENERIC_READ; share read, write and delete; OPEN_EXISTING;
+    # FILE_FLAG_OPEN_REPARSE_POINT, which opens a link itself.
+    handle = kernel32.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
 
 
 def open_plain_file(path: Path) -> int | None:
     """A descriptor for reading `path`, or None if it is not a plain file.
     OSError if it is missing or cannot be opened."""
-    # Looked at first as well as after: Windows has no O_NOFOLLOW.
     if not stat.S_ISREG(os.lstat(path).st_mode):
         return None
-    fd = os.open(path, _PLAIN_READ_FLAGS)
-    if stat.S_ISREG(os.fstat(fd).st_mode):
+    fd = _open_to_read(path)
+    st = os.fstat(fd)
+    link = getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    if stat.S_ISREG(st.st_mode) and not link:
         return fd
     os.close(fd)
     return None
@@ -2368,20 +2398,28 @@ async def execute_stream(spec, on_progress=None) -> dict:
         # must never come back as a `stream failed:` result.
         if communicate_task is not None and not communicate_task.done():
             communicate_task.cancel()
-        if proc is not None and proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            # Confirms the kill actually took effect before the workdir it
-            # was writing into is removed, rather than trusting that a sent
-            # SIGKILL and an about-to-run rmtree can never race. Bounded and
-            # best-effort: a process that somehow survives this long is not
-            # worth blocking cleanup on any further.
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=5)
-        if stdin_path:
-            Path(stdin_path).unlink(missing_ok=True)
-        if owned:
-            _rmtree_checked(workdir, created_identity)
+        try:
+            if proc is not None and proc.returncode is None:
+                # SIGTERM first: the executor ends the program's whole process
+                # group on it, which nobody can do for it after a SIGKILL. On
+                # Windows this is a kill, and its job object ends the rest.
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                # Confirms that it is gone before the workdir it was writing
+                # into is removed. Bounded and best-effort. An anyio cancel
+                # scope ends this wait at once; the signal has been sent then.
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3)
+                except TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=5)
+        finally:
+            if stdin_path:
+                Path(stdin_path).unlink(missing_ok=True)
+            if owned:
+                _rmtree_checked(workdir, created_identity)
 
 
 def catalog() -> list[dict]:

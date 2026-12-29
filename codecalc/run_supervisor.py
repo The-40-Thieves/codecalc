@@ -618,8 +618,9 @@ class RunSupervisor:
     def _write_record(destination: Path, payload: dict, *, wait: bool = True) -> None:
         temporary = destination.with_suffix(f".{uuid.uuid4().hex}.tmp")
         try:
-            temporary.touch(mode=0o600, exist_ok=False)
-            temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as record:
+                record.write(json.dumps(payload, sort_keys=True))
             _retry_denied(lambda: temporary.replace(destination), wait)
         except BaseException:
             with contextlib.suppress(OSError):

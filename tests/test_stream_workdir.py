@@ -107,6 +107,8 @@ class _FakeProc:
     def kill(self) -> None:
         self.returncode = -9
 
+    terminate = kill
+
     async def wait(self) -> int | None:
         return self.returncode
 
@@ -355,6 +357,13 @@ finally:
 check("the output file of an earlier run is not taken for this one's",
       result.get("streamed_partial") == "new\n" and progress == [4],
       f"-> {result.get('streamed_partial')!r} {progress}")
+
+for what, change in (("removed", lambda path: path.unlink()),
+                     ("renamed", lambda path: path.rename(path.with_name("moved")))):
+    result, _ = _streamed(b"first\n", change)
+    check(f"a program's output file can be {what} while it is read",
+          result.get("ok") is True and result.get("streamed_partial") == "first\n",
+          f"-> {result.get('streamed_partial')!r} {result.get('error')!r}")
 
 if executor.IS_WINDOWS:
     print("SKIP output file replaced or not a plain file: needs POSIX file types")

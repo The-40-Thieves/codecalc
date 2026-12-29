@@ -916,7 +916,7 @@ if _ex._rust and os.name != "nt":
         for _what, _change in (
                 ("removed", ""),
                 ("replaced by another file", "open(p, 'w').write('other')"),
-                ("replaced by a link", "os.symlink('/etc/hostname', p)"),
+                ("replaced by a link", "open('linked', 'w').close(); os.symlink(os.path.abspath('linked'), p)"),
                 ("replaced by a named pipe", "os.mkfifo(p)")):
             # A folder of its own: a run refuses one that holds a link or a pipe.
             _own = tempfile.mkdtemp(dir=_w)
@@ -961,6 +961,8 @@ if _ex._rust and os.name != "nt":
             print("SKIP rust: output set to O_DIRECT: this system has no such flag")
     finally:
         for _f in pathlib.Path(_w).glob("**/*"):
+            if _f.is_symlink():
+                continue  # chmod would change what it leads to
             try:
                 _f.chmod(0o700 if _f.is_dir() else 0o600)
             except OSError:
@@ -969,6 +971,36 @@ if _ex._rust and os.name != "nt":
         _shutil.rmtree(_w, ignore_errors=True)
 else:
     print("SKIP rust unreadable-output probe (no native executor, or Windows)")
+
+# A umask can take rights away from the owner too. The folder a run is given
+# then has to work all the same, and one that was there keeps its mode.
+if os.name != "nt":
+    _saved_rust = _ex._rust
+    try:
+        for _backend, _binary in (("rust", _saved_rust), ("fallback", None)):
+            if _backend == "rust" and not _binary:
+                print("SKIP rust: a umask that takes the owner's rights (no native executor)")
+                continue
+            _ex._rust = _binary
+            for _bits in (0o277, 0o777):
+                _dir = tempfile.mkdtemp()
+                pathlib.Path(_dir).chmod(0o750)
+                _umask = os.umask(_bits)
+                try:
+                    _rs = [_ex.execute("python3", "print('works')", workdir=_dir)]
+                    # The fallback's own folder is made by tempfile, not here.
+                    if _backend == "rust":
+                        _rs.append(_ex.execute("python3", "print('works')"))
+                finally:
+                    os.umask(_umask)
+                _mode = pathlib.Path(_dir).stat().st_mode & 0o777
+                _shutil.rmtree(_dir, ignore_errors=True)
+                check(f"{_backend}: a run works at umask {_bits:04o}",
+                      all(_r.get("stdout") == "works\n" for _r in _rs) and _mode == 0o750,
+                      f"-> {[(_r.get('stdout'), _r.get('error'), _r.get('stderr')) for _r in _rs]} "
+                      f"folder {_mode:o}")
+    finally:
+        _ex._rust = _saved_rust
 
 # A run's folder, its scratch folder and the files in it are the user's own,
 # whatever the umask, on both backends and in a folder the caller supplied.

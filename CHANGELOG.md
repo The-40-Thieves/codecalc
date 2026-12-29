@@ -150,6 +150,7 @@ behind it.
 
 ### Fixed
 
+- **A run does not wait on its own input and output files (`executor/src/main.rs`, THE-2245):** when one of them is no longer the file that was made for the run, the run ends at once with an error that says so.
 - **Recovery removes only the dependency folders that codecalc makes (`codecalc/run_supervisor.py`, THE-2224):** a run record that names any other folder is reported once and the folder is left. Left-over folders of older versions are still removed.
 - **`verify_optimization` shows the run that differed (THE-2222):** where the original does not repeat its own output at a timed size, the case shows its first run and the one that differed, with that run's own status. It showed the candidate's run, which can look the same. Both sides show the part around the first difference, and the reason says where that is and how the run ended. Verdicts do not change. `min_inputs` is described as counting different inputs.
 - **`verify_translation` with Go:** a Go program that ends its stderr with `exit status` and thousands of digits no longer makes the call fail.
@@ -196,6 +197,7 @@ behind it.
 - **Streamed output keeps to the cap (`codecalc/executor.py`, THE-2236):** `streamed_partial` holds at most `max_output_kb` (64 KiB by default) and ends in the marker `stdout` has, `\n...[truncated]`, when it was cut; progress still counts everything printed. It includes what was printed just before the end, and characters written in two parts are read whole.
 - **A run's output is what the program printed (`executor/src/main.rs`, `codecalc/executor.py`, `codecalc/tracing.py`, THE-2236):** output, partial output and the trace of `trace_execution` are read from files opened once, and only from plain files. A trace file that is not a plain file gives an empty trace with `events_consistent: false`.
 - **Folders of runs and sessions are private (`executor/src/main.rs`, `codecalc/sessions.py`, `codecalc/run_supervisor.py`, THE-2236):** on Linux and macOS new folders for runs, sessions, snapshots and run records, and the folders made above them, have rights for the current user only, whatever the umask. Folders that exist already keep their rights.
+- **A cancelled stream ends everything its program started (`codecalc/executor.py`, THE-2236):** the executor is now asked to stop first, and ends the program's whole process group; before, programs that it had started went on running on Linux and macOS.
 
 - **A timeout ends the run's first process directly as well as its group (`executor/src/platform/unix.rs`, `codecalc/executor.py`, `codecalc/sessions.py`):** the same holds for the compile step, a stop request and the Python fallback. The executor waits at most 2 seconds for an ended process, and a timed-out call on the fallback or in a session no longer waits long for its output streams to close.
 

@@ -1027,14 +1027,15 @@ fn run_step(
     // starts, and never by name later: the program can remove or replace the
     // name while it runs, and what is reported has to be what it printed. Opened
     // on their own rather than cloned, because a clone shares the position and
-    // the flags that the program can change on its standard output.
-    let create = |path: &Path| new_private_file().open(path);
+    // the flags that the program can change on its standard output. `open_again`
+    // makes sure that the name still leads to the file made here.
+    let create = create_private_file;
     let opened = create(&in_path)
-        .and_then(|mut f| f.write_all(stdin_data))
-        .and_then(|()| {
+        .and_then(|mut f| f.write_all(stdin_data).map(|()| f))
+        .and_then(|made_in| {
             let (out, err) = (create(&out_path)?, create(&err_path)?);
-            let captures = (fs::File::open(&out_path)?, fs::File::open(&err_path)?);
-            Ok((out, err, fs::File::open(&in_path)?, captures))
+            let captures = (open_again(&out, &out_path)?, open_again(&err, &err_path)?);
+            Ok((out, err, open_again(&made_in, &in_path)?, captures))
         });
 
     // Previously `.expect(...)` — a panic here produced NO JSON on stdout, so the
@@ -1266,17 +1267,59 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
+    builder.create(path)?;
+    // A umask can take the owner's rights away as well; only then is it changed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::symlink_metadata(path)?.permissions().mode() & 0o700 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
-/// How each of a run's own files is opened: new, for writing, and on Unix
-/// readable by the user only.
-fn new_private_file() -> fs::OpenOptions {
+/// Create one of a run's own files: new, for writing, and on Unix for the user
+/// only, whatever the umask.
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(file)
+}
+
+/// Open for reading a file that this runner has just made and still holds as
+/// `made`. An error, without waiting, if `path` leads to anything else by now.
+#[cfg(unix)]
+fn open_again(made: &fs::File, path: &Path) -> std::io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let (want, got) = (made.metadata()?, file.metadata()?);
+    if (want.dev(), want.ino()) != (got.dev(), got.ino()) {
+        return Err(std::io::Error::other(format!(
+            "{} is no longer the file that was just made",
+            path.display()
+        )));
+    }
+    // One of these becomes the program's standard input, which had no such flag.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// Windows has no named pipes in ordinary folders, so nothing here can wait.
+#[cfg(not(unix))]
+fn open_again(_made: &fs::File, path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
 }
 
 /// Read one output file, capped, and SAY SO if it could not be read.
@@ -1633,10 +1676,7 @@ fn execute(
     // Windows needs the .exe extension for the compiled artifact; CreateProcess
     // will not treat an extensionless PE as executable the way exec() does.
     let exe = run_dir.join(if cfg!(windows) { "a.exe" } else { "a.out" });
-    if let Err(e) = new_private_file()
-        .open(&file)
-        .and_then(|mut f| f.write_all(code.as_bytes()))
-    {
+    if let Err(e) = create_private_file(&file).and_then(|mut f| f.write_all(code.as_bytes())) {
         // Only remove a directory WE created. This used to be unconditional, so
         // a failed source write deleted a caller-supplied --workdir — i.e. the
         // whole session workspace, user data included. And it was reachable
@@ -1657,8 +1697,7 @@ fn execute(
     // NODE_SIBLING_SHIM_JS's own doc comment for why this is inert for
     // every runtime but node, the same shape as `pythonpath` above.
     let node_shim = run_dir.join(NODE_SIBLING_SHIM_NAME);
-    if let Err(e) = new_private_file()
-        .open(&node_shim)
+    if let Err(e) = create_private_file(&node_shim)
         .and_then(|mut f| f.write_all(NODE_SIBLING_SHIM_JS.as_bytes()))
     {
         if workdir.is_none() {
@@ -2274,13 +2313,49 @@ mod capture_tests {
     fn a_capture_is_read_through_the_handle_opened_before_the_output() {
         let path =
             std::env::temp_dir().join(format!("codecalc-capture-{}-handle", std::process::id()));
-        let mut writer = new_private_file().open(&path).unwrap();
+        let mut writer = create_private_file(&path).unwrap();
         let capture = fs::File::open(&path).unwrap();
         writer.write_all(b"printed\n").unwrap();
         fs::remove_file(&path).unwrap();
         let (buf, err, original) = read_capture(&capture, &path, 1024);
         assert_eq!((buf.as_slice(), err), (&b"printed\n"[..], None));
         assert_eq!(original, Some(8));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_file_is_opened_again_only_while_the_name_leads_to_it() {
+        use std::os::fd::AsRawFd;
+        let dir =
+            std::env::temp_dir().join(format!("codecalc-capture-{}-again", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (path, other) = (dir.join("run.in"), dir.join("other"));
+        fs::write(&other, b"other").unwrap();
+        let mut made = create_private_file(&path).unwrap();
+        made.write_all(b"mine").unwrap();
+
+        let mut again = open_again(&made, &path).unwrap();
+        let mut text = String::new();
+        again.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "mine");
+        let flags = unsafe { libc::fcntl(again.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+
+        fs::remove_file(&path).unwrap();
+        fs::copy(&other, &path).unwrap();
+        assert!(open_again(&made, &path).is_err(), "another file");
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(open_again(&made, &path).is_err(), "a link");
+        fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // On a thread, so that an open which waits is a failure and not a hang.
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send(open_again(&made, &path).is_err()));
+        let refused = told.recv_timeout(std::time::Duration::from_secs(5));
+        fs::remove_dir_all(&dir).ok();
+        assert_eq!(refused, Ok(true), "a named pipe");
     }
 
     #[test]
