@@ -19,6 +19,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from codecalc import executor, optimization
 from codecalc.optimization import _py_extract, extract_function
 
+# Some checks print an emoji, which a Windows console's code page lacks: that
+# must not end the run.
+sys.stdout.reconfigure(errors="backslashreplace")
+
 FAILS = []
 
 

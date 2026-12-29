@@ -34,6 +34,10 @@ from codecalc import comparison, errors, executor, grades, guarded, input_gen, o
 from codecalc import server as _server
 from codecalc.translation import aggregate, classify_case, compare_edge_cases
 
+# Some checks print an emoji, which a Windows console's code page lacks: that
+# must not end the run.
+sys.stdout.reconfigure(errors="backslashreplace")
+
 FAILS = []
 
 
