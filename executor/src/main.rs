@@ -13,6 +13,7 @@
 //! with OS-enforced resource limits.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -134,13 +135,36 @@ const DEFAULT_RUNTIME_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// by an MCP client with a stripped environment, where an inherited PATH can
 /// miss a toolchain manager's shims entirely; `list_languages` reports each
 /// runtime's availability, so that shows up as unavailable rather than silently.
-fn runtime_path() -> String {
-    env::var(RUNTIME_PATH_ENV)
-        .ok()
+///
+/// `var_os`: one folder name that is not UTF-8 must not discard the whole value.
+fn runtime_path() -> OsString {
+    env::var_os(RUNTIME_PATH_ENV)
         .filter(|s| !s.is_empty())
-        .or_else(|| env::var("PATH").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| DEFAULT_RUNTIME_PATH.to_string())
+        .or_else(|| env::var_os("PATH").filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| DEFAULT_RUNTIME_PATH.into())
 }
+
+/// The PATH executed code gets: `runtime_path()` without its relative (or empty)
+/// entries. A run starts in its own folder, where such an entry names somewhere
+/// else than it does here, so a runtime could be listed and not found, or found
+/// in the program's own folder and not listed.
+///
+/// With no folder left it names one that holds nothing: an EMPTY PATH means the
+/// current folder.
+fn search_path() -> OsString {
+    let all = runtime_path();
+    let mut dirs = env::split_paths(&all)
+        .filter(|dir| dir.is_absolute())
+        .peekable();
+    if dirs.peek().is_none() {
+        return NO_FOLDER.into();
+    }
+    // Refused only for a separator or a quote inside a folder, and neither
+    // survives `split_paths`.
+    env::join_paths(dirs).unwrap_or_else(|_| NO_FOLDER.into())
+}
+
+const NO_FOLDER: &str = if cfg!(windows) { "nul" } else { "/dev/null" };
 
 /// RLIMIT_NPROC for this execution. See the constants above for why it is
 /// measured rather than fixed.
@@ -427,7 +451,7 @@ fn canonical(name: &str) -> Option<&'static Lang> {
 }
 
 /// Does `cmd` resolve on the PATH executed code gets? Used by --probe to report
-/// which runtimes an older/minimal machine actually has. `runtime_path()`, not
+/// which runtimes an older/minimal machine actually has. `search_path()`, not
 /// this process's own PATH: with CODECALC_RUNTIME_PATH set the two differ, and
 /// the probe then offered tools a run could not find and hid the ones it could.
 fn on_path(cmd: &str) -> bool {
@@ -435,17 +459,12 @@ fn on_path(cmd: &str) -> bool {
     if cmd.contains('/') || cmd.contains('\\') {
         return Path::new(cmd).is_file();
     }
-    let path_var = runtime_path();
+    let path_var = search_path();
     // split_paths, NOT split(':'). Windows separates with ';' and its entries
     // contain a drive-letter colon, so splitting on ':' there produced garbage
     // fragments that matched nothing — `--probe` reported ZERO available
     // runtimes on Windows, and the contract check could not execute anything.
     for dir in env::split_paths(&path_var) {
-        // A run starts in its own folder, where a relative entry (or an empty
-        // one, which means the current folder) names somewhere else.
-        if !dir.is_absolute() {
-            continue;
-        }
         for candidate in executable_names(cmd) {
             let p = dir.join(&candidate);
             if p.is_file() && is_executable(&p) {
@@ -1080,7 +1099,7 @@ fn run_step(
     #[cfg(not(windows))]
     let raw_stdio = platform::RawStdio::default();
 
-    cmd.env("PATH", runtime_path()) // always the sandbox PATH, not the host's
+    cmd.env("PATH", search_path()) // always the sandbox PATH, not the host's
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
@@ -1402,7 +1421,7 @@ fn exit_code_json(sr: &StepResult) -> serde_json::Value {
 fn execute(
     lang_name: &str,
     code: &str,
-    stdin_data: &str,
+    stdin_data: Result<&str, &str>,
     limits: &Limits,
     workdir: Option<&str>,
 ) -> serde_json::Value {
@@ -1851,18 +1870,23 @@ fn execute(
     // relative file access must resolve where a caller can see it. Only the
     // I/O redirect files go into the scratch directory (`run_dir` as
     // `io_dir`).
-    let sr = run_step(
-        &argv,
-        &run_dir,
-        &work,
-        "run",
-        stdin_data.as_bytes(),
-        &run_limits,
-        &StepEnv {
-            pythonpath: &work,
-            extra: &node_extra_env,
-        },
-    );
+    let sr = match stdin_data {
+        Ok(stdin_data) => run_step(
+            &argv,
+            &run_dir,
+            &work,
+            "run",
+            stdin_data.as_bytes(),
+            &run_limits,
+            &StepEnv {
+                pythonpath: &work,
+                extra: &node_extra_env,
+            },
+        ),
+        // Refused, not run on an empty stdin: the answer would look like the
+        // program's answer to the input the caller sent.
+        Err(why) => runner_failed("run", why.to_string()),
+    };
     // duration_ms is the RUN, not run+compile. It used to be measured from
     // before the compile step, so `benchmark` on C/C++/Rust was timing gcc:
     // a hello-world reported duration_ms=126 with cpu_ms=0.
@@ -2033,29 +2057,23 @@ fn main() {
         i += 1;
     }
 
-    if let Some(path) = stdin_file {
-        match fs::read_to_string(&path) {
-            Ok(data) => stdin_data = data,
-            // Refused, not run on an empty stdin: the answer would look like the
-            // program's answer to the input the caller sent.
-            Err(e) => {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": false,
-                        "error": runner_error_text("run"),
-                        "stderr": format!("cannot read stdin from {path}: {e}"),
-                    })
-                );
-                return;
-            }
+    let stdin = match stdin_file {
+        Some(path) => {
+            fs::read_to_string(&path).map_err(|e| format!("cannot read stdin from {path}: {e}"))
         }
-    }
+        None => Ok(stdin_data),
+    };
 
     let mut code = String::new();
     let _ = std::io::stdin().read_to_string(&mut code);
 
-    let result = execute(&lang, &code, &stdin_data, &limits, workdir.as_deref());
+    let result = execute(
+        &lang,
+        &code,
+        stdin.as_deref().map_err(String::as_str),
+        &limits,
+        workdir.as_deref(),
+    );
     println!("{result}");
 }
 

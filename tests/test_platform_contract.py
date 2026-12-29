@@ -1520,6 +1520,17 @@ _old_io = _shim_result_for(_old_binary_io_failure)
 check("shim: an OLD binary's I/O set-up failure is internal, whatever the folder is called",
       _old_io.get("code") == errors.INTERNAL and _old_io.get("exit_code") is None,
       f"-> code={_old_io.get('code')!r} exit_code={_old_io.get('exit_code')!r}")
+# A binary from between the two fixes sends the same failure WITH the key, as null.
+_mid_io = _shim_result_for(dict(_old_binary_io_failure, spawn_error=None))
+check("shim: ...and so is one from a binary that sends spawn_error: null with it",
+      _mid_io.get("code") == errors.INTERNAL and _mid_io.get("exit_code") is None,
+      f"-> code={_mid_io.get('code')!r} exit_code={_mid_io.get('exit_code')!r}")
+# A program can print those words and be killed by SIGINT; its bytes were counted.
+_sigint_same_words = _shim_result_for(dict(
+    _old_binary_io_failure, spawn_error=None, stdout_bytes=0, stderr_bytes=58))
+check("shim: a program that printed those words and died of SIGINT keeps its -2",
+      _sigint_same_words.get("exit_code") == -2 and "error" not in _sigint_same_words,
+      f"-> {_sigint_same_words.get('exit_code')!r} {_sigint_same_words.get('error')!r}")
 
 
 def _check_io_failure(label: str, r: dict, phase: str) -> None:
@@ -1571,8 +1582,13 @@ else:
             _io_stdin = json.loads(_p.stdout)
             check("rust: an unreadable --stdin-file is an internal failure, not an empty stdin",
                   errors.ensure_code(dict(_io_stdin)).get("code") == errors.INTERNAL
-                  and "verdict" not in _io_stdin
                   and "No such file" in (_io_stdin.get("stderr") or ""), f"-> {_io_stdin}")
+            check("rust: ...in the full result shape, with null for what was not measured",
+                  set(_io_stdin) - {"error"} == set(json.loads(subprocess.run(
+                      [str(_saved_rust), "--lang", "python3"], input="print(1)",
+                      capture_output=True, text=True, timeout=60).stdout))
+                  and _io_stdin["phase"] == "run" and all(_io_stdin[k] is None for k in (
+                      "exit_code", "stdout_bytes", "stderr_bytes")), f"-> {_io_stdin}")
         # The fallback opens pipes, not files. It needs its own process: the limit
         # is lowered to a few descriptors above what that process already holds.
         _p = subprocess.run([sys.executable, "-c", """
@@ -1608,6 +1624,28 @@ if executor._rust is not None:
           f"-> ok={_streamed.get('ok')!r} keys={sorted(_streamed)}")
 else:
     skip("execute_code_stream spawn_error pop", "no Rust binary resolved")
+
+# ...and it names an older binary's failure as every other path does.
+if IS_WINDOWS:
+    skip("execute_code_stream: an older binary's failure", "the stand-in is a shell script")
+else:
+    _old_dir = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-old-binary-"))
+    _saved_rust = executor._rust
+    try:
+        (_old_dir / "answer").write_text(json.dumps(dict(_old_binary_io_failure, spawn_error=None)),
+                                         encoding="utf-8")
+        (_old_dir / "codecalc-exec").write_text(
+            f"#!/bin/sh\ncat >/dev/null\ncat {shlex.quote(str(_old_dir / 'answer'))}\n",
+            encoding="utf-8")
+        (_old_dir / "codecalc-exec").chmod(0o755)
+        executor._rust = str(_old_dir / "codecalc-exec")
+        _streamed = asyncio.run(server.execute_code_stream("python3", "print(1)", timeout=20))
+        check("execute_code_stream: an older binary's I/O set-up failure is internal here too",
+              _streamed.get("code") == errors.INTERNAL and _streamed.get("exit_code") is None
+              and "spawn_error" not in _streamed, f"-> {_streamed}")
+    finally:
+        executor._rust = _saved_rust
+        shutil.rmtree(_old_dir, ignore_errors=True)
 
 
 # ── compact mode must classify IDENTICALLY to the full envelope ────────────

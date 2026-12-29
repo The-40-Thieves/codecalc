@@ -1012,6 +1012,13 @@ mod wait_tests {
         panic!("microseconds late, by program length {lengths:?}: {late:?}");
     }
 
+    /// Dead and not reaped, which is where an orphan stays in a container whose
+    /// first process does not reap.
+    fn is_zombie(pid: i32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.rsplit(')').next().is_some_and(|t| t.starts_with(" Z")))
+    }
+
     /// The clock still ends the run on time and still takes the whole group.
     #[test]
     fn the_timeout_fires_on_time_and_takes_the_grandchild() {
@@ -1034,7 +1041,7 @@ mod wait_tests {
         // SIGKILL is sent, not awaited, and init reaps the orphan.
         let gone = (0..200).any(|_| {
             std::thread::sleep(Duration::from_millis(10));
-            unsafe { libc::kill(grandchild, 0) == -1 }
+            is_zombie(grandchild) || unsafe { libc::kill(grandchild, 0) == -1 }
         });
         assert!(gone, "grandchild {grandchild} outlived the timeout");
     }

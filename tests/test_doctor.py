@@ -334,6 +334,8 @@ else:
                      lambda p: (p.write_text("", encoding="utf-8"), p.chmod(0o644)))
         _second_tool(_lang, _first, _second, "is a named pipe",
                      lambda p: (os.mkfifo(p), p.chmod(0o755)))
+        _second_tool(_lang, _first, _second, "is a named pipe",
+                     lambda p: (os.mkfifo(p), p.chmod(0o644)))
 
     _locked = _links / "locked"
     _locked.mkdir()

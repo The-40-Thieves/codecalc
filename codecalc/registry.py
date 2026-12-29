@@ -61,27 +61,67 @@ def runtime_path() -> str:
             or DEFAULT_RUNTIME_PATH)
 
 
-def search_path() -> str:
-    """The part of runtime_path() a runtime can be found on: absolute entries.
+def _split_path(value: str, windows: bool = os.name == "nt") -> list[str]:
+    """`value`'s folders, as main.rs's `env::split_paths` reads them. On Windows
+    a folder may be written in quotes, and a `;` inside them does not separate."""
+    if not windows:
+        return value.split(os.pathsep)
+    parts, quoted = [""], False
+    for char in value:
+        if char == '"':
+            quoted = not quoted
+        elif char == ";" and not quoted:
+            parts.append("")
+        else:
+            parts[-1] += char
+    return parts
+
+
+def search_folders() -> list[str]:
+    """The folders of runtime_path() a runtime can be found in: the absolute ones.
 
     A run starts in its own folder, where a relative entry names somewhere else
-    than it does here. main.rs's `on_path` applies the same rule.
+    than it does here. main.rs's `search_path` applies the same rule.
+    """
+    return [d for d in _split_path(runtime_path()) if Path(d).is_absolute()]
+
+
+def search_path() -> str:
+    """The PATH executed code gets: search_folders(), so that a run cannot find
+    a runtime the language list says is absent.
+
+    With no folder left it names one that holds nothing: an EMPTY PATH means the
+    current folder, which is the program's own.
     """
     return os.pathsep.join(
-        d for d in runtime_path().split(os.pathsep) if Path(d).is_absolute())
+        f'"{d}"' if os.name == "nt" and ";" in d else d for d in search_folders()
+    ) or os.devnull
+
+
+def _windows_names(cmd: str) -> list[str]:
+    """The file names `cmd` stands for on Windows, by PATHEXT."""
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+    if any(cmd.lower().endswith(e.lower()) for e in exts):
+        return [cmd]
+    return [cmd + e.lower() for e in exts]
 
 
 def which(cmd: str) -> str | None:
-    """`cmd` as a run finds it: the first executable FILE on search_path().
+    """`cmd` as a run finds it: the first executable FILE in search_folders().
 
     One folder at a time, because `shutil.which` also accepts an executable
-    named pipe, and a runtime in a later folder still counts then. main.rs's
-    `on_path` applies the same rule.
+    named pipe, and a runtime in a later folder still counts then. Not at all on
+    Windows, where it looks in the current folder first whatever `path` says.
+    main.rs's `on_path` applies the same rule.
     """
-    for directory in search_path().split(os.pathsep):
-        path = shutil.which(cmd, path=directory)
-        if path is not None and Path(path).is_file():
-            return path
+    for directory in search_folders():
+        if os.name == "nt":
+            found = [str(Path(directory) / name) for name in _windows_names(cmd)]
+        else:
+            found = [shutil.which(cmd, path=directory)]
+        for path in found:
+            if path is not None and Path(path).is_file():
+                return path
     return None
 
 

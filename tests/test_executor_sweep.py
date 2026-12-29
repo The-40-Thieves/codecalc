@@ -47,6 +47,8 @@ from codecalc import doctor, errors, executor, registry
 #: `None` when no usable binary was found; every "rust:" branch below is
 #: gated on `EXE` being truthy, never on a hardcoded path's `.exists()`.
 EXE = resolve_native_executor()
+if EXE:
+    EXE = pathlib.Path(EXE).absolute()  # some checks below change the current folder
 
 FAILS: list[str] = []
 SKIPS: list[str] = []
@@ -727,8 +729,59 @@ try:
               f"-> {[r['name'] for r in doctor.report()['runtimes'] if r['status'] != 'supported']}")
         check("python fallback: ...nor does a run look there",
               executor._resolve_argv0("lua") is None, f"-> {executor._resolve_argv0('lua')!r}")
+        # The other way round: the entry names nothing here and a runtime in the
+        # program's own folder, which the list does not know about.
+        os.chdir(_saved_cwd)
+        _own = _only_here.parent / (_only_here.name + "-own")
+        shutil.copytree(_only_here, _own / _only_here.name)
+        for _label, _bin in (("rust", EXE), ("python fallback", None)):
+            if _label == "rust" and not EXE:
+                continue
+            executor._rust = str(_bin) if _bin else None
+            _ran = errors.ensure_code(
+                executor.execute("lua", "print(1)", timeout=10, workdir=str(_own)))
+            check(f"{_label}: ...nor from the program's own folder",
+                  _ran.get("code") == errors.RUNTIME_UNAVAILABLE, f"-> {_ran.get('stdout')!r}")
+        shutil.rmtree(_own, ignore_errors=True)
     finally:
         os.chdir(_saved_cwd)
+    # shutil.which looks in the current folder first on Windows, whatever path it
+    # is given.
+    _empty = _only_here / "empty"
+    _empty.mkdir()
+    os.environ["CODECALC_RUNTIME_PATH"] = str(_empty)
+    os.chdir(_only_here)
+    try:
+        check("runtime path: a tool in the current folder does not count",
+              registry.which("lua") is None, f"-> {registry.which('lua')!r}")
+    finally:
+        os.chdir(_saved_cwd)
+    if sys.platform == "linux":
+        # One folder name that is not UTF-8 made the binary drop the whole value.
+        _raw = _only_here / os.fsdecode(b"dir\xe9")
+        _raw.mkdir()
+        os.environ["CODECALC_RUNTIME_PATH"] = os.pathsep.join([str(_raw), str(_only_here)])
+        for _label, _bin in (("rust", EXE), ("python fallback", None)):
+            if _label == "rust" and not EXE:
+                continue
+            executor._rust = str(_bin) if _bin else None
+            _listed = {e["name"] for e in executor.catalog() if e["available"]}
+            _ran = executor.execute("lua", "print(1)", timeout=10)
+            check(f"{_label}: a folder name that is not UTF-8 does not hide the others",
+                  "lua" in _listed and "python3" not in _listed
+                  and _ran.get("stdout") == "only here\n", f"-> {_listed} {_ran.get('error')!r}")
+    if os.name == "nt":
+        os.environ["CODECALC_RUNTIME_PATH"] = f'"{_only_here}"'
+        for _label, _bin in (("rust", EXE), ("python fallback", None)):
+            if _label == "rust" and not EXE:
+                continue
+            executor._rust = str(_bin) if _bin else None
+            _listed = {e["name"] for e in executor.catalog() if e["available"]}
+            check(f"{_label}: a folder written in quotes is searched",
+                  "lua" in _listed, f"-> {_listed}")
+    check("runtime path: quotes on Windows are read as the binary reads them",
+          registry._split_path('"C:\\a;b\\bin";C:\\c;;"C:\\d', windows=True)
+          == ["C:\\a;b\\bin", "C:\\c", "", "C:\\d"])
 finally:
     executor._rust = _saved_rust_bin
     if _saved_runtime_path_env is None:
@@ -1169,6 +1222,13 @@ else:
     check("python fallback: the wall clock still ends a run on time",
           _step[3] is True and 1.0 <= _took < 3.0, f"-> timed_out={_step[3]} after {_took:.2f}s")
 
+    def _is_running(pid: int) -> bool:
+        # A dead process that nobody has reaped is still listed, and in a container
+        # whose first process does not reap orphans it stays so.
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                               capture_output=True, text=True, check=False).stdout.strip()
+        return bool(state) and not state.startswith("Z")
+
     # A host out of threads refuses `Thread.start` AFTER the program is running.
     # Nothing would then hold the clock, so the program and its children have to
     # go before the error does. Every one of the four threads can be the refused one.
@@ -1198,9 +1258,7 @@ else:
             threading.Thread.start = _real_start
         _alive = [int(p) for p in _pids.read_text().split()[:2]]
         for _ in range(200):
-            _alive = [p for p in _alive if pathlib.Path(f"/proc/{p}").exists()
-                      or (sys.platform == "darwin" and subprocess.run(
-                          ["ps", "-p", str(p)], capture_output=True, check=False).returncode == 0)]
+            _alive = [p for p in _alive if _is_running(p)]
             if not _alive:
                 break
             time.sleep(0.01)
@@ -1211,7 +1269,15 @@ else:
             os.kill(_p, 9)
         shutil.rmtree(_pids.parent, ignore_errors=True)
 
-    if EXE:
+    _watched = True
+    if hasattr(os, "pidfd_open"):
+        try:
+            os.close(os.pidfd_open(os.getpid()))
+        except OSError:  # an old kernel, or a filter: the binary then ticks every 10 ms
+            _watched = False
+    if EXE and not _watched:
+        skip("rust: short programs are reported at their own length", "pidfd_open is refused")
+    elif EXE:
         _spread, _late = lateness_spread((12, 14.5, 17, 19.5), _rust_ms)
         check("rust: short programs are reported at their own length, not at the next tick",
               _spread < 5, f"-> ms late, by program length: {_late}")

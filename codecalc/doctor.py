@@ -219,7 +219,7 @@ def _passed_over(candidate: Path) -> tuple[bool, str | None]:
     if stat.S_ISREG(mode):
         return True, None
     # A folder that shares the runtime's name is not the runtime, as in a shell.
-    if stat.S_ISDIR(mode) or not os.access(candidate, os.X_OK):
+    if stat.S_ISDIR(mode):
         return False, None
     kind = "a named pipe" if stat.S_ISFIFO(mode) else "not a regular file"
     return True, f"{_NOT_A_FILE}: {_shown(candidate)} is {kind}"
@@ -229,7 +229,6 @@ def _runtime_status(cmd: str) -> tuple[str, str | None, str | None]:
     """`(status, resolved_path, detail)` from resolution alone — no execution."""
     if not cmd:
         return "supported", None, None
-    runtime_path = registry.runtime_path()
     path = registry.which(cmd)
     if path is not None:
         return "installed", path, None
@@ -248,9 +247,7 @@ def _runtime_status(cmd: str) -> tuple[str, str | None, str | None]:
     # So the fallback scan is a SECOND pass, deliberately after which(): which()
     # handles PATHEXT on Windows and this does not, and getting that wrong would
     # trade a rare state for a common platform.
-    for directory in runtime_path.split(os.pathsep):
-        if not Path(directory).is_absolute():
-            continue
+    for directory in registry.search_folders():
         candidate = Path(directory) / cmd
         broken, detail = _passed_over(candidate)
         if broken:

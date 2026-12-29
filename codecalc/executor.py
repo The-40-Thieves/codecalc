@@ -208,7 +208,7 @@ def _env(pythonpath: str | None = None, extra: dict[str, str] | None = None) -> 
         env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_ALLOWLIST_NT}
     else:
         env = {k: v for k, v in os.environ.items() if k in _ENV_ALLOWLIST}
-    env["PATH"] = registry.runtime_path()
+    env["PATH"] = registry.search_path()
     env["PYTHONUNBUFFERED"] = "1"
     # Force UTF-8 stdio on Python subprocesses (Windows console code pages
     # otherwise crash on non-ASCII writes via UnicodeEncodeError; THE-1012).
@@ -1378,7 +1378,7 @@ def _reset_run_scratch_dir(workdir: str) -> Path:
 
 def _resolve_argv0(cmd: str) -> str | None:
     """Resolve `cmd` against the SANDBOX's own PATH convention
-    (`registry.runtime_path()`) rather than leaving it to the OS loader.
+    (`registry.search_path()`) rather than leaving it to the OS loader.
 
     `subprocess.Popen` raising `FileNotFoundError` when `cmd` is not on
     `env["PATH"]` gives the same answer for free on POSIX — but not on
@@ -1388,7 +1388,7 @@ def _resolve_argv0(cmd: str) -> str | None:
     path avoids all of these variations." (docs.python.org/3/library/
     subprocess.html, Popen constructor; verified against the current
     documentation before writing this, not from memory.) `env["PATH"]` —
-    set from `registry.runtime_path()` in `_env()` below — is therefore
+    set from `registry.search_path()` in `_env()` below — is therefore
     INERT for RESOLUTION purposes on Windows, even though it correctly
     becomes the child's own PATH once the process has actually started.
 
@@ -1842,6 +1842,114 @@ def no_net_kernel_enforcement_available() -> bool:
         return _NO_NET_KERNEL_ENFORCEMENT
 
 
+def _name_the_failure(result: dict) -> None:
+    """Give a native result that says nothing was started its `error`, for a
+    binary older than this package. Both native paths use it.
+    """
+    # A spawn failure (a missing/uninstalled runtime or compiler)
+    # populated `stderr` on this backend and never an `error`
+    # key, so `errors.ensure_code` — which classifies a failing
+    # result by matching TEXT IN `error`, never `stderr` — had
+    # nothing to match and the result came back `internal`
+    # instead of `runtime_unavailable`. The pure-Python fallback
+    # never had this gap: `_runtime_unavailable_result` always
+    # set `error` for the identical failure.
+    #
+    # A binary built after this fix sets `error` itself (see
+    # `spawn_error` on `executor/src/main.rs`'s `StepResult`), so
+    # this is a FALLBACK for one built before it — reached only
+    # when the binary answered but left `error` unset.
+    #
+    # GATED ON `exit_code == -2` AND `"spawn_error" not in
+    # result` — NOT on stderr text, and, since `exit_code_json`
+    # in main.rs started emitting `-N` (the POSIX signal number)
+    # for a process killed by a signal, NOT on `exit_code == -2`
+    # alone either: SIGINT is signal 2, so a program killed by
+    # SIGINT (`raise(SIGINT)` in C, `os.kill(os.getpid(),
+    # signal.SIGINT)` under the default handler in python) now
+    # legitimately reports `exit_code: -2` too — reproduced by
+    # cross-vendor review, which is exactly the "no process that
+    # actually ran and exited can produce it" invariant this
+    # comment used to state, now false. `-2` is no longer a safe
+    # sentinel on its own.
+    #
+    # `spawn_error` (a THIRD, always-present JSON key on every
+    # binary built after this fix — `null` when nothing spawned
+    # wrong, the message otherwise; see `exit_code_json`'s
+    # sibling in main.rs) is what restores an unambiguous
+    # signal: its ABSENCE is what proves the answering binary
+    # predates this fix and never emits it at all, which is the
+    # only case `exit_code == -2` was ever a safe sentinel for.
+    # A binary built after this fix carries the key on EVERY
+    # result (`null` far more often than not), so this branch
+    # can never fire against one, regardless of what `exit_code`
+    # says — a SIGINT-killed run on a new binary has `exit_code:
+    # -2` AND `spawn_error: null` (verified by test), so the key
+    # being PRESENT at all is what disqualifies it here, not its
+    # value.
+    #
+    # A first draft (before this) matched any `stderr` starting
+    # with "runtime unavailable", and a program that RAN,
+    # printed "Runtime unavailable: my custom database is down"
+    # to its OWN stderr and exited 7 came back classified
+    # `runtime_unavailable` with the install remedy — the
+    # program's own message overwriting `error` and a genuine
+    # exit status silently reclassified as a Rust internal
+    # detail. `error`/`phase` unset is the same "answered but
+    # pre-fix" shape check as before, now secondary to the two
+    # gates above rather than load-bearing on their own.
+    #
+    # `spawn_error` is popped below regardless of which branch
+    # fires: it is a wire-level marker between this function and
+    # the Rust binary, never part of the published envelope —
+    # the fallback backend has no such key, so leaving it in
+    # would break `scripts/check_parity.py`'s "both backends
+    # return the same keys" gate and would need a schema entry
+    # it does not deserve.
+    #
+    # One failure needs a second test: a binary from between the two fixes does
+    # carry the key, as null, when it could not create its own I/O files. The
+    # byte counts are what a program killed by SIGINT always has and a run that
+    # never started never does.
+    stderr_text = str(result.get("stderr") or "")
+    io_failed = (stderr_text.startswith("cannot create I/O files")
+                 and result.get("stdout_bytes") is None
+                 and result.get("stderr_bytes") is None)
+    if (result.get("ok") is False and not result.get("error")
+            and "phase" in result
+            and result.get("exit_code") == -2
+            and ("spawn_error" not in result or io_failed)):
+        # `exit_code == -2` ALONE already proved this is a spawn
+        # failure — see the block comment above — so `error` is
+        # set from `stderr` unconditionally whenever it has
+        # content (the binary's own worded explanation; every
+        # binary since #280 has one) and a synthesized fallback
+        # only for a binary old enough to have neither (pre-#280,
+        # a bare, wordless spawn failure). The `"runtime
+        # unavailable"`/`"spawn failed"` wording this docstring
+        # used to GATE on is a fact about which binary answered,
+        # not a condition this branch still needs: it holds for
+        # every binary built after main.rs first reported a
+        # spawn failure at all, and stopped being load-bearing
+        # the moment `exit_code == -2` became the real gate.
+        if io_failed:
+            result["error"] = _RUNNER_IO_ERROR.format(phase=result["phase"])
+        else:
+            result["error"] = stderr_text or (
+                f"runtime unavailable for the {result['phase']} phase")
+        # The Rust-internal spawn sentinel carries no meaning to
+        # a caller, who has no way to know it is not a real exit
+        # status. This backend's own payload no longer uses it
+        # (see `spawn_error`'s comment), but a binary built
+        # before that fix still does; normalize it here too, so
+        # the documented convention (`null` — see
+        # docs/contract/README.md) holds regardless of which
+        # binary answered.
+        result["exit_code"] = None
+    # Never part of the published envelope: see above.
+    result.pop("spawn_error", None)
+
+
 def refuse_unencodable(code: str, stdin: str) -> dict | None:
     """The refusal for text that no program can be given, or None.
 
@@ -1936,100 +2044,7 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                 # older build that never reported the field at all — a caller
                 # could not tell "rust, unreported" from "rust, not present".
                 result["backend"] = "rust"
-                # A spawn failure (a missing/uninstalled runtime or compiler)
-                # populated `stderr` on this backend and never an `error`
-                # key, so `errors.ensure_code` — which classifies a failing
-                # result by matching TEXT IN `error`, never `stderr` — had
-                # nothing to match and the result came back `internal`
-                # instead of `runtime_unavailable`. The pure-Python fallback
-                # never had this gap: `_runtime_unavailable_result` always
-                # set `error` for the identical failure.
-                #
-                # A binary built after this fix sets `error` itself (see
-                # `spawn_error` on `executor/src/main.rs`'s `StepResult`), so
-                # this is a FALLBACK for one built before it — reached only
-                # when the binary answered but left `error` unset.
-                #
-                # GATED ON `exit_code == -2` AND `"spawn_error" not in
-                # result` — NOT on stderr text, and, since `exit_code_json`
-                # in main.rs started emitting `-N` (the POSIX signal number)
-                # for a process killed by a signal, NOT on `exit_code == -2`
-                # alone either: SIGINT is signal 2, so a program killed by
-                # SIGINT (`raise(SIGINT)` in C, `os.kill(os.getpid(),
-                # signal.SIGINT)` under the default handler in python) now
-                # legitimately reports `exit_code: -2` too — reproduced by
-                # cross-vendor review, which is exactly the "no process that
-                # actually ran and exited can produce it" invariant this
-                # comment used to state, now false. `-2` is no longer a safe
-                # sentinel on its own.
-                #
-                # `spawn_error` (a THIRD, always-present JSON key on every
-                # binary built after this fix — `null` when nothing spawned
-                # wrong, the message otherwise; see `exit_code_json`'s
-                # sibling in main.rs) is what restores an unambiguous
-                # signal: its ABSENCE is what proves the answering binary
-                # predates this fix and never emits it at all, which is the
-                # only case `exit_code == -2` was ever a safe sentinel for.
-                # A binary built after this fix carries the key on EVERY
-                # result (`null` far more often than not), so this branch
-                # can never fire against one, regardless of what `exit_code`
-                # says — a SIGINT-killed run on a new binary has `exit_code:
-                # -2` AND `spawn_error: null` (verified by test), so the key
-                # being PRESENT at all is what disqualifies it here, not its
-                # value.
-                #
-                # A first draft (before this) matched any `stderr` starting
-                # with "runtime unavailable", and a program that RAN,
-                # printed "Runtime unavailable: my custom database is down"
-                # to its OWN stderr and exited 7 came back classified
-                # `runtime_unavailable` with the install remedy — the
-                # program's own message overwriting `error` and a genuine
-                # exit status silently reclassified as a Rust internal
-                # detail. `error`/`phase` unset is the same "answered but
-                # pre-fix" shape check as before, now secondary to the two
-                # gates above rather than load-bearing on their own.
-                #
-                # `spawn_error` is popped below regardless of which branch
-                # fires: it is a wire-level marker between this function and
-                # the Rust binary, never part of the published envelope —
-                # the fallback backend has no such key, so leaving it in
-                # would break `scripts/check_parity.py`'s "both backends
-                # return the same keys" gate and would need a schema entry
-                # it does not deserve.
-                if (result.get("ok") is False and not result.get("error")
-                        and "phase" in result
-                        and result.get("exit_code") == -2
-                        and "spawn_error" not in result):
-                    # `exit_code == -2` ALONE already proved this is a spawn
-                    # failure — see the block comment above — so `error` is
-                    # set from `stderr` unconditionally whenever it has
-                    # content (the binary's own worded explanation; every
-                    # binary since #280 has one) and a synthesized fallback
-                    # only for a binary old enough to have neither (pre-#280,
-                    # a bare, wordless spawn failure). The `"runtime
-                    # unavailable"`/`"spawn failed"` wording this docstring
-                    # used to GATE on is a fact about which binary answered,
-                    # not a condition this branch still needs: it holds for
-                    # every binary built after main.rs first reported a
-                    # spawn failure at all, and stopped being load-bearing
-                    # the moment `exit_code == -2` became the real gate.
-                    stderr_text = str(result.get("stderr") or "")
-                    # One other failure used the same sentinel: the binary not
-                    # being able to create its own I/O files.
-                    if stderr_text.startswith("cannot create I/O files"):
-                        result["error"] = _RUNNER_IO_ERROR.format(phase=result["phase"])
-                    else:
-                        result["error"] = stderr_text or (
-                            f"runtime unavailable for the {result['phase']} phase")
-                    # The Rust-internal spawn sentinel carries no meaning to
-                    # a caller, who has no way to know it is not a real exit
-                    # status. This backend's own payload no longer uses it
-                    # (see `spawn_error`'s comment), but a binary built
-                    # before that fix still does; normalize it here too, so
-                    # the documented convention (`null` — see
-                    # docs/contract/README.md) holds regardless of which
-                    # binary answered.
-                    result["exit_code"] = None
+                _name_the_failure(result)
                 # `no_net` disclosure keys off the Rust binary's own verdict.
                 # The binary emits `no_net_best_effort_shim` when only
                 # the bypassable LD_PRELOAD/dyld symbol shim held (macOS, or a
@@ -2049,12 +2064,6 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                         unenforced[:] = [u for u in unenforced
                                          if u != "no_net_best_effort_shim"]
                         unenforced.append(_NO_NET_BEST_EFFORT)
-                # Wire-level marker between this function and the Rust
-                # binary only — see the block comment above the `-2` gate
-                # for why it exists. Never part of the published envelope:
-                # popped unconditionally (a no-op on an old binary, which
-                # never set it), whether or not the compat branch fired.
-                result.pop("spawn_error", None)
                 return _ensure_strict_profile_disclosure(result)
             return {"ok": False, "error": f"executor produced invalid output: {err[:200]!r}"}
         except Exception as exc:
@@ -2194,11 +2203,7 @@ async def execute_stream(spec, on_progress=None) -> dict:
         result["streamed_partial"] = partial
         result["streamed"] = True
         result["backend"] = "rust"
-        # Same wire-level marker `_execute_uncontracted` pops: this path
-        # reads the binary's JSON directly rather than through it, and
-        # was the one tool surface (`execute_code_stream`) still handing
-        # the key to a caller. Never part of the published envelope.
-        result.pop("spawn_error", None)
+        _name_the_failure(result)
         return contract.stamp(_ensure_strict_profile_disclosure(result))
     except Exception as exc:
         return contract.stamp({"ok": False, "error": f"stream failed: {exc}"})
