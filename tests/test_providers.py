@@ -88,7 +88,10 @@ def test_local_provider_network_control_reflects_kernel_enforcement() -> None:
 
 def test_local_provider_preserves_the_execution_result_contract() -> None:
     provider = providers.LocalExecutionProvider()
-    spec = providers.ComputationSpec(language="python3", code='print("provider")')
+    # The first python3 start of the CI job. On a cold hosted Windows runner it
+    # has outlasted the 10s default (2026-12-28: this step printed 14s after it
+    # began, against 4s in the median of 395 runs), and speed is not under test.
+    spec = providers.ComputationSpec(language="python3", code='print("provider")', timeout=60)
 
     result = provider.execute(spec)
 
@@ -96,7 +99,8 @@ def test_local_provider_preserves_the_execution_result_contract() -> None:
     check("local provider executes successfully", ran)
     if not ran:  # say why: this once failed on a CI runner and left no reason
         print("  ", {k: result.get(k) for k in (
-            "verdict", "phase", "exit_code", "timed_out", "duration_ms", "error", "stderr")})
+            "backend", "verdict", "phase", "exit_code", "timed_out", "duration_ms", "error",
+            "stderr", "stdout", "stdout_bytes", "output_error")})
     check("local provider preserves stdout", result["stdout"].strip() == "provider")
     check("local provider preserves the result contract version",
           result["contract_version"] == contract.CONTRACT_VERSION)
