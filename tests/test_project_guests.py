@@ -666,7 +666,7 @@ def late_runs(p: Project) -> None:
 def every_column_is_decided(p: Project) -> None:
     """A table or column that nobody thought about must fail here."""
     withheld = {
-        "units": {"case_set_hash", "unexercised"}, "runs": {"case_set_hash", "built_on"}, "members": {"db_role"},
+        "units": {"case_set_hash", "unexercised"}, "runs": {"case_set_hash", "built_on", "reopening"}, "members": {"db_role"},
         "schema_migrations": {"applied_at", "applied_by"}, "case_set_key": {"only_row", "key"},
         "hidden_cases": {"id", "unit_id", "input", "expected", "origin", "hash", "created_at"},
         "full_run_mismatches": {"run_id", "first_mismatch", "created_at"},

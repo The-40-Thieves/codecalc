@@ -138,7 +138,17 @@ def units(label: str, url: str) -> None:
               and record.add_job(tx, w.unit, "go") != w.job)
         check(f"{label}: a job for no unit is NotFound",
               raised(errors.NotFound, record.add_job, tx, uuid.uuid4(), "go") is not None)
+    # A caller that catches the error and commits all the same.
     with w.db.transaction() as tx:
+        was = tx.row("select * from codecalc.units where id = %s", w.unit)
+        calls = tx.rows("select depends_on from codecalc.unit_dependencies where unit_id = %s", w.unit)
+        said = [raised(errors.NotFound, w.put, tx, depends_on=[uuid.uuid4()], **new) is not None
+                for new in ({"source_hash": record.source_hash("other")}, {"name": "never"})]
+    with w.db.transaction() as tx:
+        check(f"{label}: ...and then nothing of the unit was written", said == [True, True]
+              and tx.row("select * from codecalc.units where id = %s", w.unit) == was
+              and tx.rows("select depends_on from codecalc.unit_dependencies where unit_id = %s", w.unit) == calls
+              and tx.value("select count(*) from codecalc.units where name = 'never'") == 0)
         end = tx.now() + dt.timedelta(hours=72)
         second = record.create_project(tx, name="anonymous", source_language="python3", tries_per_job=3,
                                        cost_cap_usd=decimal.Decimal("9.50"), host="neon_anonymous", expires_at=end)
@@ -149,6 +159,12 @@ def units(label: str, url: str) -> None:
         size, other = record.size(tx, w.project), record.size(tx, second)
         check(f"{label}: size() counts this project's rows only", size.tables["cases"] > 100 and size.tables["runs"] == 0
               and other.tables["cases"] == 0 and other.tables["projects"] > 0, f"-> {size}")
+        tables = {row["relname"] for row in tx.rows(
+            "select relname from pg_class where relnamespace = 'codecalc'::regnamespace and relkind in ('r', 'p')")}
+        # These two belong to the whole database, whatever projects it holds.
+        check(f"{label}: ...of every table there is", tables - size.tables.keys() == {"schema_migrations", "case_set_key"}
+              and size.tables.keys() <= tables and size.tables.get("shown_inputs", 0) > 0 and size.tables.get("held_inputs", 0) > 0
+              and other.tables.get("shown_inputs") == 0, tables ^ size.tables.keys())
         check(f"{label}: ...the whole database, and the limit of an anonymous one", size.database_bytes > 5_000_000
               and size.limit_bytes is None and other.limit_bytes == 100_000_000)
 

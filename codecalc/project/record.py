@@ -160,6 +160,10 @@ def put_unit(tx: Tx, project_id: UUID, *, name: str, params: Iterable[str], retu
         # Before the unit's own jobs, which a changed source locks: whatever ends
         # the match of a called job locks from there upwards, too.
         tx.execute("select 1 from codecalc.jobs where unit_id = any(%s::uuid[]) order by id for share", wanted)
+        # Before anything is written: the caller may catch this and commit.
+        if tx.value("select count(*) from codecalc.units where project_id = %s and id = any(%s::uuid[])",
+                    project_id, wanted) != len(wanted):
+            raise NotFound(f"{name} depends on a unit that this project does not have")
     unit_id = tx.value(
         "insert into codecalc.units as u (project_id, name, params, returns, float_rule, file_path, git_commit, "
         "source_hash, position) values (%s, %s, %s::jsonb, %s, %s::jsonb, %s, %s, %s, %s) "
@@ -170,10 +174,6 @@ def put_unit(tx: Tx, project_id: UUID, *, name: str, params: Iterable[str], retu
         "unexercised = case when u.source_hash = excluded.source_hash then u.unexercised end returning id",
         project_id, name, to_json(list(params)), returns, to_json(asdict(float_rule)), file_path, git_commit,
         source_hash, position)
-    known = tx.value("select count(*) from codecalc.units where project_id = %s and id = any(%s::uuid[])",
-                     project_id, wanted)
-    if known != len(wanted):
-        raise NotFound(f"{name} depends on a unit that this project does not have")
     tx.execute("delete from codecalc.unit_dependencies where unit_id = %s and depends_on <> all(%s::uuid[])",
                unit_id, wanted)
     tx.execute("insert into codecalc.unit_dependencies (unit_id, depends_on) select %s::uuid, unnest(%s::uuid[]) "
@@ -303,7 +303,8 @@ def add_job(tx: Tx, unit_id: UUID, language: str) -> UUID:
     return tx.value("select id from codecalc.jobs where unit_id = %s and language = %s", unit_id, language)
 
 
-#: Which rows of each table are a project's. %s is the project.
+#: Which rows of each table are a project's. %s is the project. Every table is here
+#: but schema_migrations and case_set_key, which are the whole database's.
 _ROWS = {
     "projects": "id = %s",
     "members": "project_id = %s",
@@ -311,6 +312,8 @@ _ROWS = {
     "unit_dependencies": "unit_id in (select id from codecalc.units where project_id = %s)",
     "cases": "unit_id in (select id from codecalc.units where project_id = %s)",
     "hidden_cases": "unit_id in (select id from codecalc.units where project_id = %s)",
+    "shown_inputs": "unit_id in (select id from codecalc.units where project_id = %s)",
+    "held_inputs": "unit_id in (select id from codecalc.units where project_id = %s)",
     "jobs": "project_id = %s",
     "attempts": "job_id in (select id from codecalc.jobs where project_id = %s)",
     "runs": "attempt_id in (select a.id from codecalc.attempts a join codecalc.jobs j on j.id = a.job_id "

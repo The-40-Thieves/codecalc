@@ -183,6 +183,8 @@ class Check:
     code_hash: str
     #: Goes into the run as it is. See Run.built_on.
     built_on: str
+    #: How often the job had been reopened. Goes back with the run, as it is.
+    reopening: int
 
 
 @dataclass(frozen=True)
@@ -194,8 +196,8 @@ class CheckResult:
     waits        passed, but something this function calls is not matched yet. The
                  job still waits for a check, which has to be made again then.
     judge_again  the source, the cases, the rules or a port that it is built on
-                 changed since the run. The job still waits for a check: take it
-                 from `next_check` again.
+                 changed since the run, or the job was reopened. It still waits for
+                 a check: take it from `next_check` again.
     too_late     another check was first and this one does not contradict it, or
                  the job moved on. The run is stored; the job was not touched.
     """
@@ -558,12 +560,13 @@ def next_check(tx: Tx, member_id: UUID) -> Check | None:
         row = _waiting(tx, member_id, loops) if loops else None
     return None if row is None else Check(
         job_id=row["id"], unit_id=row["unit_id"], language=row["language"], attempt_id=row["attempt_id"],
-        file_path=row["file_path"], git_commit=row["git_commit"], code_hash=row["code_hash"], built_on=row["built_on"])
+        file_path=row["file_path"], git_commit=row["git_commit"], code_hash=row["code_hash"], built_on=row["built_on"],
+        reopening=row["reopenings"])
 
 
 def _waiting(tx: Tx, member_id: UUID, ignored: set[tuple[str, str]]) -> Row | None:
     return tx.row(
-        "select j.id, j.unit_id, j.language, a.id as attempt_id, a.file_path, a.git_commit, a.code_hash, "
+        "select j.id, j.unit_id, j.language, j.reopenings, a.id as attempt_id, a.file_path, a.git_commit, a.code_hash, "
         "codecalc.ports_below(j.unit_id, j.language) as built_on "
         "from codecalc.members m join codecalc.jobs j on j.project_id = m.project_id "
         "join lateral (select * from codecalc.attempts where job_id = j.id and try_number is not null "
@@ -578,11 +581,13 @@ def _waiting(tx: Tx, member_id: UUID, ignored: set[tuple[str, str]]) -> Row | No
         "order by random() limit 1", member_id, *_columns(ignored))
 
 
-def submit_check(tx: Tx, member_id: UUID, job_id: UUID, attempt_id: UUID, code_hash: str, run: Run) -> CheckResult:
+def submit_check(tx: Tx, member_id: UUID, job_id: UUID, attempt_id: UUID, code_hash: str, run: Run, *,
+                 reopening: int) -> CheckResult:
     """Store an owner's full run of an attempt that is already saved, and settle
     the job. Not a new try: the attempt was one. Safe to send again. `code_hash`
     is that of the code that was run, worked out from the file and not copied from
-    the Check: ValueError if it is not the attempt's. Texts as in `submit`.
+    the Check: ValueError if it is not the attempt's. `reopening` is copied from
+    the Check. Texts as in `submit`.
 
     An inconclusive run gives a waiting job back too, as in `submit`: the port did
     not pass. But it contradicts nothing. A passed and a failed run of the same code
@@ -591,7 +596,11 @@ def submit_check(tx: Tx, member_id: UUID, job_id: UUID, attempt_id: UUID, code_h
     between: then it `differs`, and the record takes back what was built on it
     (take_back_callers in migration 0001). Not while somebody works on the job.
 
-    A failed run of the code that is matched takes the match away in any case."""
+    A failed run of the code that is matched takes the match away in any case.
+
+    A CHECK FROM BEFORE A REOPENING is stored and does not settle the job. If that
+    reopening forgot the earlier runs, it forgets this one, too. If it did not, a
+    pass and a failure still contradict each other, whichever side they are from."""
     _short(None, run)
     member = _owner(tx, member_id)
     if run.scope != "full":
@@ -600,6 +609,8 @@ def submit_check(tx: Tx, member_id: UUID, job_id: UUID, attempt_id: UUID, code_h
     project, unit, job = _lock(tx, member, job_id, hold_still=True)
     latest = tx.row("select id, claim_number, code_hash from codecalc.attempts where job_id = %s and try_number is not null "
                     "order by try_number desc limit 1", job_id)
+    if not 0 <= reopening <= job["reopenings"]:
+        raise ValueError(f"job {job_id} was reopened {job['reopenings']} times, so no check has the number {reopening}")
     saved = tx.row("select attempt_id, verdict from codecalc.runs where id = %s", run.id)
     if saved is not None and saved["attempt_id"] != attempt_id:
         raise ValueError(f"run id {run.id} is already used for something else")
@@ -623,8 +634,8 @@ def submit_check(tx: Tx, member_id: UUID, job_id: UUID, attempt_id: UUID, code_h
     if current:
         _whole(tx, job["unit_id"], run)
     _, run, times = _withhold(tx, member, job["unit_id"], None, run)
-    _save_run(tx, attempt_id, member_id, run)
-    if not current:
+    _save_run(tx, attempt_id, member_id, run, reopening)
+    if not current or reopening < job["runs_forgotten_before"]:
         return CheckResult("judge_again" if waiting else "too_late", job["status"])
     untouched = is_latest and latest["claim_number"] == job["claim_number"] and job["status"] not in ("claimed", "stale")
     if untouched and (said := _disagree(tx, job_id, code_hash, run)):
@@ -635,6 +646,8 @@ def submit_check(tx: Tx, member_id: UUID, job_id: UUID, attempt_id: UUID, code_h
     # above. If one is left all the same, this failure is no less real.
     if untouched and job["status"] == "matched" and run.verdict == "failed":
         waiting = True
+    elif reopening != job["reopenings"]:
+        return CheckResult("judge_again" if waiting else "too_late", job["status"])
     if not waiting:
         return CheckResult("too_late", job["status"])
     if run.verdict == "passed" and tx.value("select codecalc.waits_for(%s)", job_id) is not None:
@@ -677,7 +690,8 @@ def _disagree(tx: Tx, job_id: UUID, code_hash: str, run: Run) -> str | None:
         "where j.id = %s and a.code_hash = %s and r.scope = 'full' and r.verdict in ('passed', 'failed') "
         # One that ran with other ports below shows that, and not that two systems disagree.
         "and r.built_on = %s and r.source_hash = %s and r.case_set_hash = %s and r.float_rule = %s::jsonb "
-        "and r.rules_version = %s and r.created_at > coalesce(j.reopened_at, '-infinity') "
+        "and r.rules_version = %s and case when r.reopening is null then r.created_at > coalesce(j.reopened_at, '-infinity') "
+        "                         else r.reopening >= j.runs_forgotten_before end "
         # As in `_whole`, for one that was stored while it was not current.
         "and r.trap_caught and (r.verdict = 'passed' or r.cases_mismatched > 0) group by r.verdict",
         job_id, code_hash, run.built_on, run.source_hash, run.case_set_hash, to_json(run.float_rule), run.rules_version)}
@@ -709,10 +723,12 @@ def reopen(tx: Tx, member_id: UUID, job_id: UUID, tries: int | None = None, *,
             "select count(*) filter (where why = 'held') = 0 and count(*) filter (where why in ('claims', 'tries')) > 0 "
             "from codecalc.jobs j cross join lateral codecalc.not_free(j, false) where j.id = %s", job_id):
         return False
+    forget = forget_failures or job["status"] == "differs"
     tx.execute("update codecalc.jobs set status = 'open', holder = null, lease_until = null, tries_used = %s, empty_claims = 0, "
                "needs_person_reason = null, updated_at = now(), "
-               "reopened_at = case when %s then clock_timestamp() else reopened_at end where id = %s",
-               allowed - tries, forget_failures or job["status"] == "differs", job_id)
+               "reopenings = reopenings + 1, reopened_at = case when %s then clock_timestamp() else reopened_at end, "
+               "runs_forgotten_before = case when %s then reopenings + 1 else runs_forgotten_before end where id = %s",
+               allowed - tries, forget, forget, job_id)
     # A person has looked. Below the limit it goes on: that was not why.
     tx.execute("update codecalc.withheld_texts set times = 0 where unit_id = %s and times >= %s",
                job["unit_id"], MAX_WITHHELD)
@@ -750,7 +766,8 @@ def _lock(tx: Tx, member: Row, job_id: UUID, *, hold_still: bool) -> tuple[Row, 
     if hold_still:
         tx.execute("select 1 from codecalc.projects where id = %s for no key update", place["project_id"])
         tx.execute("select 1 from codecalc.units where id = %s for share", place["unit_id"])
-    job = tx.row("select id, unit_id, language, status, holder, claim_number, lease_until, tries_used from codecalc.jobs "
+    job = tx.row("select id, unit_id, language, status, holder, claim_number, lease_until, tries_used, "
+                 "reopenings, runs_forgotten_before from codecalc.jobs "
                  "where id = %s for update", job_id)
     # After the wait for the job, or a change during it would not be seen.
     project = tx.row("select tries_per_job, rules_version from codecalc.projects where id = %s", place["project_id"])
@@ -991,21 +1008,27 @@ def _save(tx: Tx, member: Row, job: Row, member_id: UUID, claim_number: int, att
         "file_path, git_commit, code_hash, tokens, cost_usd) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         attempt.id, job["id"], member_id, claim_number, try_number, outcome, attempt.route, attempt.model, attempt.file_path,
         attempt.git_commit, attempt.code_hash, attempt.tokens, attempt.cost_usd)
-    _save_run(tx, attempt.id, member_id, run)
+    _save_run(tx, attempt.id, member_id, run, job["reopenings"])
     return times
 
 
-def _save_run(tx: Tx, attempt_id: UUID, member_id: UUID, run: Run) -> None:
+def _save_run(tx: Tx, attempt_id: UUID, member_id: UUID, run: Run, reopening: int) -> None:
+    """`reopening` is of a full run only."""
     # Guests may read `runs`, and a full run may have failed on a hidden case.
     detail, full = run.first_mismatch, run.scope == "full"
-    tx.execute(
-        "insert into codecalc.runs (id, attempt_id, member_id, scope, verdict, system, language_version, "
-        "codecalc_version, source_hash, case_set_hash, float_rule, rules_version, built_on, cases_total, "
-        "cases_matched, cases_mismatched, output_cut, trap_caught, first_mismatch, finished_at) "
-        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)",
-        run.id, attempt_id, member_id, run.scope, run.verdict, run.system, run.language_version,
-        run.codecalc_version, run.source_hash, run.case_set_hash, to_json(run.float_rule), run.rules_version,
-        run.built_on, run.cases_total, run.cases_matched, run.cases_mismatched, run.output_cut, run.trap_caught,
-        None if detail is None or full else to_json(detail), run.finished_at)
+    values = {
+        "id": run.id, "attempt_id": attempt_id, "member_id": member_id, "scope": run.scope, "verdict": run.verdict,
+        "system": run.system, "language_version": run.language_version, "codecalc_version": run.codecalc_version,
+        "source_hash": run.source_hash, "case_set_hash": run.case_set_hash, "float_rule": to_json(run.float_rule),
+        "rules_version": run.rules_version, "built_on": run.built_on, "cases_total": run.cases_total,
+        "cases_matched": run.cases_matched, "cases_mismatched": run.cases_mismatched, "output_cut": run.output_cut,
+        "trap_caught": run.trap_caught, "first_mismatch": None if detail is None or full else to_json(detail),
+        "finished_at": run.finished_at}
+    if full:
+        # Not for a visible one: a guest whose login was made before this column
+        # came may not even name it.
+        values["reopening"] = reopening
+    marks = ", ".join("%s::jsonb" if name in ("float_rule", "first_mismatch") else "%s" for name in values)
+    tx.execute(f"insert into codecalc.runs ({', '.join(values)}) values ({marks})", *values.values())  # noqa: S608
     if full and detail is not None:
         record.put_full_mismatch(tx, run.id, detail)

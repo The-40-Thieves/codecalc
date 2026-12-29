@@ -710,7 +710,7 @@ def _send_one(db: Database, project_id: UUID, seq: int, result: Result, sent: Se
             if exc.for_a_lock:
                 raise _Busy(exc) from None
             raise
-        return Answer(submission, submission.outcome == "claim_lost" and _claimable(tx, result.job_id)), host
+        return Answer(submission, submission.outcome == "claim_lost" and _claimable(tx, result.member_id, result.job_id)), host
 
     try:
         answer, host = _run_to_an_answer(db, work)
@@ -746,10 +746,11 @@ def _run_to_an_answer(db: Database, work: Callable[[Tx], Any]) -> Any:
     raise AssertionError("unreachable")
 
 
-def _claimable(tx: Tx, job_id: UUID) -> bool:
-    """Whether the job can be handed out, as `claims.claim` sees it."""
-    return bool(tx.value("select not exists (select 1 from codecalc.not_free(j, true)) from codecalc.jobs j "
-                         "where j.id = %s", job_id))
+def _claimable(tx: Tx, member_id: UUID, job_id: UUID) -> bool:
+    """Whether the job can be handed out to this member, as `claims.claim` sees it."""
+    return bool(tx.value("select m.languages ? j.language and not exists (select 1 from codecalc.not_free(j, true)) "
+                         "from codecalc.jobs j join codecalc.members m on m.project_id = j.project_id "
+                         "where j.id = %s and m.id = %s", job_id, member_id))
 
 
 def _id_is_used(db: Database, result: Result) -> bool:
