@@ -17,6 +17,10 @@ same fakes to prove `errors.stamp_row`'s three outcomes deterministically —
 a real hidden-runtime/real-timeout version of the same three cases, on both
 execution backends, lives in tests/test_platform_contract.py instead, where
 the native executor is actually built.
+
+The same fakes cover what compare_execution and benchmark say about the
+OUTPUT itself (THE-2205): languages or repeats that printed different things,
+and output that was cut at the cap.
 """
 
 from __future__ import annotations
@@ -328,6 +332,107 @@ check("...and no error/remedy of its own (compare_execution's error/code/"
       "remedy are reserved for request-level failures)",
       "error" not in perl_row and "remedy" not in perl_row, f"-> {perl_row}")
 
+
+# ── DIFFERING OUTPUT (THE-2205) ────────────────────────────────────────────
+# Python printing 45 and node printing 0 used to give `fastest: node`.
+def cut_result(stdout: str, duration_ms: float = 30) -> dict:
+    """A run whose stdout went over the cap, marked as the executor marks it."""
+    return {**ok_result(stdout + "\n...[truncated]", duration_ms), "output_truncated": True}
+
+
+def compare(**outputs: dict) -> dict:
+    tools.executor.execute, _ = make_fake({lang: [res] for lang, res in outputs.items()})
+    return tools.compare_execution(dict.fromkeys(outputs, "x"))
+
+
+r = compare(python3=ok_result("45\n", 33), node=ok_result("0\n", 20))
+check("differing outputs are reported", r.get("outputs_differ") is True, f"-> {r}")
+check("...and no language is called fastest", r["fastest"] is None, f"-> {r['fastest']}")
+check("...and the note says why, naming the languages compared",
+      "differs" in (r["fastest_note"] or "") and "node" in r["fastest_note"]
+      and "python3" in r["fastest_note"], f"-> {r['fastest_note']}")
+check("...and the timings stay",
+      [x["duration_ms"] for x in r["results"]] == [33, 20] and r["succeeded"] == 2)
+
+r = compare(python3=ok_result("45\n", 33), node=ok_result("45  \r\n", 20))
+check("line endings and trailing spaces are not a difference",
+      r.get("outputs_differ") is False and r["fastest"] == "node", f"-> {r}")
+
+r = compare(python3=ok_result("1\n2\n", 33), node=ok_result("2\n1\n", 20))
+check("the same lines in another order differ",
+      r.get("outputs_differ") is True and r["fastest"] is None, f"-> {r}")
+
+r = compare(python3=ok_result("45", 33), node=ok_result("", 20))
+check("a run that printed nothing beside one that printed cannot be fastest",
+      r.get("outputs_differ") is True and r["fastest"] is None, f"-> {r}")
+
+r = compare(python3=ok_result("45", 33), perl=fail_result("died"))
+check("a failed run's output is not compared",
+      r.get("outputs_differ") is False and r["fastest"] == "python3", f"-> {r}")
+
+r = compare(python3=ok_result("45", 33), node=ok_result("45", 20))
+check("output that was not cut says so",
+      r.get("output_truncated") == 0
+      and [x.get("output_truncated") for x in r["results"]] == [False, False], f"-> {r}")
+
+r = compare(python3=cut_result("aaaa"), node=cut_result("aaaa", 20))
+check("cut outputs are reported on the result and on each row",
+      r.get("output_truncated") == 2
+      and [x.get("output_truncated") for x in r["results"]] == [True, True], f"-> {r}")
+check("...and agreement on what was kept is not called agreement",
+      "outputs_differ" in r and r["outputs_differ"] is None, f"-> {r.get('outputs_differ')}")
+check("...and fastest, which nothing contradicts, is still named", r["fastest"] == "node")
+
+r = compare(python3=cut_result("aaaa"), node=cut_result("bbbb", 20))
+check("a difference inside what was kept is still a difference",
+      r.get("outputs_differ") is True and r["fastest"] is None, f"-> {r}")
+
+
+# ── benchmark: repeats that disagree, output that was cut (THE-2205) ───────
+def measured(*per_repeat: dict, repeats: int | None = None) -> dict:
+    """benchmark() where repeat i of every size returns per_repeat[i]."""
+    calls: dict[str, int] = {}
+
+    def fake(language, code, stdin="", timeout=15, **kw):
+        calls[stdin] = calls.get(stdin, 0) + 1
+        res = per_repeat[(calls[stdin] - 1) % len(per_repeat)]
+        # enough spread between sizes that benchmark does not rescale
+        return {**res, "duration_ms": float(int(stdin))}
+
+    tools.executor.execute = fake
+    return tools.benchmark("x", sizes="100,200,400", repeats=repeats or len(per_repeat))
+
+
+b = measured(ok_result("45", 1), ok_result("45", 1), ok_result("45", 1))
+check("agreeing repeats say so",
+      b.get("outputs_differ") is False and b.get("output_truncated") == 0
+      and all(x.get("outputs_differ") is False and x.get("output_truncated") is False
+              for x in b["runs"]), f"-> {b}")
+
+b = measured(ok_result("45", 1), ok_result("0", 1), ok_result("45", 1))
+check("repeats that disagree are reported",
+      b.get("outputs_differ") is True and [x.get("outputs_differ") for x in b["runs"]] == [True] * 3,
+      f"-> {b}")
+check("...and the measurement itself still answers", b["ok"] is True and "estimate" in b)
+
+# the preview in `stdout` is 200 characters; the comparison is of all of it
+b = measured(ok_result("a" * 300 + "1", 1), ok_result("a" * 300 + "2", 1))
+check("a difference past the shown part is found", b.get("outputs_differ") is True, f"-> {b}")
+
+b = measured(cut_result("aaaa"), cut_result("aaaa"))
+check("cut output is reported for benchmark",
+      b.get("output_truncated") == 3 and all(x.get("output_truncated") for x in b["runs"]),
+      f"-> {b}")
+check("...and cut repeats are not called the same",
+      "outputs_differ" in b and b["outputs_differ"] is None, f"-> {b.get('outputs_differ')}")
+
+# a repeat that was cut must be noticed even when the last one was not
+b = measured(cut_result("aaaa"), ok_result("aaaa", 1))
+check("output cut on any repeat is reported", b.get("output_truncated") == 3, f"-> {b}")
+
+b = measured(ok_result("45", 1), repeats=1)
+check("one run has nothing to disagree with",
+      b.get("outputs_differ") is False, f"-> {b.get('outputs_differ')}")
 
 print(f"\n=== {len(FAILS)} FAILURE(S) ===" if FAILS else "\n=== COLD-START RETRY / CLASSIFICATION OK ===")
 sys.exit(1 if FAILS else 0)

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/The-40-Thieves/codecalc/main/docs/contract/result-v1.schema.json",
   "title": "codecalc execution result",
-  "description": "The result contract for codecalc's execution tools, version 1.23.0. Generated from codecalc/contract.py by scripts/check_contract.py \u2014 edit the module, not this file.",
+  "description": "The result contract for codecalc's execution tools, version 1.24.0. Generated from codecalc/contract.py by scripts/check_contract.py \u2014 edit the module, not this file.",
   "type": "object",
   "required": [
     "ok",
@@ -1774,6 +1774,8 @@
         "results",
         "fastest",
         "fastest_note",
+        "outputs_differ",
+        "output_truncated",
         "discrepancies"
       ],
       "properties": {
@@ -1801,6 +1803,7 @@
               "exit_code",
               "duration_ms",
               "timed_out",
+              "output_truncated",
               "cold_retry"
             ],
             "properties": {
@@ -1833,6 +1836,10 @@
               },
               "timed_out": {
                 "type": "boolean"
+              },
+              "output_truncated": {
+                "type": "boolean",
+                "description": "This run's output went over the cap, so only its first part exists."
               },
               "cold_retry": {
                 "type": "boolean",
@@ -1899,7 +1906,7 @@
             "string",
             "null"
           ],
-          "description": "The language with the lowest duration_ms among rows that both succeeded and reported one; null when none did."
+          "description": "The language with the lowest duration_ms among rows that both succeeded and reported one; null when none did, and null when `outputs_differ` is true."
         },
         "fastest_note": {
           "type": [
@@ -1907,6 +1914,18 @@
             "null"
           ],
           "description": "Non-null exactly when `fastest` is null, naming why."
+        },
+        "outputs_differ": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether the rows that did not fail printed different stdout, compared as verify_translation compares it, order included. null when output was cut and what was kept shows no difference, which is not agreement. false when fewer than two rows did not fail."
+        },
+        "output_truncated": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many rows had output over the cap."
         },
         "discrepancies": {
           "type": "array",
