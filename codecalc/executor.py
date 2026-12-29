@@ -21,7 +21,6 @@ enforced.
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import json
 import math
@@ -355,7 +354,7 @@ def session_worker_limits():
     return _apply
 
 
-def _popen_group(argv: list[str] | str, **more) -> subprocess.Popen:
+def _popen_group(argv: list[str]) -> subprocess.Popen:
     """Spawn with the child at the head of its own process group/job.
 
     So a timeout can kill the child AND its descendants. Without this, killing
@@ -367,7 +366,32 @@ def _popen_group(argv: list[str] | str, **more) -> subprocess.Popen:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    return subprocess.Popen(argv, **kwargs, **more)
+    return subprocess.Popen(argv, **kwargs)
+
+
+def _flat(text: str) -> str:
+    """`text` with every Windows path in it written one way, as `pathlib` does:
+    one kind of slash, none doubled, and no `.` folder. `..` stays."""
+    text = text.replace("/", "\\")
+    while "\\\\" in text or "\\.\\" in text:
+        text = text.replace("\\\\", "\\").replace("\\.\\", "\\")
+    return text
+
+
+def _same_case(text: str) -> str:
+    """`text` for a comparison as Windows compares names: without regard to case,
+    character by character, so a position in it is the same one in `text`. A
+    character whose capital does not lead back to it stays as it is."""
+    return "".join(up if len(up := c.upper()) == 1 and up.lower() == c else c for c in text)
+
+
+def _without(text: str, folder: str) -> str:
+    """`text` with `folder` (as `_flat` writes it) taken out of every path in it."""
+    short = _flat(text)
+    while (at := _same_case(short).find(_same_case(folder))) >= 0:
+        short = short[:at] + short[at + len(folder):]
+        text = short
+    return text
 
 
 def batch_command(argv: list[str], shell: str, cwd: str | None = None) -> str:
@@ -378,17 +402,15 @@ def batch_command(argv: list[str], shell: str, cwd: str | None = None) -> str:
     (`-I<cwd>/..`), so the name of the work folder does not matter. The binary's
     side is `batch_command_tail` in platform/mod.rs, with the reason for each switch.
     """
-    # Compared with one kind of slash. That changes no length, so a position in
-    # `flat` is the same position in the word.
-    inside = cwd.replace("/", "\\").rstrip("\\") + "\\" if cwd else ""
-    if inside.startswith("\\\\"):
+    inside = _flat(cwd + "\\") if cwd else ""
+    if cwd and cwd.replace("/", "\\").startswith("\\\\"):
         # cmd.exe would go on in the Windows folder instead.
         raise OSError(errno.EINVAL, f"{argv[0]} is a batch file, and Windows cannot "
                                     f"start one in the network folder {cwd!r}")
     words = []
     for nr, word in enumerate(argv):
-        while nr and inside and (at := word.replace("/", "\\").find(inside)) >= 0:
-            word = word[:at] + word[at + len(inside):]
+        if nr and inside:
+            word = _without(word, inside)
         bad = registry.unsafe_for_batch(word)
         if bad:
             raise OSError(errno.EINVAL, f"{argv[0]} is a batch file, and Windows cannot "
@@ -416,22 +438,6 @@ def startable(argv: list[str], cwd: str, env: dict) -> dict:
     # COMSPEC: a batch file starts its own helpers through it (`for /f`).
     return {"args": batch_command(argv, shell, cwd), "executable": shell,
             "cwd": cwd, "env": {**env, "COMSPEC": shell}}
-
-
-@contextlib.contextmanager
-def empty_folder():
-    """A folder to ask a runtime for its version in. A runtime check does not look
-    in the current folder. Without a place to make one, a folder that no project
-    lives in."""
-    try:
-        folder = tempfile.mkdtemp(prefix="codecalc-probe-")
-    except OSError:
-        yield _system_folder() if IS_WINDOWS else "/"
-        return
-    try:
-        yield folder
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -1063,9 +1069,12 @@ STRICT_PROFILE_NOT_REQUESTED = "strict_profile_not_requested"
 
 def _strict_profile_requested() -> bool:
     """Whether a strict OS-level isolation profile is active locally."""
-    return IS_WINDOWS and os.environ.get("CODECALC_WIN_APPCONTAINER", "") in {
-        "1", "true", "True",
-    }
+    return IS_WINDOWS and _appcontainer_flag()
+
+
+def _appcontainer_flag() -> bool:
+    """The setting, read as the binary reads it: `1`, or `true` in any case."""
+    return os.environ.get("CODECALC_WIN_APPCONTAINER", "").lower() in {"1", "true"}
 
 
 def _ensure_strict_profile_disclosure(result: dict) -> dict:
