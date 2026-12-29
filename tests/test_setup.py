@@ -864,6 +864,86 @@ else:
             cwd.chmod(0o755)
 
 
+# ── --write onto a path that cannot be read or written refuses (THE-2135) ───
+def _setup_write(home: pathlib.Path, cwd: pathlib.Path) -> tuple[int | None, str]:
+    """`setup --client=claude-code --write`; (None, the exception) on a crash."""
+    buf = io.StringIO()
+    real_prefetch = prefetch.main
+    prefetch.main = lambda argv=None: 0
+    try:
+        code = setup.run_setup(client="claude-code", do_write=True, out=buf,
+                               home=home, cwd=cwd, platform="linux")
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    finally:
+        prefetch.main = real_prefetch
+    return code, buf.getvalue()
+
+
+def _check_refused(label: str, home: pathlib.Path, cwd: pathlib.Path) -> None:
+    code, out = _setup_write(home, cwd)
+    check(f"{label}: --write refuses with a message, not a traceback",
+          "refused to write" in out and "cannot read or write" in out,
+          f"-> {out[-300:]}")
+    check(f"{label}: ...and exits non-zero", code == 1, f"-> {code}")
+    check(f"{label}: ...and the verdict says why",
+          "verdict: NOT-READY" in out and "was not written" in out,
+          f"-> {out[-300:]}")
+
+
+with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
+    home = pathlib.Path(d) / "home"
+    home.mkdir()
+
+    cwd = pathlib.Path(d) / "is-a-directory"
+    (cwd / ".mcp.json").mkdir(parents=True)
+    _check_refused("config path is a directory", home, cwd)
+    check("...and leaves no temp file behind", list(cwd.glob("*.tmp")) == [],
+          f"-> {list(cwd.glob('*.tmp'))}")
+
+    cwd = pathlib.Path(d) / "not-utf8"
+    cwd.mkdir()
+    (cwd / ".mcp.json").write_bytes(b"\xff\xfe{")
+    _check_refused("config is not UTF-8", home, cwd)
+    check("...and the file is untouched",
+          (cwd / ".mcp.json").read_bytes() == b"\xff\xfe{")
+
+    # The config writes, the skill cannot: `.claude` is a file.
+    cwd = pathlib.Path(d) / "no-skill"
+    cwd.mkdir()
+    (cwd / ".claude").write_text("", encoding="utf-8")
+    code, out = _setup_write(home, cwd)
+    check("an unwritable skill destination is a message, not a traceback",
+          code == 1 and "could not copy skill" in out, f"-> {code} {out[-300:]}")
+
+if os.name == "nt":
+    print("SKIP unreadable and read-only config — needs POSIX modes")
+else:
+    with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
+        home = pathlib.Path(d) / "home"
+        home.mkdir()
+        seeded = '{"mcpServers": {"other": {"command": "x"}}}'
+        for label, locked_name, mode in (
+                ("unreadable folder", "", 0o000),
+                ("unreadable config", ".mcp.json", 0o000),
+                ("read-only folder", "", 0o555)):
+            cwd = pathlib.Path(d) / label.replace(" ", "-")
+            cwd.mkdir()
+            (cwd / ".mcp.json").write_text(seeded, encoding="utf-8")
+            locked = cwd / locked_name if locked_name else cwd
+            locked.chmod(mode)
+            try:
+                if os.access(locked, os.W_OK):
+                    print(f"SKIP {label} — this user (root) writes everything")
+                    continue
+                _check_refused(label, home, cwd)
+            finally:
+                locked.chmod(0o755)
+            check(f"{label}: ...and the config is exactly as it was",
+                  (cwd / ".mcp.json").read_text(encoding="utf-8") == seeded
+                  and list(cwd.glob("*.tmp")) == [])
+
+
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else "\n=== SETUP IS NON-DESTRUCTIVE AND CORRECT ===")
 for f in FAILS:
     print(f"  {f}")

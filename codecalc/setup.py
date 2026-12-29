@@ -293,7 +293,26 @@ def _sibling_backup_path(target: Path) -> Path:
     return backup
 
 
+#: What a path that cannot be read or written raises. RuntimeError is a link
+#: loop under `resolve()` before Python 3.13.
+_IO_ERRORS = (OSError, RuntimeError, UnicodeDecodeError)
+
+
 def write_config(path: Path, client: str) -> dict:
+    """`_write_config`, refusing (`ok: false`) a path it cannot read or write.
+
+    Those raised out of `codecalc setup --write` as a traceback (THE-2135).
+    The config itself is only ever replaced whole, so it is left as it was.
+    """
+    try:
+        return _write_config(path, client)
+    except _IO_ERRORS as exc:
+        return {"ok": False, "path": str(path), "backup": None,
+                "error": f"cannot read or write it ({type(exc).__name__}: {exc}); "
+                         f"the config was not changed — {_MANUAL_REMEDY}"}
+
+
+def _write_config(path: Path, client: str) -> dict:
     """Write the merged config to `path`, backing up first. Refuses rather
     than corrupts on unparsable existing JSON, and writes ATOMICALLY so a
     hard interruption mid-write can never leave `path` truncated.
@@ -371,6 +390,15 @@ def write_config(path: Path, client: str) -> dict:
 
 
 def write_skill(dest: Path) -> dict:
+    """`_write_skill`, refusing (`ok: false`) a path it cannot read or write."""
+    try:
+        return _write_skill(dest)
+    except _IO_ERRORS as exc:
+        return {"ok": False, "path": str(dest), "backup": None,
+                "error": f"cannot read or write it ({type(exc).__name__}: {exc})"}
+
+
+def _write_skill(dest: Path) -> dict:
     """Copy `codecalc/SKILL.md` to `dest`, backing up any file already
     there. Same care as `write_config`: never a silent overwrite."""
     target = _validated_target_path(dest)
@@ -561,6 +589,9 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
         p(f"✓ grammar cache: {gc['grammars']} cached at {gc['path']}")
 
     # 4. client config
+    # A `--write` that did not write makes the verdict `not-ready`: a script
+    # must not read exit 0 as "configured".
+    unwritten: list[str] = []
     if detected["client"] is not None:
         config = build_client_config(detected["client"])
         p(f"\n  MCP client config ({_CLIENT_KEY[detected['client']]}) for "
@@ -573,6 +604,7 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
                 p(f"✓ wrote {result['path']}{bak}")
             else:
                 p(f"✗ refused to write {result['path']}: {result['error']}")
+                unwritten.append(f"the client config was not written to {result['path']}")
 
     # 5. skill
     skill_path = rep["skill_file"]
@@ -588,6 +620,7 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
                     p(f"✓ copied skill to {result['path']}{bak}")
                 else:
                     p(f"✗ could not copy skill: {result['error']}")
+                    unwritten.append(f"the skill was not copied to {result['path']}")
         else:
             p(f"  {detected['client']} has no known skills-directory convention — "
               "if it supports project/custom instructions, add SKILL.md's "
@@ -685,6 +718,9 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
     verdict, reasons = compute_verdict(
         client=detected, canaries=canaries, backend_kind=backend_kind,
         workspace_writable=rep["workspace"]["writable"])
+    if unwritten:
+        reasons = unwritten + (reasons if verdict == "not-ready" else [])
+        verdict = "not-ready"
     p(f"\nverdict: {verdict.upper()}")
     for r in reasons:
         p(f"  - {r}")
