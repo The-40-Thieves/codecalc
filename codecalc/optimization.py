@@ -28,6 +28,7 @@ import symtable
 import time
 
 from . import errors, executor, stats, tools
+from .comparison import normalize
 from .translation import (
     DEFAULT_EDGE_INPUTS,
     STRICT,
@@ -1326,7 +1327,7 @@ def verify_optimization(original: str, candidate: str, language: str,
            **rules.disclosed(), "canary": ver.get("canary"),
            "failed_differently": ver.get("failed_differently", []),
            "generated_inputs": ver.get("generated_inputs")}
-    evidence.matched += [(f"{n}\n", b.get("compared", b.get("stdout", "")).rstrip())
+    evidence.matched += [(f"{n}\n", b.get("compared", normalize(b.get("stdout", ""))))
                          for n, outcome, _, b, _ in rows if outcome == "match"]
     evidence.unsure += [(f"{n}\n", why) for n, why in unsure.items()]
     ver = {**ver, **proof(ver, evidence),

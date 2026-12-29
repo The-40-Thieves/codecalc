@@ -86,21 +86,37 @@ _FLOAT = re.compile(r"(?<![\w.+-])[-+]?[0-9]*\.[0-9]+(?:[eE][-+]?[0-9]+)?(?![\w.
 
 
 def _within(x: str, y: str, rel: str, abs_: str) -> bool:
-    """Are two floats, as printed, no further apart than allowed? Worked out in
-    decimal, on the digits that were printed. Zero and minus zero differ."""
+    """Are two floats, as printed, no further apart than allowed? Exact, on the
+    digits that were printed. Zero and minus zero differ."""
     if x == y:
         return True
-    context = decimal.Context(prec=len(x) + len(y) + 60, Emax=decimal.MAX_EMAX,
-                              Emin=decimal.MIN_EMIN)
+    # Enough digits for every step to be exact; one that is not raises. What is not
+    # a method of `context` rounds to the digits of the ambient one, `abs()` too.
+    context = decimal.Context(prec=2 * (len(x) + len(y)) + 1000, Emax=decimal.MAX_EMAX,
+                              Emin=decimal.MIN_EMIN, traps=[decimal.InvalidOperation, decimal.Inexact])
     try:
         a, b = context.create_decimal(x), context.create_decimal(y)
         if not a and not b:
             return a.is_signed() == b.is_signed()
-        bound = max(context.create_decimal(abs_),
-                    context.multiply(context.create_decimal(rel), max(abs(a), abs(b))))
-        return abs(context.subtract(a, b)) <= bound
+        absolute, relative = context.create_decimal(abs_), context.create_decimal(rel)
+        small, large = sorted((a, b), key=decimal.Decimal.copy_abs)
+        size = large.copy_abs()
+        # The last place that `large` or a bound near its size can have. All that
+        # matters of a number below it is its sign, so any other as small will do,
+        # and numbers far apart in size need no digits for the gap between them.
+        place = min(_exponent(large), _exponent(large) + _exponent(relative))
+        if size.adjusted() <= absolute.adjusted() + 1:
+            place = min(place, _exponent(absolute))
+        if small and small.adjusted() < place - 1:
+            small = decimal.Decimal((small.is_signed(), (1,), place - 1))
+        distance = context.subtract(large, small).copy_abs()
+        return distance <= absolute or distance <= context.multiply(relative, size)
     except (decimal.DecimalException, MemoryError):  # an exponent no number has
         return False
+
+
+def _exponent(number: decimal.Decimal) -> int:
+    return int(number.as_tuple().exponent)
 
 
 def _close(a: str, b: str, rel: str, abs_: str) -> bool:
@@ -120,7 +136,8 @@ def _changes(text: str, masks: list[str], loose: bool) -> list[str]:
     covered = bytearray(len(text))
     for start, end in _spans(text, masks):
         covered[start:end] = b"\1" * (end - start)
-    places = [i for i, ch in enumerate(text) if not ch.isspace() and not covered[i]]
+    # what `normalize` can drop is no place; other white space is output like any
+    places = [i for i, ch in enumerate(text) if ch not in " \t\n" and not covered[i]]
     if not places:
         return []
     chosen = {places[k * (len(places) - 1) // (_PROBES - 1)] for k in range(_PROBES)}

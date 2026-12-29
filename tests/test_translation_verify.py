@@ -20,12 +20,15 @@ that gets checked.
 
 from __future__ import annotations
 
+import fractions
 import itertools
 import json
 import pathlib
+import random
 import re
 import sys
 import time
+import types
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -2254,8 +2257,8 @@ for _mark in ("\n…[truncated]", "\n...[truncated]"):
 check("cut: one side failed and the other succeeded is a mismatch",
       classify_case(ok("1", output_truncated=True), rte())[0] == "mismatch"
       and classify_case(rte(output_truncated=True), ok("1"))[0] == "mismatch")
-check("cut: two failures stay inconclusive",
-      classify_case(rte(stdout="1", output_truncated=True), rte(stdout="2"))[0] == "inconclusive")
+check("cut: two failures after different output are a difference too, however stderr was cut",
+      classify_case(rte(stdout="1", output_truncated=True), rte(stdout="2"))[0] == "mismatch")
 
 _FLOOD = "import sys\nsys.stderr.write('x' * 200000)\nprint({})"
 _r = translation.verify_translation("python3", _FLOOD.format(1), "python3", _FLOOD.format(2), [""])
@@ -3131,7 +3134,7 @@ _g1, _g2 = (input_gen.generated(["1", "b\na\nc"], 50) for _ in range(2))
 check("generated inputs repeat, are new, and make up the number asked for",
       _g1 == _g2 and len(_g1) == 48 and len({*_g1, "1", "b\na\nc"}) == 50, f"-> {len(_g1)}")
 check("  ...every kind is among the first 13", all(x in input_gen.generated([], 13) for x in (
-    "2147483647", "42", "2.5", "\n", "9" * 400, "2\n1\n3")), f"-> {[x[:20] for x in input_gen.generated([], 13)]}")
+    "2147483647", "42", "2.5", "\n", "9" * 400, "2\n1\n3\n")), f"-> {[x[:20] for x in input_gen.generated([], 13)]}")
 check("  ...the caller's own lines are reordered", "c\na\nb" in _g1)
 check("  ...none are asked for, none given", input_gen.generated(["1", "2"], 2) == [])
 
@@ -3368,7 +3371,8 @@ def _canary(*runs):
 
 
 for _name, _runs, _caught, _say in (
-        ("that hangs", [tle(), ok("9")], None, "invalid canary: it timed out"),
+        ("that hangs once and is wrong later", [tle(), ok("9")], True, "tells it from"),
+        ("that always hangs", [tle(), tle()], None, "invalid canary: it timed out"),
         ("without a runtime", [{"ok": False, "stdout": "", "error": "gone"}] * 2, None, "could not be started"),
         ("that crashes once and is wrong later", [rte(), ok("9")], True, "tells it from"),
         ("that crashes once and is right elsewhere", [ok("0"), rte(), ok("2")], None, "invalid canary: it failed"),
@@ -3452,7 +3456,7 @@ _r, _why = _gen(_SLOW.format("import time; time.sleep(9)"), _SLOW.format("while 
 check("  ...live, where the port never ends", _r["proof"] == "PARTLY" and "time limit" in _why, f"-> {_why}")
 for _name, _run in (("the memory limit", rte(verdict="MLE", exit_code=-9)), ("a kill", rte(exit_code=-9)),
                     ("MemoryError", rte(_TB.replace("ValueError: bad: \'\'", "MemoryError"))),
-                    ("a heap that is full", rte("FATAL ERROR: JavaScript heap out of memory\n", exit_code=-6))):
+                    ("a heap that is full", rte("FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n", exit_code=-6))):
     _r, _aside, _why = _on_one(_run, dict(_run))
     check(f"generated: both end at {_name}: the limit's doing, not set aside",
           _aside == 0 and _r["proof"] == "PARTLY" and "limit" in _why, f"-> {_aside} {_r['proof']} {_why}")
@@ -3583,7 +3587,7 @@ def _pair_on(own, source, target, language="python3", **options):
     return r, next(c for c in r["cases"] if c["input"] == at), " | ".join(r["proof_reasons"])
 
 
-_OOM = rte("MemoryError\n")
+_OOM = rte('Traceback (most recent call last):\n  File "main.py", line 2, in <module>\n    x = [0] * n\nMemoryError\n')
 _KEPT = "the outputs already differed before the"
 for _name, _a, _b, _limit in (
         ("both are stopped after other text", tle(stdout="total 1\n"), tle(stdout="total 2\n"), "time limit"),
@@ -3618,7 +3622,7 @@ for _name, _a, _b in (
         ("both time out", tle(), tle()), ("only the source times out", tle(), ok("1")),
         ("only the source runs out of memory", _OOM, ok("973")),
         ("only the source is killed for its memory", rte(verdict="MLE", exit_code=-9), ok("973")),
-        ("both run out of memory, and one loses its buffer", {**_OOM, "stdout": "table"}, rte("std::bad_alloc", exit_code=-6)),
+        ("both run out of memory, and one loses its buffer", {**_OOM, "stdout": "table"}, rte("terminate called after throwing an instance of 'std::bad_alloc'\n", exit_code=-6)),
         ("bytes that are not UTF-8", ok("x\ufffd"), ok("x\ufffd")),
         ("both outputs are cut", ok("1\n…[truncated]", output_truncated=True), ok("1\n…[truncated]", output_truncated=True)),
         ("an output is only partly read", ok("1", ok=False, output_error="x"), ok("1"))):
@@ -3673,6 +3677,129 @@ for _name, _first in (("agrees", ok("1")), ("fails", rte()), ("times out", tle()
     check(f"  ...a first repeat that {_name} does not end that: later ones show that it varies",
           _r["mismatched"] == 1 and _r["inconclusive"] == 4 and _runs == 10 and _r["passed"] is False,
           f"-> {_r['mismatched']} {_r['inconclusive']} {_runs}")
+
+
+# ── review of pull request #453 ─────────────────────────────────────────────
+_z = "0" * 60
+for _name, _a, _b, _rel, _abs, _want in (
+        ("past abs by the 67th digit", "1.000001" + _z + "1", "1.0", "0", "1e-06", False),
+        ("exactly abs apart", "1.000001" + _z, "1.0", "0", "1e-06", True),
+        ("under abs by the 67th digit", "1.000001", "1.0" + "0" * 5 + _z + "1", "0", "1e-06", True),
+        ("past abs from zero", "0.0", "0.0000010000000000000000000000000000000001", "0", "1e-06", False),
+        ("exactly rel apart", "1.0", "0.99", "0.01", "0", True),
+        ("past rel by the 60th digit", "1.0", "0.989" + "9" * 60, "0.01", "0", False),
+        ("abs, and a tiny one of the other sign", "0.000001", "-1.0e-900000", "0", "1e-06", False),
+        ("abs, and a tiny one of the same sign", "0.000001", "1.0e-900000", "0", "1e-06", True),
+        ("abs, and a tiny one past any precision", "0.000001", "-1.0e-900000000000", "0", "1e-06", False),
+        ("a huge one and a tiny one", "1.0e900000000000", "1.0e-900000000000", "0.01", "1e-06", False),
+        ("two huge ones, exactly rel apart", "1.0e900000000000", "0.99e900000000000", "0.01", "0", True),
+        ("two huge ones, past it", "1.0e900000000000", "0.98" + "9" * 60 + "e900000000000", "0.01", "0", False)):
+    for _x, _y in ((_a, _b), (_b, _a)):
+        _t0 = time.monotonic()
+        _got = _near(_x, _y, _rel, _abs)
+        check(f"tolerance, exact: {_name}", _got is _want and time.monotonic() - _t0 < 1, f"-> {_got}")
+_rng = random.Random(5)  # noqa: S311 -- repeatable test data
+_off = []
+for _ in range(3000):
+    _p, _q = (f"{_rng.choice(['', '-'])}{_rng.choice([0, 0, 1])}.{_rng.randint(0, 10 ** _rng.randint(1, 9)):0{_rng.randint(1, 9)}d}"
+              f"e{_rng.randint(-9, 2)}" for _ in range(2))
+    _rel, _abs = _rng.choice(["0", "0.01", "1e-09"]), _rng.choice(["0", "1e-06", "3e-08"])
+    _u, _w = fractions.Fraction(_p), fractions.Fraction(_q)
+    if (_u or _w) and (_rel, _abs) != ("0", "0"):
+        _true = abs(_u - _w) <= max(fractions.Fraction(_abs), fractions.Fraction(_rel) * max(abs(_u), abs(_w)))
+        if comparison._within(_p, _q, _rel, _abs) is not _true:
+            _off.append((_p, _q, _rel, _abs))
+check("tolerance, exact: 3000 pairs agree with fractions", not _off, f"-> {len(_off)}, such as {_off[:2]}")
+
+for _space in ("\u00a0", "\u2028", "\u3000", "\x0b", "\x0c", "\x85"):
+    check(f"self-check: output of {_space!a} alone can be checked", comparison.compare(_space, _space)["noticed"]
+          and _pair_on(True, ok(_space), ok(_space))[0]["passed"] is True)
+
+_long_err = {"output_truncated": True, "stderr": "x\n…[truncated]"}
+for _options in ({}, {"mask": ["zzz"]}, {"float_tolerance": _TOL}):
+    _r, _c, _why = _pair_on(False, ok("1", **_long_err), ok("2"), **_options)
+    check(f"a cut stderr does not hide a difference in stdout, {list(_options)}",
+          _c["outcome"] == "mismatch" and _r["passed"] is False, f"-> {_c['outcome']} {_c['reason']!r}")
+check("  ...nor where both fail", classify_case(rte(stdout="1", **_long_err), rte(stdout="2"))[0] == "mismatch")
+check("  ...a stdout that was cut stays undecided under a mask",
+      _pair_on(False, ok("1\n…[truncated]", output_truncated=True), ok("2"), mask=["zzz"])[1]["outcome"] == "inconclusive")
+
+for _name, _a, _b, _want in (
+        ("the source failed by itself after x, the port was stopped after xyz", rte(stdout="x"), tle(stdout="xyz"), "mismatch"),
+        ("the port failed by itself after x, the source was stopped after xyz", tle(stdout="xyz"), rte(stdout="x"), "mismatch"),
+        ("the source failed by itself after xyz, the port was stopped after x", rte(stdout="xyz"), tle(stdout="x"), "inconclusive"),
+        ("the source was killed by a signal after x, which can lose the rest", rte(stdout="x", exit_code=-11), tle(stdout="xyz"), "inconclusive")):
+    check(f"limit: {_name}: {_want}", classify_case(_a, _b)[0] == _want, f"-> {classify_case(_a, _b)}")
+
+_TB2 = 'Traceback (most recent call last):\n  File "m.py", line 3, in <module>\n    {}\n{}\n'
+for _name, _run, _want in (
+        ("a real MemoryError", rte(_TB2.format("x = [0] * n", "MemoryError")), True),
+        ("one from numpy", rte(_TB2.format("x = np.zeros(n)", "numpy._core._exceptions._ArrayMemoryError: Unable to allocate 7 TiB")), True),
+        ("one of the program's own", rte(_TB2.format("raise MemoryError('invalid record')", "MemoryError: invalid record")), False),
+        ("one raised bare", rte(_TB2.format("raise MemoryError", "MemoryError")), False),
+        ("text on stderr", rte("MemoryError: invalid record\n"), False),
+        ("text and another exit code", rte(_TB2.format("x = [0] * n", "MemoryError"), exit_code=2), False),
+        ("a word in a message", rte("job failed: out of memory slots\n"), False),
+        ("bad_alloc in a log", rte("retrying after std::bad_alloc\n"), False),
+        ("Node's heap", rte("\n<--- Last few GCs --->\n\nFATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n", exit_code=-6), True),
+        ("C++", rte("terminate called after throwing an instance of 'std::bad_alloc'\n  what():  std::bad_alloc\n", exit_code=-6), True),
+        ("Rust", rte("memory allocation of 8589934592 bytes failed\n", exit_code=-6), True),
+        ("Go", rte("fatal error: runtime: out of memory\n\ngoroutine 1 [running]:\nmain.main()\nexit status 2\n"), True),
+        ("Java", rte('Exception in thread "main" java.lang.OutOfMemoryError: Java heap space\n\tat Main.main(Main.java:3)\n'), True),
+        ("the executor's own verdict", rte(verdict="MLE", exit_code=-11), True)):
+    check(f"limit: {_name}: {_want}", translation._limited(_run) is _want, f"-> {translation._limited(_run)}")
+check("  ...so a source that refuses with such a text beside a port that succeeds is a difference",
+      _pair_on(False, rte("MemoryError: invalid record\n"), ok("1"))[0]["passed"] is False)
+
+_v, _ = _fake_verify(lambda n, k: (100 + k, "a \nb"), lambda n, k: (20 + k, "a \nb"), test_inputs=_TEN)
+check("timed sizes: a blank at the end of a line makes no second output",
+      _v["verification"]["proof"] == "PARTLY" and "1 different output(s)" in " ".join(_v["verification"]["proof_reasons"]),
+      f"-> {_v['verification']['proof']} {_v['verification']['proof_reasons']}")
+
+_clock = iter(range(0, 10 ** 6, 20))
+check("canary: a timeout on one input does not end the search", _canary(tle(), ok("9"))["caught"] is True)
+_real, translation.time = translation.time, types.SimpleNamespace(monotonic=lambda: next(_clock))
+try:
+    _calls = []
+    _run_real, executor.execute = executor.execute, lambda language, code, stdin="", **kw: (
+        (_calls.append(stdin) or tle()) if code == "canary" else ok(stdin))
+    _r = translation.verify_translation("python3", "s", "node", "t", _TEN, canary_code="canary")
+finally:
+    translation.time, executor.execute = _real, _run_real
+check("  ...but the time budget does", 0 < len(_calls) < 10 and _r["passed"] is True, f"-> {len(_calls)}")
+_seen: dict = {}
+
+
+def _clocked(language, code, stdin="", **kw):
+    """A source whose first two runs of an input agree and whose third does not; the canary is the same program."""
+    _seen[stdin] = _seen.get(stdin, 0) + 1
+    return ok("1" if _seen[stdin] < 3 else str(_seen[stdin]))
+
+
+_real, executor.execute = executor.execute, _clocked
+try:
+    _r = translation.verify_translation("python3", "s", "python3", "s", ["1", "2"], canary_code="s")
+finally:
+    executor.execute = _real
+check("canary: one that differs only because the source does is not caught",
+      _r["canary"]["caught"] is None and "does not repeat" in _r["canary"]["detail"], f"-> {_r['canary']}")
+
+_side = translation._side({"ok": False, "error": "stdin is not valid Unicode", "code": errors.VALIDATION, "remedy": "fix it"}, "source")
+check("a side keeps the executor's own code and remedy", (_side["code"], _side["remedy"]) == (errors.VALIDATION, "fix it"), f"-> {_side}")
+_r = translation.verify_translation("python3", "print(1)", "python3", "print(1)", ["\ud800"])
+check("  ...live, for an input that is not Unicode", _r["cases"][0]["source"].get("code") == errors.VALIDATION, f"-> {_r['cases'][0]['source']}")
+for _bad in ({"rel": 10 ** 400, "why": "x"}, {"abs": -10 ** 400, "why": "x"}, {"rel": float("inf"), "why": "x"}):
+    _r = translation.verify_translation("python3", "print(1)", "python3", "print(1)", [""], float_tolerance=_bad)
+    check("tolerance: a number out of any range is refused", _r["ok"] is False and _r["code"] == errors.VALIDATION, f"-> {str(_r)[:80]}")
+
+_g = input_gen.generated(["b\na\n"], 50, ["b\na\n"])
+check("generated inputs keep the line end at the end when they reorder", "a\nb\n" in _g and "\na\nb" not in _g, f"-> {_g[:8]}")
+_g = input_gen.generated([*_TEN, *(x for x in translation.DEFAULT_EDGE_INPUTS if x not in _TEN)], 20, _TEN)
+check("  ...with ten inputs of the caller's there is one of each core kind", len(_g) == 5 and all(
+    x in _g for x in ("9223372036854775809", "2\n1\n3\n", input_gen._TEXT[0], "42")) and any(len(x) > 5000 for x in _g), f"-> {[x[:20] for x in _g]}")
+_r = translation.verify_translation("python3", _ECHO, "python3", _ECHO, ["1"] * 20, generate_inputs=True)
+check("  ...an input given twenty times leaves room for them", len(_r["generated_inputs"]["inputs"]) == 19 and _r["total"] == 39,
+      f"-> {len(_r['generated_inputs']['inputs'])} {_r['total']}")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else

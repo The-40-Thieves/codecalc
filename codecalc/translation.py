@@ -27,9 +27,9 @@ from __future__ import annotations
 import collections
 import dataclasses
 import itertools
-import math
 import re
 import time
+from collections.abc import Callable
 
 from . import errors, executor, guarded, input_gen
 from .comparison import NORMALIZE_TOLERANCE as NORMALIZE_TOLERANCE  # part of this module's interface
@@ -144,9 +144,22 @@ def _never_started(result: dict) -> bool:
         and result.get("language") in executor.registry.SHELL_WRAPPED)
 
 
-#: How a program ends that ran into a limit on memory, in its own words.
-_NO_MEMORY = re.compile(r"\bMemoryError\b|out of memory|OutOfMemoryError|bad_alloc|"
-                        r"memory allocation of \d+ bytes failed")
+#: How a language ends a program that got no more memory, in its runtime's own
+#: words. The executor's verdict says it only where the memory was used: a request
+#: that is refused at once, such as `[0] * 10**12`, ends the program with an
+#: ordinary error. Python's has to end the traceback, and the line it came from may
+#: not be a `raise`. In other languages, such as C, Ruby or C#, this is not
+#: recognised, and the run counts as a failure of the program.
+_NO_MEMORY_EXIT = re.compile(
+    r"^Traceback \(most recent call last\):\n(?:.*\n)*?"
+    r"(?:  File .*\n(?!    raise\b)(?:    .*\n)*)(?:MemoryError|[\w.]+MemoryError: Unable to allocate .*)\s*\Z"
+    r"|^fatal error: (?:runtime: )?(?:out of memory|cannot allocate memory)[^\n]*\n(?:.*\n)*?goroutine \d+ "
+    r'|^Exception in thread "[^"\n]*" java\.lang\.OutOfMemoryError\b', re.M)
+#: The same for one that the runtime then ends with a signal.
+_NO_MEMORY_SIGNAL = re.compile(
+    r"^FATAL ERROR: .*JavaScript heap out of memory|^memory allocation of \d+ bytes failed"
+    r"|^terminate called after throwing an instance of 'std::bad_alloc'"
+    r"|terminating due to uncaught exception of type std::bad_alloc", re.M)
 
 
 def _limited(run: dict) -> bool:
@@ -154,26 +167,34 @@ def _limited(run: dict) -> bool:
     file size) or a kill from outside? That says nothing about the program."""
     if _ran(run):
         return False
-    text = run.get("stderr") or ""
+    text, code = (run.get("stderr") or "").replace("\r\n", "\n"), run.get("exit_code")
     return (bool(run.get("timed_out")) or run.get("verdict") in ("TLE", "MLE", "OLE")
-            or run.get("exit_code") in (-9, -24, -25)  # SIGKILL, SIGXCPU, SIGXFSZ
+            or code in (-9, -24, -25)  # SIGKILL, SIGXCPU, SIGXFSZ
             or text.rstrip().endswith("signal: killed")  # `go run`, of the program
-            or _NO_MEMORY.search(text) is not None)
+            or (code == 1 and _NO_MEMORY_EXIT.search(text) is not None)
+            or (code is not None and code < 0 and _NO_MEMORY_SIGNAL.search(text) is not None))
+
+
+def _printed_all(run: dict) -> bool:
+    """Is the stdout kept of a run all that the program prints? If it ended by
+    itself, also with a failure. A crash can lose what was still in its buffer: a
+    signal, below 0, or on Windows a status from 0xC0000000."""
+    return not _limited(run) and 0 <= (run.get("exit_code") or 0) < 0xC0000000 and not _kept_stdout(run)[1]
 
 
 def _stopped_after_other_text(a: dict, b: dict) -> bool:
     """Is it certain that two programs print different text, though a limit ended
     one or both? What a stopped program kept is a start of its output, or less: it
-    can lose its buffer. One that ran to its end printed all it prints."""
+    can lose its buffer. One that ended by itself printed all it prints."""
     if not (_limited(a) or _limited(b)) or any(
             run.get("phase") == "compile" or run.get("output_error") or _never_started(run) for run in (a, b)):
         return False
     # stopped inside a character, which then reads as U+FFFD
     a_out, b_out = (_start_of(run.get("stdout", "").rstrip("\ufffd")) if _limited(run) and not run.get("output_truncated")
                     else _kept_stdout(run)[0] for run in (a, b))
-    if _ran(a) and not a.get("output_truncated"):
+    if _printed_all(a):
         return not _may_begin(b_out, a_out)
-    if _ran(b) and not b.get("output_truncated"):
+    if _printed_all(b):
         return not _may_begin(a_out, b_out)
     return not _may_share(a_out, b_out)
 
@@ -242,8 +263,9 @@ def classify_case(a: dict, b: dict) -> tuple[str, str]:
     # Only the first part of a cut output exists, so agreement on it says
     # nothing about the rest. A difference inside what both kept is certain.
     if a.get("output_truncated") or b.get("output_truncated"):
-        if a_ok and b_ok and _kept_parts_differ(a, b):
-            return "mismatch", "both ran; stdout differs in the part that was kept"
+        if a_ok == b_ok and _kept_parts_differ(a, b):
+            return "mismatch", (f"both {'ran' if a_ok else 'programs failed'}; "
+                                "stdout differs in the part that was kept")
         if a_ok == b_ok:
             return "inconclusive", TRUNCATED_REASON
 
@@ -342,8 +364,7 @@ def rules_from(mask: list[str] | None, float_tolerance: dict | None) -> Rules:
     bounds = {}
     for key, most in (("rel", MAX_REL), ("abs", MAX_ABS)):
         value = float_tolerance.get(key, 0)
-        if (isinstance(value, bool) or not isinstance(value, int | float)
-                or not math.isfinite(value) or not 0 <= value <= most):
+        if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value <= most:  # nan too
             raise ValueError(f"float_tolerance {key} must be a number from 0 to {most}")
         bounds[key] = value
     why = float_tolerance.get("why")
@@ -387,8 +408,8 @@ def judge(a: dict, b: dict, rules: Rules = STRICT) -> tuple[str, str, dict, dict
             # as for a cut output: a mask or a number can reach over the place
             return (*classify_case({**a, "stdout": ""}, {**b, "stdout": ""}), a, b)
         return (*classify_case(a, b), a, b)
-    if a.get("output_truncated") or b.get("output_truncated"):
-        # a mask or a number can reach across the place where it was cut
+    if _kept_stdout(a)[1] or _kept_stdout(b)[1]:
+        # a mask or a number can reach across the place where stdout was cut
         return "inconclusive", TRUNCATED_REASON, a, b
     found = _compared(a, b, rules)
     a, b = {**a, "compared": found["a"], "noticed": found["noticed"]}, {**b, "compared": found["b"]}
@@ -714,8 +735,7 @@ def _side(run: dict, which: str) -> dict:
             "stdout": run.get("compared", _normalize(run.get("stdout", "")))[:400],
             "stdout_raw": (run.get("stdout") or "")[:400],
             "stderr": (run.get("stderr") or "")[:200]}
-    if run.get("error"):
-        side["error"] = run["error"]
+    side.update({key: run[key] for key in ("error", "code", "remedy", "code_inferred") if run.get("error") and run.get(key)})
     return errors.stamp_row(side, timed_out=bool(run.get("timed_out")),
                             timeout_message=f"the {which} program timed out (wall-clock)")
 
@@ -789,8 +809,8 @@ def verify_translation(source: str, source_code: str, target: str,
     if generate_inputs:
         given = list(test_inputs or [])
         total = min_inputs or GENERATED_TOTAL
-        extra = [x for x in DEFAULT_EDGE_INPUTS if x not in given][:max(0, total - len(given))]
-        extra += input_gen.generated(given + extra, total)
+        extra = [x for x in DEFAULT_EDGE_INPUTS if x not in given][:max(0, total - len(set(given)))]
+        extra += input_gen.generated(given + extra, total, given)
     elif test_inputs is None:
         given = DEFAULT_EDGE_INPUTS
     else:
@@ -907,7 +927,10 @@ def _verify(source: str, source_code: str, target: str, target_code: str,
             unfinished += _port_alone(*last) or not (generated or agree)
         cut = cut and not generated
         if try_canary and _ran(a):
-            try_canary = _try_canary(canary, target, canary_code, stdin, a, timeout, rules)
+            try_canary = _try_canary(canary, target, canary_code, stdin, a, timeout, rules,
+                                     lambda text=stdin: _run(source, source_code, text, timeout))
+            # one that hangs takes the whole time limit on every input
+            try_canary = try_canary and time.monotonic() - started < _GENERATED_SECONDS
         truncated += cut  # once per input, whichever run was cut
         outcomes.append((outcome, reason))
         if outcome == "match":
@@ -928,19 +951,22 @@ def _verify(source: str, source_code: str, target: str, target_code: str,
 
 
 def _try_canary(canary: dict, language: str, code: str, stdin: str, source_run: dict,
-                timeout: int, rules: Rules) -> bool:
+                timeout: int, rules: Rules, run_source: Callable[[], dict]) -> bool:
     """Does this input tell the canary from the source? Updates `canary`, and
     returns whether to try it on a further input.
 
-    Only a canary that runs, finishes and prints something else is caught. One
-    that does not even do that would be told from anything, by any input.
+    Only a canary that runs, finishes and prints something else is caught, and
+    only where the source gives its own output again: a program that prints the
+    time would be told from itself. One
+    that does not even run would be told from anything, by any input.
     """
     run = _run(language, code, stdin, timeout)
     if vanished_output_side(source_run, run) == "target":  # printed nothing, or it was lost
         run = _run(language, code, stdin, timeout)
     broken = again = None
     if _unfinished(run):
-        broken = "timed out" if run.get("timed_out") else "could not be started"
+        again = run.get("timed_out")
+        broken = "timed out" if again else "could not be started"
     elif not _ran(run) and run.get("phase") == "compile":
         broken = "does not compile"
     elif run.get("output_error"):
@@ -956,8 +982,14 @@ def _try_canary(canary: dict, language: str, code: str, stdin: str, source_run: 
         return bool(again)
     outcome = judge(source_run, run, rules)[0]
     if outcome == "mismatch":
+        repeated = run_source()
+        if not _ran(repeated) or judge(source_run, repeated, rules)[0] != "match":
+            canary.update(caught=None, detail=(
+                f"not certain: it differs on input {_shown(stdin)!r}, but there the source program "
+                "does not repeat its own output"))
+            return True
         canary.update(caught=True, input=_shown(stdin), detail="an input tells it from the source")
-    elif outcome == "match" and not canary["detail"].startswith("invalid"):
+    elif outcome == "match" and not canary["detail"].startswith(("invalid", "not certain")):
         canary.update(caught=False, detail="no input tells it from the source: the inputs are too weak")
     return outcome != "mismatch"
 
