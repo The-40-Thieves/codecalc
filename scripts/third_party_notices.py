@@ -29,7 +29,7 @@ alone.
 --write needs cargo, the toolchain in executor/rust-toolchain.toml with its
 `rust-src` component, network access, and --zig: an unpacked Zig of the
 release's version (the `ziglang` package of the same version on PyPI is one).
-Two more files come from the toolchain's share/doc/rust. They belong to its
+Three more files come from the toolchain's share/doc/rust. They belong to its
 `rustc` component, which every installation has; `rust-docs` is not needed.
 """
 
@@ -209,7 +209,7 @@ def parts(document: str) -> dict[str, dict]:
     """Every part in the tables: a hash of its row and entry, and of each text it links to."""
     texts = {number: digest(body) for number, body in re.findall(
         r"^### Text (\d+)\n\nSHA-256 .*?\n\n`{4}text\n(.*?)\n`{4}$", document, re.S | re.M)}
-    entries = dict(re.findall(r"^### (.+?)\n(.*?)(?=^### |\Z)", section(document, "Each part") + "\n", re.S | re.M))
+    entries = dict(re.findall(r"^### (.+?)\n(.*?)(?=(?:^### )|(?:\Z))", section(document, "Each part") + "\n", re.S | re.M))
     found = {}
     for row in rows(section(document, "Compiled in")) + rows(section(document, "Copied into the Python source")):
         entry = entries.get(name := f"{row[0]} {row[1]}", "")
@@ -369,7 +369,7 @@ def rust_sources(library: Path, docs: Path, channel: str) -> None:
     """Stop before any work if a file that is read from the toolchain is not there."""
     if not library.is_dir():
         die(f"no {library}: rustup component add rust-src --toolchain {channel}")
-    for file in ("COPYRIGHT-library.html", "licenses/Unicode-3.0.txt"):
+    for file in ("COPYRIGHT-library.html", "licenses/MIT.txt", "licenses/Unicode-3.0.txt"):
         if not (docs / file).is_file():
             die(f"no {docs / file}: it belongs to the rustc component, so reinstall toolchain {channel}")
 
@@ -389,8 +389,11 @@ def rust_components(channel: str) -> list[Component]:
                         in_std[key].append(platform)
 
     page = (docs / "COPYRIGHT-library.html").read_text(encoding="utf-8")
-    texts = [(f"library/{f}", (library / f).read_text(encoding="utf-8"))
-             for f in ("stdarch/LICENSE-MIT", "portable-simd/LICENSE-MIT", "backtrace/LICENSE-MIT")]
+    # MIT.txt stands for the library as a whole: no part of the toolchain holds a
+    # LICENSE-MIT for it. It is the bare form; the holders are in the page above.
+    texts = [("licenses/MIT.txt", (docs / "licenses/MIT.txt").read_text(encoding="utf-8"))]
+    texts += [(f"library/{f}", (library / f).read_text(encoding="utf-8"))
+              for f in ("stdarch/LICENSE-MIT", "portable-simd/LICENSE-MIT", "backtrace/LICENSE-MIT")]
     texts.append(("licenses/Unicode-3.0.txt",
                   (docs / "licenses/Unicode-3.0.txt").read_text(encoding="utf-8")))
     made = [Component(
