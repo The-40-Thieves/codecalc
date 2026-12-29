@@ -38,6 +38,12 @@ from .run_supervisor import RunStateUnavailable, RunSupervisor
 RECEIPT_VERSION = providers.RECEIPT_VERSION
 
 
+#: How long a run may wait for a free worker of the supervisor. Its own time
+#: counts from when it has one. Both together stay under the 900 s that a tool
+#: call may take by default.
+_QUEUE_TIMEOUT_S = 600
+
+
 def resolve_and_audit_dependencies(
     audit: audit_module.AuditLog,
     language: str,
@@ -287,6 +293,7 @@ class ExecutionService:
                         result = dict(self.supervisor.wait(
                             handle.run_id,
                             timeout=run_spec.timeout + providers.MANAGED_RUN_OVERHEAD_S,
+                            queue_timeout=_QUEUE_TIMEOUT_S,
                         ))
                     finally:
                         try:

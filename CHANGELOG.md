@@ -199,7 +199,10 @@ behind it.
 - **`serve-strict` starts without a `docker` program (THE-2233):** it says so and reports `ready: false`, as it does when Docker is down. It used to end with a traceback.
 - **What a run leaves running is ended while its group number is still the run's (THE-2233):** this applies to the Python fallback and to session workers, also where the system or a host program collects child processes by itself.
 - **The server resets an ignored SIGCHLD at start (THE-2233):** a launcher that ignores it no longer costs runs their exit codes.
-- **Cancelling a strict run while Docker cannot be asked answers 503 in plain words (THE-2233).**
+- **Cancelling a strict run while Docker does not answer answers 503 in plain words (THE-2233).**
+- **Ending a session ends all that its worker started (THE-2233):** also a process that ignores SIGTERM, and also when the worker ends by itself during a call.
+- **A strict run that waits for a free worker keeps its result (THE-2233):** its time counts from when it starts.
+- **`serve-strict` looks for left-over containers again once Docker is back (THE-2233):** before it reports ready and before the first run.
 
 - **Kotlin is no longer listed as available without its compiler (`codecalc/executor.py`, `executor/src/main.rs`, THE-2162):** `list_languages` and `--probe` now need `kotlinc` as well as `java`.
 

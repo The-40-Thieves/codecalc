@@ -42,6 +42,7 @@ REST surface.
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import ipaddress
 import json
@@ -186,6 +187,10 @@ class StrictService:
         #: Runs declared over -> when to forget that, oldest first.
         self._ended: dict[str, float] = {}
         self._lock = threading.Lock()
+        #: Whether containers of an earlier service may still be there. While
+        #: that is so no run is admitted, as looking for them removes them all.
+        self._recovery_owed = False
+        self._recovery_lock = threading.Lock()
 
     # ── plumbing ────────────────────────────────────────────────────────────
     def _resolve_runtime(self) -> Any:
@@ -194,6 +199,29 @@ class StrictService:
         # Digest-required: raises StrictImageUnavailable (a StrictRuntimeUnavailable)
         # when nothing is published, which callers turn into a fail-closed reply.
         return DockerGVisorRuntime(strict_execution_config(self._environment))
+
+    def recover_orphans(self) -> None:
+        """Remove what a crashed earlier service left, before any run. If Docker
+        cannot be asked now, it is tried again before `_health` reports ready and
+        before the first run."""
+        self._recovery_owed = True
+        try:
+            self._recover_if_owed()
+        except StrictRuntimeUnavailable as exc:
+            sys.stderr.write(f"codecalc serve-strict: orphan recovery skipped: {exc}\n"
+                             "codecalc serve-strict: it is tried again before the first run; "
+                             "/v1/health says whether this host is ready\n")
+
+    def _recover_if_owed(self) -> None:
+        with self._recovery_lock:
+            if not self._recovery_owed:
+                return
+            recovered = self._resolve_runtime().recover_orphans()
+            self._recovery_owed = False
+        if recovered:
+            with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
+                sys.stderr.write(f"codecalc serve-strict: recovered {len(recovered)} "
+                                 "orphaned strict container(s)\n")
 
     def _redact(self, value: Any) -> Any:
         return _redact_secrets(value, self._secrets)
@@ -324,6 +352,7 @@ class StrictService:
         }
         try:
             probe = self._resolve_runtime().probe()
+            self._recover_if_owed()
         except StrictRuntimeUnavailable as exc:
             return HTTPStatus.OK, {
                 **base,
@@ -386,6 +415,13 @@ class StrictService:
         timeout = min(_positive_int(spec.get("timeout")) or 10, MAX_TIMEOUT_SECONDS)
 
         runtime = self._resolve_runtime()
+        try:
+            self._recover_if_owed()
+        except StrictRuntimeUnavailable as exc:
+            raise _HttpError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error": self._redact(str(exc)), "run_id": run_id},
+            ) from None
         record: dict[str, Any] = {
             "run_id": run_id,
             "status": "running",
@@ -716,16 +752,7 @@ def main(argv: list[str]) -> int:
     # applies (owner-labelled only, ownership re-verified before removal). Best
     # effort: a host that cannot resolve the runtime yet still serves /v1/health
     # (which will report not-ready) rather than failing to start.
-    try:
-        recovered = DockerGVisorRuntime(strict_execution_config()).recover_orphans()
-        if recovered:
-            sys.stderr.write(
-                f"codecalc serve-strict: recovered {len(recovered)} orphaned "
-                f"strict container(s)\n"
-            )
-    except StrictRuntimeUnavailable as exc:
-        sys.stderr.write(f"codecalc serve-strict: orphan recovery skipped: {exc}\n"
-                         "codecalc serve-strict: /v1/health says whether this host is ready\n")
+    service.recover_orphans()
 
     server = StrictHTTPServer((host, port), service)
     sys.stderr.write(f"codecalc serve-strict: listening on {host}:{port}\n")

@@ -1050,9 +1050,9 @@ def test_the_client_waits_as_long_as_the_service_may_take() -> None:
     registry.register(provider)
 
     class Supervisor(run_supervisor.RunSupervisor):
-        def wait(self, run_id, *, timeout=None):
+        def wait(self, run_id, *, timeout=None, **options):
             waits["supervisor"] = timeout
-            return super().wait(run_id, timeout=timeout)
+            return super().wait(run_id, timeout=timeout, **options)
 
     with run_state_dir("codecalc-strict-wait-") as root:
         service = execution_service.ExecutionService(
@@ -1127,6 +1127,120 @@ def test_cancel_without_docker_is_a_clear_503() -> None:
               status == 503 and words in str(answer.get("error"))
               and "Errno" not in str(answer) and answer.get("cancelled") is False,
               f"-> {status} {answer}")
+
+
+def test_cancel_while_the_daemon_is_down_is_a_503() -> None:
+    """The docker program is there, but its daemon does not answer: also when
+    that starts between two of the calls that a cancel makes."""
+    class DownFrom(FakeDocker):
+        def __init__(self, call: int) -> None:
+            super().__init__()
+            self.left = call
+
+        def __call__(self, argv, **kwargs):
+            self.down = self.left <= 0
+            self.left -= 1
+            return super().__call__(argv, **kwargs)
+
+    for state, calls in (("running", 0), ("running", 1), ("created", 3), ("created", 4)):
+        docker = DownFrom(calls)
+        docker.containers["some-run"] = state
+        server, url = serve(docker_runtime(docker))
+        try:
+            status, answer = _ask(url, "/v1/runs/some-run/cancel")
+        finally:
+            server.shutdown()
+            server.server_close()
+        check(f"cancel of a {state} run, daemon down after {calls} calls: 503",
+              status == 503 and answer.get("cancelled") is False
+              and "ownership" not in str(answer), f"-> {status} {answer}")
+    docker = FakeDocker()
+    docker.containers["some-run"] = "foreign"
+    server, url = serve(docker_runtime(docker))
+    try:
+        status, answer = _ask(url, "/v1/runs/some-run/cancel")
+    finally:
+        server.shutdown()
+        server.server_close()
+    check("a container that is not ours is still refused with 409",
+          status == 409 and "ownership" in str(answer), f"-> {status} {answer}")
+
+
+def test_leftovers_are_looked_for_once_docker_is_back() -> None:
+    class Listing(FakeDocker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.looked = 0
+
+        def __call__(self, argv, **kwargs):
+            if argv[1] == "ps" and not self.down:
+                self.looked += 1
+                return subprocess.CompletedProcess(
+                    argv, 0, "\n".join(f"codecalc-{r}" for r in self.containers), "")
+            if argv[1] == "ps":
+                return subprocess.CompletedProcess(argv, 1, "", "Cannot connect")
+            return super().__call__(argv, **kwargs)
+
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    body = json.dumps({"language": "python3", "code": "x"}).encode()
+    for first in ("health", "execute"):
+        docker = Listing()
+        docker.containers["from-before"], docker.down = "running", True
+        service = StrictService(token=TOKEN, runtime=docker_runtime(docker))
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            service.recover_orphans()
+            down = service.dispatch("GET", "/v1/health", headers, b"")[1]
+            docker.down = False
+            if first == "health":
+                up = service.dispatch("GET", "/v1/health", headers, b"")[1]
+                check("health is ready once Docker is back and the leftovers are gone",
+                      up["ready"] is True and "from-before" not in docker.containers, f"-> {up}")
+            status, _ = service.dispatch("POST", "/v1/runs/new/execute", headers, body)
+            service.dispatch("GET", "/v1/health", headers, b"")
+        check(f"{first} first: not ready while Docker is down", down["ready"] is False)
+        check(f"{first} first: the leftovers go before the first run, and once",
+              status == 200 and "from-before" not in docker.containers and docker.looked == 1,
+              f"-> {status} {docker.containers} looked {docker.looked} times")
+        check(f"{first} first: stderr says both", "skipped" in said.getvalue()
+              and "recovered 1" in said.getvalue(), f"-> {said.getvalue()!r}")
+
+
+def test_waiting_for_a_worker_does_not_use_up_the_runs_time() -> None:
+    release = threading.Event()
+
+    class Slow(providers.RemoteStrictExecutionProvider):
+        def execute_managed(self, run_id, spec):
+            if spec.code == "first":
+                release.wait(30)
+            return {"ok": True, "verdict": "OK", "stdout": spec.code, "unenforced": []}
+
+        def cleanup(self, run_id):
+            return None
+
+    provider = Slow(client_platform="macos", base_url="https://strict.example",
+                    authorization=f"Bearer {TOKEN}", transport=lambda *_a: {})
+    registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
+    registry.register(provider)
+    saved = providers.MANAGED_RUN_OVERHEAD_S
+    providers.MANAGED_RUN_OVERHEAD_S = 0
+    try:
+        with run_state_dir("codecalc-strict-queue-") as root:
+            supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root), workers=1)
+            service = execution_service.ExecutionService(registry, supervisor=supervisor)
+            first = supervisor.start(providers.ComputationSpec("python3", "first", timeout=30))
+            threading.Timer(2.5, release.set).start()
+            try:
+                result = service.execute(providers.ComputationSpec("python3", "second", timeout=1))
+            except TimeoutError as exc:
+                result = {"raised": repr(exc)}
+            release.set()
+            supervisor.wait(first.run_id, timeout=30)
+    finally:
+        providers.MANAGED_RUN_OVERHEAD_S = saved
+        release.set()
+    check("a run that had to wait for a worker keeps its result",
+          result.get("stdout") == "second", f"-> {result}")
 
 
 def _runsc_registered() -> bool:
@@ -1257,5 +1371,8 @@ if __name__ == "__main__":
     test_the_client_waits_as_long_as_the_service_may_take()
     test_serve_strict_starts_without_docker()
     test_cancel_without_docker_is_a_clear_503()
+    test_cancel_while_the_daemon_is_down_is_a_503()
+    test_leftovers_are_looked_for_once_docker_is_back()
+    test_waiting_for_a_worker_does_not_use_up_the_runs_time()
     test_real_runsc_end_to_end()
     sys.exit(1 if FAILS else 0)

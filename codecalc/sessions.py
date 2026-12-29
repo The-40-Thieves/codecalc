@@ -3772,6 +3772,7 @@ class Worker:
                     return {"ok": False, "error": f"{self.language} worker timed out",
                             "verdict": "TLE"}
                 if line == "":
+                    self.close()  # it ended, or can never answer again
                     return {"ok": False, "error": "worker closed", "verdict": "RTE"}
                 out = json.loads(line)
             except (OSError, json.JSONDecodeError, ValueError) as exc:
@@ -3828,6 +3829,9 @@ class Worker:
             self._closed = True
         try:
             executor._kill_group(self.proc)
+            # That returns as soon as the worker has ended. What it started may
+            # still be there, for example because it ignores SIGTERM.
+            executor._reap_group(self.proc)
         except Exception:
             with contextlib.suppress(Exception):
                 self.proc.kill()

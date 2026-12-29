@@ -407,8 +407,8 @@ look — a squat, a race — is left untouched), and force-removes the rest.
 If the containers cannot be listed, because Docker is down or there is no
 `docker` program, stderr says that the recovery was skipped and why. The service
 still starts. As long as Docker does not answer, `/v1/health` reports
-`ready: false` and no run is started. Restart the service once Docker is there,
-so that the recovery runs.
+`ready: false` and no run is started. Once Docker is there, the service looks
+for them again before it reports ready or starts the first run.
 
 You do not need to run this by hand in the ordinary case — restarting the
 service is enough. If you want to check it worked, `serve-strict`'s stderr
