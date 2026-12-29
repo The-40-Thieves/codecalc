@@ -211,6 +211,14 @@ def grade_verify_optimization(result: dict, language: str) -> dict:
     basis = (f"cross-checked: original and candidate independently agreed on "
              f"{matched}/{total} test input(s) under {language} execution; "
              f"speed measured at {ratio}x (median) across {sizes_measured} size(s)")
+    # How far the agreement reaches: the timed sizes are inputs too, and a very
+    # fast candidate also runs at larger ones where the original never did.
+    compared = result.get("outputs_compared") or {}
+    if compared.get("up_to") is not None:
+        basis += f"; outputs compared up to size {compared['up_to']}"
+        if compared.get("not_compared_count"):
+            basis += (f", not at {compared['not_compared_count']} other size(s) the "
+                      f"candidate ran at")
     # `inference` is present on every result produced by the current
     # optimization.py (it is what `accepted=True` now actually rests on —
     # see this function's docstring), but this reads it defensively rather
