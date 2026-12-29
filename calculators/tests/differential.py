@@ -292,12 +292,15 @@ FRACTION = re.compile(r"-?\d+(?:/\d+)?")
 
 
 @contextlib.contextmanager
-def nudged(way):
-    """libm as it might be elsewhere: every result MAX_ULPS further towards
-    `way`, which is 1 or -1."""
+def nudged(which, way):
+    """libm as it might be elsewhere: the result of call number `which` is
+    MAX_ULPS further towards `way`, which is 1 or -1. Gives a list that holds
+    the number of calls so far."""
+    calls = [0]
 
     def move(x):
-        return x + way * MAX_ULPS * math.ulp(x)
+        calls[0] += 1
+        return x + way * MAX_ULPS * math.ulp(x) if calls[0] == which else x
 
     def off(fn):
         def call(*args):
@@ -312,42 +315,63 @@ def nudged(way):
         before = exact._FLOAT_FUNCS_USED.count("**")
         value = power(a, b)
         if exact._FLOAT_FUNCS_USED.count("**") > before:
-            value = Fraction(str(move(float(value))))
+            x = float(value)
+            value = value if (y := move(x)) == x else Fraction(str(y))
         return value
 
     try:
         exact._FUNCS.update({name: off(funcs[name]) for name in LIBM & funcs.keys()})
         exact._BIN[ast.Pow] = powered
-        yield
+        yield calls
     finally:
         exact._FUNCS.update(funcs)
         exact._BIN[ast.Pow] = power
 
 
+def shifts(work):
+    """`(call, result)` of `work()` with each libm call in it nudged on its own,
+    one way and then the other: moved together, two calls can cancel. The result
+    is None where that leaves a function's domain."""
+    with nudged(0, 0) as calls:
+        work()
+    for which in range(1, calls[0] + 1):
+        for way in (1, -1):
+            with nudged(which, way):
+                try:
+                    result = work()
+                except Exception:
+                    result = None
+            yield which, result
+
+
 def cancelled(expr):
     """How far a `%` can amplify a last digit in `expr`. Once the quotient is
     past 2**40 the remainder keeps none of the dividend's digits. Both operands
-    are worked out again with libm nudged: the remainder may move as far as they
-    did, and anywhere below the divisor only if that carries it over a multiple."""
+    are worked out again with libm nudged, one call at a time: the remainder may
+    move as far as they did in all, and anywhere below the divisor only if that
+    carries it over a multiple or if a nudge has no result."""
     total = Fraction(0)
     try:
         lines = expr.encode("utf-8").splitlines(keepends=True)
         for node in ast.walk(ast.parse(expr, mode="eval")):
             if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)):
                 continue
-            sides = (node.left, node.right)
+            work = lambda node=node: [exact._num(exact._ev(side, lines)) for side in (node.left, node.right)]  # noqa: E731
             exact._FLOAT_FUNCS_USED.clear()
-            a, b = (exact._num(exact._ev(side, lines)) for side in sides)
+            a, b = work()
             # Between exact numbers the remainder is exact too.
             if not LIBM.intersection(exact._FLOAT_FUNCS_USED) or abs(a) <= abs(b) * 2**40:
                 continue
-            by_a = by_b = Fraction(0)
-            for way in (1, -1):
-                with nudged(way):
-                    x, y = (exact._num(exact._ev(side, lines)) for side in sides)
-                by_a, by_b = max(by_a, abs(x - a)), max(by_b, abs(y - b))
-            moved, left = by_a + by_b * abs(a / b), abs(a % b)
-            total += abs(b) if moved >= min(left, abs(b) - left) else moved
+            by_a, by_b = collections.Counter(), collections.Counter()
+            lost = False
+            for which, moved in shifts(work):
+                if moved is None:
+                    lost = True
+                    continue
+                by_a[which] = max(by_a[which], abs(moved[0] - a))
+                by_b[which] = max(by_b[which], abs(moved[1] - b))
+            most, left = sum(by_a.values()) + sum(by_b.values()) * abs(a / b), abs(a % b)
+            total += abs(b) if lost or most >= min(left, abs(b) - left) else most
     except Exception:  # an expression Python refuses has no slack
         return Fraction(0)
     return total
@@ -390,7 +414,20 @@ def libm_ran(texts):
     return bool(LIBM & used)
 
 
-def quoted_digits(args, py, rs):
+def quote_slack(tool, args, quotes):
+    """How far each number that Python's refusal quotes moves with libm nudged.
+    One worked out exactly does not move."""
+    slack = [collections.Counter() for _ in quotes]
+    for which, result in shifts(lambda: run_python((tool, args))):
+        found = FRACTION.findall(str(result.get("error"))) if result else []
+        if len(found) != len(quotes):
+            continue
+        for moves, x, y in zip(slack, quotes, found, strict=True):
+            moves[which] = max(moves[which], abs(Fraction(x) - Fraction(y)))
+    return [sum(moves.values()) for moves in slack]
+
+
+def quoted_digits(tool, args, py, rs):
     """Two refusals that differ only in a rounded number they quote."""
     a, b = py["error"], rs["error"]
     if not libm_ran([args[k] for k in ("expr", "a", "b") if k in args]):
@@ -399,14 +436,20 @@ def quoted_digits(args, py, rs):
         return None
     if not all(same(py[k], rs[k]) for k in py if k != "error"):
         return None
-    pairs = [(x, y) for x, y in zip(FRACTION.findall(a), FRACTION.findall(b), strict=True) if x != y]
-    # An integer in a refusal is taken as a count or a size worked out exactly. One
-    # that came from libm, as in `1 << expm1(49)`, is then rejected as well.
-    if not pairs or any("/" not in x or "/" not in y for x, y in pairs):
+    quotes = FRACTION.findall(a), FRACTION.findall(b)
+    pairs = [(x, y) for x, y in zip(*quotes, strict=True) if x != y]
+    if not pairs:
         return None
-    expr = " + ".join(args.values())
-    if not all(close(args.get("expr", expr), x, y) for x, y in pairs):
-        return None
+    expr = args.get("expr", " + ".join(args.values()))
+    if all("/" in x and "/" in y for x, y in pairs):
+        if not all(close(expr, x, y) for x, y in pairs):
+            return None
+    else:
+        # An integer in a refusal is mostly a count or a size worked out exactly,
+        # and may differ only as far as libm can move it, as in `1 << expm1(49)`.
+        slack = quote_slack(tool, args, quotes[0])
+        if any(abs(Fraction(x) - Fraction(y)) > most for x, y, most in zip(*quotes, slack, strict=True)):
+            return None
     return max(size_in_ulps(x, y) for x, y in pairs)
 
 
@@ -454,7 +497,7 @@ def last_digits(tool, args, py, rs):
     if py.keys() != rs.keys() or py["ok"] != rs["ok"]:
         return None
     if not py["ok"]:
-        return quoted_digits(args, py, rs)
+        return quoted_digits(tool, args, py, rs)
     if tool == "collision_probability":
         rest = [k for k in py if k not in ("probability", "percent")]
         if not all(same(py[k], rs[k]) for k in rest):
@@ -620,6 +663,18 @@ def ascii_only_refusal(tool, args, rs):
     return bad is not None and int(bad[1], 16) > 127
 
 
+#: This crate's refusal of a power of ten that Python builds and cannot print.
+EXPONENT_WORDS = "an exponent over the limit of 10000 is too large to write out"
+
+
+def long_exponent(text):
+    """Whether `text` is a non-zero number times a power of ten past that limit."""
+    found = re.fullmatch(r"\s*[+-]?([\d_]*)\.?([\d_]*)[eE]([+-]?[\d_]+)\s*", text)
+    if found is None or not (found[1] + found[2]).strip("0_"):
+        return False
+    return abs(int(found[3]) - len(found[2].replace("_", ""))) > 10_000
+
+
 Known = collections.namedtuple("Known", "name test examples")
 
 #: name, a test for `(tool, args, python, rust)`, and examples that must differ
@@ -631,8 +686,12 @@ KNOWN = [
         and raised(py, "ValueError")
         and DIGIT_LIMIT in py["text"]
         and refused(rs, "resource_exhausted")
-        and any(words in str(rs.get("error")) for words in (DIGIT_LIMIT, "too large to format")),
+        and (
+            any(words in str(rs.get("error")) for words in (DIGIT_LIMIT, "too large to format"))
+            or (rs.get("error") == EXPONENT_WORDS and any(map(long_exponent, a.values())))
+        ),
         [
+            ("percentage", {"part": "1e10001", "total": "3"}),
             ("percentage", {"part": "1e5000", "total": "1"}),
             ("compare_threshold", {"a": "1/25", "op": ">", "b": "-10**4299"}),
         ],
@@ -921,10 +980,55 @@ def forgeries():
         error = run_python(shift)["error"]
         yield f"a shift count off by one in {expr}", shift, changed(
             shift, error=error.replace("1" + "0" * 30, "1" + "0" * 29 + "1", 1))
+    shift = ("calc_exact", {"expr": "1 << expm1(49)"})
+    error = run_python(shift)["error"]
+    yield "a shift count from libm, too far off", shift, changed(shift, error=error.replace("5724950", "5724960"))
+    mixed = ("calc_exact", {"expr": "expm1(49) + (1 << 10**30)"})
+    error = run_python(mixed)["error"]
+    yield "an exact shift count beside a large libm value", mixed, changed(
+        mixed, error=error.replace("1" + "0" * 30, "1" + "0" * 29 + "1", 1))
+    for text in ("1e5000", "1.5e10001", "1/3"):
+        short = ("percentage", {"part": text, "total": "1"})
+        yield f"an exponent refusal of {text}", short, EXPONENT_REFUSAL
     sizes = ("data_sizes", {"n": 10**320})
     yield "sizes where Python overflows", sizes, {"ok": True, "bytes": 1, "exact": True}
     wide = ("collision_probability", {"items": 2, "bits": 1024})
     yield "a wrong chance where Python overflows", wide, {**expected_collision(2, 1024), "probability": 0.5}
+
+
+def honest():
+    """(name, case, a result that a different libm can give). These must pass."""
+
+    def moved(case, *swaps):
+        error = run_python(case)["error"]
+        for old, new in swaps:
+            if old not in error:
+                sys.exit(f"{case} no longer quotes {old}: {error}")
+            error = error.replace(old, new)
+        return {**run_python(case), "error": error}
+
+    def remainder(expr, value):
+        case = ("calc_exact", {"expr": expr})
+        return case, {**run_python(case), "value": value, "approx": value, "differs_from_decimal": False}
+
+    # One unit in the last place of expm1(49) further on.
+    count, bits = ("572495099500000", "572495099800000"), ("572495099500001", "572495099800001")
+    shift = ("calc_exact", {"expr": "1 << expm1(49)"})
+    yield "a shift count from libm", shift, moved(shift, count, bits)
+    power = ("calc_exact", {"expr": "2**expm1(49)"})
+    yield "an exponent from libm", power, moved(power, count)
+    sides = ("compare_threshold", {"a": "1 << expm1(49)", "op": ">", "b": "1"})
+    yield "a shift count from libm on one side", sides, moved(sides, count, bits)
+    yield "a remainder where two shifts cancel", *remainder("((atanh(0.5)-atanh(0.51))*10**30)%7", "5")
+    yield "a remainder where a shift leaves a domain", *remainder("(expm1(49)+asin(sin(pi/2)))%7", "3")
+    for text in ("1e10001", "-1.5e10002", "1e-10001"):
+        for case in (("percentage", {"part": text, "total": "3"}), ("percentage", {"part": "3", "total": text})):
+            yield f"the refusal of {case[1]}", case, EXPONENT_REFUSAL
+
+
+EXPONENT_REFUSAL = {"ok": False, "code": "resource_exhausted",
+                    "error": EXPONENT_WORDS,
+                    "remedy": errors.REMEDIES["resource_exhausted"]}  # fmt: skip
 
 
 def work_forgeries():
@@ -963,13 +1067,18 @@ def failure_messages(hung, one, pins):
 
 
 def self_test():
-    """Whether the comparison rejects every forged result and explains itself."""
+    """Whether the comparison rejects every forged result, accepts every honest one
+    and explains itself."""
     forged_cases = [(name, case, forged, None) for name, case, forged in forgeries()]
     forged_cases += list(work_forgeries())
     results = []
     for name, case, forged, raised_rs in forged_cases:
         verdict = judge(*case, run_python(case), forged, raised_rs)
-        results.append((name, verdict is None, verdict))
+        results.append((f"accepted a forged result: {name}", verdict is None, verdict))
+
+    for name, case, answer in honest():
+        verdict = judge(*case, run_python(case), answer)
+        results.append((f"rejected an honest result: {name}", verdict is not None, verdict))
 
     # A refusal whose second answer is right passes for its value, so it is the
     # pinned list that has to catch it.
@@ -1337,6 +1446,13 @@ def edge_cases():
     yield "radix_convert", {"value": "12.5"}
     for text in BOOLEANS:
         yield "truth_table", {"expression": text}
+    # Refused, and last digits that depend on the machine's libm: see honest().
+    for text in ["1e10001", "-1.5e10002", "1e-10001"]:
+        yield "percentage", {"part": text, "total": "3"}
+        yield "percentage", {"part": "3", "total": text}
+    for expr in ["1 << expm1(49)", "2**expm1(49)", "((atanh(0.5)-atanh(0.51))*10**30)%7", "(expm1(49)+asin(sin(pi/2)))%7"]:
+        yield "calc_exact", {"expr": expr}
+    yield "compare_threshold", {"a": "1 << expm1(49)", "op": ">", "b": "1"}
     for text in ["0e10001", "-0e10001", "+0e+10001", "0e-10001", "-0.000e-20000", "0.0e123456"]:
         yield "percentage", {"part": text, "total": "1"}
         yield "percentage", {"part": "1", "total": text}
