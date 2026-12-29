@@ -212,6 +212,9 @@ for typed, offered in [("gb", {"GB", "Gb", "Gbit"}), ("mw", {"mW", "MW"}),
                        ("hz", {"Hz"}), ("degc", {"degC"}), ("MEGAW", {"megawatt"})]:
     got = complete("unit", typed)
     check(f"unit completion of {typed!r}", offered <= set(got), f"-> {got}")
+check("unit completion puts the capitals as typed first",
+      (complete("unit", "mW")[0], complete("unit", "MW")[0]) == ("mW", "MW"),
+      f"-> {complete('unit', 'mW')}")
 check("language completion still reads case", complete("language", "PY") == [])
 
 r = server.convert_units(1, "furlong", "m")
