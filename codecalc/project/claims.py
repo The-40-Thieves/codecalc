@@ -686,13 +686,19 @@ def _disagree(tx: Tx, job_id: UUID, code_hash: str, run: Run) -> str | None:
     return f"full runs of the same port disagree: passed on {said['passed']}, failed on {said['failed']}"
 
 
-def reopen(tx: Tx, member_id: UUID, job_id: UUID, tries: int | None = None) -> bool:
+def reopen(tx: Tx, member_id: UUID, job_id: UUID, tries: int | None = None, *,
+           forget_failures: bool = False) -> bool:
     """An owner gives a job that waits for a person that many more tries; None is as
     many as the project gives a new job, which is also the most. That is one in
     `needs_person` or `differs`, or a free one that no machine is offered because
     of its tries or claims, which `stuck` lists. False for any other, as when
-    this is sent twice. What full runs said before contradicts none from now on, so
-    code that failed may be tried again."""
+    this is sent twice.
+
+    A job in `differs` starts afresh: what full runs said before contradicts none
+    from now on. One that is reopened for another reason does not, or a failure
+    could get lost on the way: the same code that failed a full run and passes one
+    now still ends in `differs`. `forget_failures` is for an owner who knows that
+    and wants to give that code another chance."""
     member = _owner(tx, member_id)
     project, _, job = _lock(tx, member, job_id, hold_still=False)
     allowed = project["tries_per_job"]
@@ -704,8 +710,9 @@ def reopen(tx: Tx, member_id: UUID, job_id: UUID, tries: int | None = None) -> b
             "from codecalc.jobs j cross join lateral codecalc.not_free(j, false) where j.id = %s", job_id):
         return False
     tx.execute("update codecalc.jobs set status = 'open', holder = null, lease_until = null, tries_used = %s, empty_claims = 0, "
-               "needs_person_reason = null, reopened_at = clock_timestamp(), updated_at = now() where id = %s",
-               allowed - tries, job_id)
+               "needs_person_reason = null, updated_at = now(), "
+               "reopened_at = case when %s then clock_timestamp() else reopened_at end where id = %s",
+               allowed - tries, forget_failures or job["status"] == "differs", job_id)
     # A person has looked. Below the limit it goes on: that was not why.
     tx.execute("update codecalc.withheld_texts set times = 0 where unit_id = %s and times >= %s",
                job["unit_id"], MAX_WITHHELD)

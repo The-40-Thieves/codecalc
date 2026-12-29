@@ -626,6 +626,20 @@ def late_runs(p: Project) -> None:
     said = add(tried)
     check("a guest cannot add a run to a try after its claim", said == "NotAllowed", (tried, said))
     mine = uuid.uuid4()
+    try:
+        with db.transaction() as tx:
+            # As if this one had begun in the same microsecond as the one with the attempt.
+            p.run(f"update codecalc.attempts set created_at = '{tx.now().isoformat()}' where id = '{tried}'")
+            tx.execute(RUN, uuid.uuid4(), tried, me, "visible", "passed", tx.value(VERSION, p.unit), 2, 0, None)
+        said = "added"
+    except errors.ProjectError as exc:
+        said = type(exc).__name__
+    check("... nor in another transaction that began at the same moment", said == "NotAllowed", said)
+    for column in ("made_in", "created_at"):
+        got = outcome(db, f"insert into codecalc.attempts (id, job_id, member_id, claim_number, outcome, route, code_hash, "
+                          f"{column}) values (gen_random_uuid(), %s, %s, 1, 'claim_lost', 'direct', '{HASH}', "
+                          f"{'pg_current_xact_id()' if column == 'made_in' else 'now()'})", held, me)
+        check(f"... nor say itself what {column} is", got == "NotAllowed", got)
     outcome(db, ATTEMPT, mine, held, me, 1, None)
     check("... but while it holds the claim", add(mine) == "added")
     _set(p, held, "lease_until = clock_timestamp()")

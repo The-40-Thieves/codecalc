@@ -333,9 +333,8 @@ begin
     end if;
     -- With its attempt, or while it still works on that. Later the callers of this
     -- function may wait for an owner's check, and a run would let them go on.
-    -- An attempt's created_at is when its transaction began, and no guest sets it.
     if not exists (select 1 from codecalc.attempts a join codecalc.jobs j on j.id = a.job_id
-                    where a.id = new.attempt_id and (a.created_at = now()
+                    where a.id = new.attempt_id and (a.made_in = pg_current_xact_id()
                           or (j.status = 'claimed' and j.holder = a.member_id and j.claim_number = a.claim_number
                               and j.lease_until > clock_timestamp()))) then
         raise exception 'a guest may only add a run together with its attempt, or while it holds that claim'

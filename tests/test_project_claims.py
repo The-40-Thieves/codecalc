@@ -1867,6 +1867,30 @@ check("a real mismatch takes a match away, also one that rests on other ports", 
       and statuses()["high"] == "open" and statuses()["top"] == "checking", (said, statuses()))
 guest.close()
 
+# With many matched above a change they go back without a look at each, but never
+# those in the same loop, or it would not end.
+new_world("a", "b", *(f"up{n}" for n in range(30)))
+calls("a", "b")
+calls("b", "a")
+for n in range(30):
+    calls(f"up{n}", "a")
+for name in jobs:
+    port(name, f"{name} 1")
+settle_all()
+query(url, f"update codecalc.jobs set status = 'open', matched_run_id = null where id = '{jobs['b']}'")
+full("a")
+for n in range(30):
+    full(f"up{n}")
+port("b", "b 2")
+full("b")
+now = collections.Counter(statuses().values())
+check("many above a port that was replaced: all go back but the one that matched", now == {"checking": 31, "matched": 1}
+      and statuses()["b"] == "matched", now)
+order = settle_all()
+check("... and all settle with one check each", len(order) == 31 and set(statuses().values()) == {"matched"}
+      and not wrongly_matched(), (len(order), statuses()))
+guest.close()
+
 # The same code again is the same port, whoever sends it.
 new_world("one")
 port("one", "X")
@@ -1875,6 +1899,20 @@ check("a failure is not retried away with the same code", said == ["settled open
 check("... only an owner's reopening starts afresh", owner.run(lambda tx: claims.reopen(tx, ann, jobs["one"])))
 said = [port("one", "X").job_status, full("one")]
 check("... and then the same code may pass", said == ["checking", "settled matched"], said)
+query(url, f"update codecalc.jobs set status = 'open', matched_run_id = null where id = '{jobs['one']}'")
+port("one", "V")
+full("one", "failed")
+query(url, f"update codecalc.jobs set empty_claims = 10 where id = '{jobs['one']}'")
+owner.run(lambda tx: claims.expire(tx, project))
+said = [statuses()["one"], owner.run(lambda tx: claims.reopen(tx, ann, jobs["one"])), port("one", "V").job_status, full("one")]
+check("reopened for another reason, the failure is still there", said == ["needs_person", True, "checking", "settled differs"], said)
+owner.run(lambda tx: claims.reopen(tx, ann, jobs["one"]))
+port("one", "U")
+full("one", "failed")
+query(url, f"update codecalc.jobs set status = 'needs_person' where id = '{jobs['one']}'")
+owner.run(lambda tx: claims.reopen(tx, ann, jobs["one"], forget_failures=True))
+said = [port("one", "U").job_status, full("one")]
+check("... unless the owner says that it is to be forgotten", said == ["checking", "settled matched"], said)
 query(url, f"update codecalc.jobs set status = 'open', matched_run_id = null where id = '{jobs['one']}'")
 port("one", "Y")
 said = [full("one", "failed"), port("one", "Z").job_status, full("one")]

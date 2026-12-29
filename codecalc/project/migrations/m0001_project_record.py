@@ -151,7 +151,8 @@ create table codecalc.jobs (
 comment on column codecalc.jobs.empty_claims is
     'claims in a row that ended without a stored result; from 10 on the job needs a person (not_free)';
 comment on column codecalc.jobs.reopened_at is
-    'when an owner last gave it new tries; full runs from before contradict no later one';
+    'when an owner last reopened it because full runs disagreed, or said that they are to be forgotten; '
+    'full runs from before contradict no later one';
 comment on column codecalc.jobs.tries_at_claim is
     'tries_used less the numbered attempts of the present claim; below 0 when the tries started again during it';
 create index jobs_to_hand_out on codecalc.jobs (project_id, status, language);
@@ -174,11 +175,13 @@ create table codecalc.attempts (
     tokens       bigint constraint attempts_tokens_not_negative check (tokens >= 0),
     cost_usd     numeric(12, 6) constraint attempts_cost_not_negative check (cost_usd >= 0),
     created_at   timestamptz not null default now(),
+    made_in      xid8 not null default pg_current_xact_id(),
     constraint attempts_try_unique unique (job_id, try_number),
     constraint attempts_counted_is_a_try check ((outcome = 'counted') = (try_number is not null))
 );
 comment on column codecalc.attempts.id is 'made on the machine, so that sending an attempt twice stores it once';
 comment on column codecalc.attempts.try_number is 'null when it arrived under an old claim number: evidence, not a try';
+comment on column codecalc.attempts.made_in is 'the transaction that stored it; no guest may write this';
 comment on column codecalc.attempts.outcome is 'what its machine was told, and is told again when it asks again';
 comment on column codecalc.attempts.cost_usd is 'as the agent reported it; null means unknown, not zero';
 
@@ -604,7 +607,7 @@ create trigger jobs_callers_go_back after update on codecalc.jobs for each row
 --     with their tries: their own code may be right, and has to be judged again.
 --     After take_back_callers there is none left to send;
 --   - when a job matches, or a call is added or taken away, those above it whose
---     run is outdated go back (send_outdated_to_check). Only those. In a loop the
+--     run is outdated go back (send_outdated_to_check). In a loop only those: the
 --     job that has just matched is above itself, and sending all of them back would
 --     never end. This ends: a check does not change a port, so nobody whose check
 --     was made with the present ones goes back again.
@@ -634,9 +637,9 @@ end $fn$;
 create function codecalc.send_outdated_to_check(changed uuid[], languages text[]) returns void language plpgsql as $fn$
 declare
     built uuid[];
+    ring  uuid[];
 begin
-    -- In two steps, or Postgres looks through all jobs for each one above: a
-    -- second, and not ten milliseconds, with 5,000 functions.
+    -- In two steps, or Postgres looks through all jobs for each one above.
     with recursive above(id, language) as (
         select l.unit_id, l.language from unnest(changed, languages) l(unit_id, language)
         union select d.unit_id, a.language from codecalc.unit_dependencies d join above a on d.depends_on = a.id)
@@ -644,6 +647,19 @@ begin
      where exists (select 1 from codecalc.jobs j where j.unit_id = a.id and j.language = a.language and j.status = 'matched');
     if built is null then
         return;
+    end if;
+    -- To compare means going through all that lies below, for each one: with 1,000
+    -- in one chain that took half a minute. So where many are matched they go back
+    -- without it. That is seldom a check too many, since something below them did
+    -- change, and never one too few. But those in a loop with what changed are
+    -- always compared, or a loop would never settle.
+    if cardinality(built) > 20 then
+        with recursive below(id) as (
+            select unnest(changed) union select x.depends_on from codecalc.unit_dependencies x join below b on x.unit_id = b.id)
+        select coalesce(array_agg(below.id), '{}') into ring from below where below.id = any(built);
+        update codecalc.jobs j set status = 'checking', matched_run_id = null, updated_at = now()
+         where j.unit_id = any(built) and j.unit_id <> all(ring) and j.language = any(languages) and j.status = 'matched';
+        built := ring;
     end if;
     update codecalc.jobs j set status = 'checking', matched_run_id = null, updated_at = now()
      where j.unit_id = any(built) and j.language = any(languages) and j.status = 'matched'
