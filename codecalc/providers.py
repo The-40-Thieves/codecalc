@@ -959,6 +959,9 @@ class RemoteStrictExecutionProvider:
         loopback = parsed.hostname in {"127.0.0.1", "::1", "localhost"}
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("remote strict provider credentials belong in Authorization")
+        # Every request path is added at the end of this address.
+        if "?" in self.base_url or "#" in self.base_url:
+            raise ValueError("remote strict provider URL cannot have a query or a fragment")
         if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
             raise ValueError("remote strict provider requires HTTPS (HTTP is loopback-only)")
         host = parsed.netloc.lower().removesuffix(

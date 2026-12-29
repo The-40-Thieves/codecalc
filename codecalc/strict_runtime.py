@@ -510,6 +510,11 @@ class DockerGVisorRuntime:
             raise StrictCleanupFailed(
                 "Docker did not answer in time; the strict container may still be there"
             ) from None
+        except OSError as exc:
+            raise StrictCleanupFailed(
+                "Docker could not be run; the strict container may still be there "
+                f"({exc.strerror or type(exc).__name__})"
+            ) from None
 
     def _remove(self, run_id: str) -> bool:
         owned = self._owned(run_id)

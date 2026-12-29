@@ -15,6 +15,7 @@ from codecalc.strict_runtime import (
     _GVISOR_HOST_OVERHEAD,
     DockerGVisorRuntime,
     GVisorConfig,
+    StrictCleanupFailed,
     StrictImageUnavailable,
     StrictRuntimeUnavailable,
     _effective_pids_limit,
@@ -610,6 +611,18 @@ def test_recover_orphans_reports_what_it_could_not_remove() -> None:
     check("with Docker's reason", "device busy" in said.getvalue())
 
 
+def test_a_docker_that_cannot_be_started_is_a_failed_cleanup() -> None:
+    """Anything else would cost the result of a run that has finished."""
+    def runner(argv, **_kwargs):
+        raise OSError(24, "Too many open files")
+
+    runtime = DockerGVisorRuntime(GVisorConfig(image=IMAGE), runner=runner)
+    expect_raises(
+        "cleanup without a process to spare", StrictCleanupFailed, "Too many open files",
+        lambda: runtime.cleanup("r1"),
+    )
+
+
 def test_recover_orphans_reports_a_docker_that_does_not_answer() -> None:
     def runner(argv, **_kwargs):
         raise subprocess.TimeoutExpired(argv, 10)
@@ -716,6 +729,7 @@ def test_execute_with_no_stdin_still_sees_eof_live() -> None:
 if __name__ == "__main__":
     test_config_requires_digest_pinned_image()
     test_probe_requires_registered_runsc_and_cgroup_v2()
+    test_a_docker_that_cannot_be_started_is_a_failed_cleanup()
     test_probe_reports_versioned_gvisor_attestation()
     test_launch_is_shell_free_and_applies_every_outer_limit()
     test_empty_stdin_launch_is_unchanged_from_before_the_bind_mount()

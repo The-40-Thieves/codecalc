@@ -12,7 +12,7 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import contract, errors, executor
@@ -365,6 +365,9 @@ class _Run:
     #: False while the record on disk is behind this one because writing it
     #: failed; whatever touches the run next tries again (`_save`).
     saved: bool = True
+    #: Held during the provider's cleanup of this run, which can take as long
+    #: as a remote service takes to answer. The supervisor's own lock is not.
+    cleaning: threading.Lock = field(default_factory=threading.Lock)
 
 
 class CodedRunFailure(Exception):
@@ -949,10 +952,12 @@ class RunSupervisor:
     def cleanup(self, run_id: str) -> dict:
         with self._lock:
             run = self._get(run_id)
-            if run.cleaned:
-                if not run.saved:
-                    self._save(run)
-                return {"run_id": run_id, "cleaned": True, "already_cleaned": True}
+        with run.cleaning:
+            with self._lock:
+                if run.cleaned:
+                    if not run.saved:
+                        self._save(run)
+                    return {"run_id": run_id, "cleaned": True, "already_cleaned": True}
             # Capability-gated, mirroring recover_orphans() below — which has
             # always checked this before calling provider.cleanup(). This site
             # did not, and every provider that does not advertise `cleanup`
@@ -967,10 +972,11 @@ class RunSupervisor:
             # provider a caller selects, which is what surfaced it.
             if run.provider.describe()["capabilities"].get("cleanup"):
                 run.provider.cleanup(run_id)
-            run.cleaned = True
-            run.state = "cleaned"
-            self._save(run)
-            self._prune()
+            with self._lock:
+                run.cleaned = True
+                run.state = "cleaned"
+                self._save(run)
+                self._prune()
             return {"run_id": run_id, "cleaned": True, "already_cleaned": False}
 
     def _is_of_a_configured_service(self, record: dict) -> bool:

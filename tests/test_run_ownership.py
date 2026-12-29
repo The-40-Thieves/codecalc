@@ -874,6 +874,14 @@ def test_what_identifies_a_service() -> None:
     check("a path of only a slash adds nothing", identity("https://one.example/") == root)
     check("any other path is part of it",
           identity("https://one.example/strict") != root)
+    for url in ("https://one.example/?a=1", "https://one.example#x", "https://one.example?"):
+        try:
+            identity(url)
+            refused = ""
+        except ValueError as exc:
+            refused = str(exc)
+        check(f"an address that request paths cannot be added to is refused: {url}",
+              "query" in refused, refused)
 
 
 def test_an_unreadable_refusal_is_a_failed_cancel() -> None:
