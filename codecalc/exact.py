@@ -23,7 +23,7 @@ from fractions import Fraction
 from . import errors
 from .guarded import guarded_call
 from .optional import require
-from .safe_expr import MAX_NUMERIC_DIGITS, classify_unsafe, safe_parse
+from .safe_expr import MAX_NUMERIC_DIGITS, classify_unsafe, read_names, safe_parse
 
 getcontext().prec = 50
 
@@ -1335,13 +1335,17 @@ def _algebraic_equiv(a: str, b: str) -> dict:
             return errors.error_result(
                 errors.code_for_safe_expr_category(_category), f"{_name}: {_message}")
         _parsed[_name] = _value
+    note, refusal = read_names([a, b])
+    if refusal:
+        return errors.error_result(errors.VALIDATION, refusal)
     ea, eb = _parsed["a"], _parsed["b"]
     diff = sp.simplify(ea - eb)
     identical = diff == 0
     return {"ok": True, "a": str(ea), "b": str(eb),
             "identical": bool(identical), "difference": str(diff),
             "caveat": ("identity over symbolic reals says nothing about float "
-                       "rounding, integer truncation or modular overflow") if not identical else None}
+                       "rounding, integer truncation or modular overflow") if not identical else None,
+            **({"note": note} if note else {})}
 
 
 def _solve_expression(expr: str, var: str = "x") -> dict:
@@ -1373,6 +1377,10 @@ def _solve_expression(expr: str, var: str = "x") -> dict:
                 _category, _message = _err
                 return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
             eq = sp.Eq(val, 0)
+        note, refusal = read_names(expr.split("=", 1) if "==" not in expr else [expr],
+                                   [var.strip()])
+        if refusal:
+            return errors.error_result(errors.VALIDATION, refusal)
         sym = sp.Symbol(var.strip())
         solutions = sp.solve(eq, sym)
     except Exception as exc:
@@ -1381,7 +1389,8 @@ def _solve_expression(expr: str, var: str = "x") -> dict:
         # digit-limit ValueError reports as `internal` (GH #326, THE-1091).
         return errors.error_result(errors.classify(exc), str(exc))
     return {"ok": True, "equation": str(eq), "variable": var,
-            "solutions": [str(s) for s in solutions]}
+            "solutions": [str(s) for s in solutions],
+            **({"note": note} if note else {})}
 
 
 def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
@@ -1411,6 +1420,9 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
                 _category, _message = _err
                 return errors.error_result(
                     errors.code_for_safe_expr_category(_category), f"point: {_message}")
+        note, refusal = read_names([expr, point], [var.strip()])
+        if refusal:
+            return errors.error_result(errors.VALIDATION, refusal)
         result = sp.limit(e, sym, pt)
     except Exception as exc:
         # errors.classify(), not a bare str(exc) -- see _eval_exact's catch
@@ -1418,7 +1430,8 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
         # digit-limit ValueError reports as `internal` (GH #326, THE-1091).
         return errors.error_result(errors.classify(exc), str(exc))
     return {"ok": True, "expression": str(e), "variable": var,
-            "point": str(pt), "limit": str(result)}
+            "point": str(pt), "limit": str(result),
+            **({"note": note} if note else {})}
 
 
 def _simplify_expression(expr: str) -> dict:
@@ -1432,11 +1445,15 @@ def _simplify_expression(expr: str) -> dict:
     if _err:
         _category, _message = _err
         return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
+    note, refusal = read_names([expr])
+    if refusal:
+        return errors.error_result(errors.VALIDATION, refusal)
     try:
         return {"ok": True, "original": str(e),
                 "simplified": str(sp.simplify(e)),
                 "factored": str(sp.factor(e)),
-                "expanded": str(sp.expand(e))}
+                "expanded": str(sp.expand(e)),
+                **({"note": note} if note else {})}
     except Exception as exc:
         # errors.classify(), not a bare str(exc) -- see _eval_exact's catch
         # above for why a catch-all that skips it is how a CPython

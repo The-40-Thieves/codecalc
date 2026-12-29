@@ -20,7 +20,7 @@ moves the search. Hence a screen on the INPUT, in the same spirit as the
 recursive-descent `_BoolParser` that replaced that eval.
 
 WHY TOKENS AND NOT `ast.parse`:
-`_math_transforms()` enables `implicit_multiplication_application`, so SymPy
+`math_transforms()` enables implicit multiplication and application, so SymPy
 legitimately accepts `2x`, `sin x` and `x y` — none of which are valid Python.
 Screening with `ast.parse` would reject expressions the tool is documented to
 support. Tokenising checks the raw string against a closed grammar without
@@ -89,9 +89,12 @@ are correctly out of scope for THIS ticket and are not addressed here.
 from __future__ import annotations
 
 import io
+import itertools
+import keyword
 import math
 import re
 import tokenize
+import unicodedata
 
 #: Keywords that would reintroduce evaluation or control flow. `and`, `or`,
 #: `not`, `True` and `False` are deliberately ABSENT: evaluate_expression is
@@ -3286,8 +3289,9 @@ def _deferred_global_dict() -> dict:
             frozenset(_EFT5.operators.values())
             | frozenset(_EFT5.relational_operators.values())
             # `Number` and `Rational` are emitted by SymPy's OWN token
-            # transformers too (`split_symbols` writes `Number('5')` for
-            # the digits of `I5`; `auto_number` writes `Rational(...)`),
+            # transformers too (`split_symbols` wrote `Number('5')` for
+            # the digits of `I5` until THE-2130; `auto_number` writes
+            # `Rational(...)`), and a caller can write `Number(5)`,
             # so they must stay real constructors here for the same
             # reason as `Integer`/`Float`/`Symbol`: an inert `Number(5)`
             # stand-in is an opaque Pow base that dodges BOTH the digit
@@ -3442,10 +3446,192 @@ def _expression_touches_table_or_unprotected_operator(expression: str) -> bool:
     return bool(transformed_result)
 
 
+# ── how a name is read ─────────────────────────────────────────────────────
+# SymPy's `implicit_multiplication_application` bundles FOUR steps, and the
+# first, `split_symbols`, breaks every unknown name into its letters. With it,
+# `abs(x)` was `a*b*s*x`, `log10(1000)` was `10000*g*l*o`, `x1 + x2` was `3*x`
+# and "rate" equalled "tear", all reported as `ok: true` (THE-2130). A caller
+# who writes `rate` means one quantity, so the step is gone. The rules now:
+#
+#   2x, 2(x+1), (x+1)(x-1), x y   products, as before: nothing else is meant
+#   rate, x1, tax_rate, alpha     one symbol, whatever its length
+#   xy                            one symbol too. It MAY have meant x*y, so it
+#                                 is never read silently: `read_names` puts it
+#                                 in the result's `note`, and refuses when the
+#                                 request itself uses x and y on their own, or
+#                                 asks for an x that only occurs inside `xy`
+#   x3y (as in 2x3y)              refused: a name or a product, no way to tell
+#   abs(x), log10(x), ...         the SymPy function of that meaning, below
+#   foo(x), x(x+1)                refused: a call of a function nobody defined,
+#                                 or a product missing its `*`; the caller knows
+#   beta, gamma, zeta             SymPy functions. They need their parentheses,
+#                                 and are refused as variables
+#   pi, E, I, oo, S, N, ...       SymPy's own meaning, as before
+
+#: Common spellings of functions SymPy has under another name. Renamed as
+#: TOKENS, before a tree exists, so every tree-level bound below sees exactly
+#: what it would have seen had the caller written SymPy's name. The token-level
+#: tables read the caller's spelling, so a target must not be in either of
+#: them (tests/test_algebra_names.py asserts it).
+_FUNCTION_ALIASES = {
+    "abs": "Abs", "ceil": "ceiling", "min": "Min", "max": "Max",
+    "arcsin": "asin", "arccos": "acos", "arctan": "atan",
+}
+
+#: `log10(x)` becomes `log(x, 10)`.
+_LOG_BASES = {"log10": "10", "log2": "2"}
+
+#: Common functions with no single SymPy meaning, and what to write instead.
+_FUNCTION_HINTS = {
+    "round": ("round() is not supported, because rounding rules differ on ties; "
+              "write floor(x + 1/2) to round halves up"),
+    "pow": "pow() is not supported; write a**b",
+}
+
+
+#: `x3y`, which is what is left of `2x3y` once the tokenizer has taken the 2:
+#: as one name it would hide a product, so it is refused.
+_LETTER_DIGIT_LETTER = re.compile(r"[^\W\d_](?:[0-9]+[^\W\d_])+[0-9]*")
+
+
+def _names_in(expression: str) -> list[tuple[str, tuple[int, str]]]:
+    """Every NAME token, with the (type, text) of the token after it.
+
+    Line breaks and comments between the two are skipped: `(foo` newline
+    `(x))` is still a call of foo.
+    """
+    skip = (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT)
+    tokens = [(t.type, t.string)
+              for t in tokenize.generate_tokens(io.StringIO(expression).readline)
+              if t.type not in skip]
+    return [(tok[1], after) for tok, after in itertools.pairwise(tokens) if tok[0] == tokenize.NAME]
+
+
+def _is_word(name: str) -> bool:
+    """True, and, or, not: syntax, not names."""
+    return name in ("True", "False", "None") or keyword.iskeyword(name)
+
+
+def _is_sympy_name(name: str, namespace: dict) -> bool:
+    """Whether SymPy's `auto_symbol` leaves `name` alone rather than making a
+    Symbol of it. The same test it applies: a submodule such as `core` is in
+    the namespace too, and still becomes a Symbol."""
+    obj = namespace.get(name)
+    from sympy import Basic
+    from sympy.assumptions.ask import AssumptionKeys
+
+    return isinstance(obj, (AssumptionKeys, Basic, type)) or callable(obj)
+
+
+def _is_greek(name: str) -> bool:
+    try:
+        return bool(unicodedata.lookup("GREEK SMALL LETTER " + name))
+    except KeyError:
+        return False
+
+
+def _name_violation(expression: str, local_dict: dict | None) -> str | None:
+    """Reason a name in this already-screened expression has no safe reading."""
+    namespace = safe_global_dict()
+    for name, (after_type, after) in _names_in(expression):
+        if _is_word(name) or name in (local_dict or {}):
+            continue
+        if not name.isidentifier():
+            # Python 3.12's tokenizer hands `x²` over as one NAME. It is no
+            # name, and as a symbol it would hide the power the caller wrote.
+            return f"'{name}' is not a name; write a power as x**2"
+        if _LETTER_DIGIT_LETTER.fullmatch(name) and name not in namespace:
+            return (f"'{name}' could be a name or a product: write "
+                    f"{'*'.join(re.findall('[0-9]+|[^0-9]', name))} for the product, or rename it")
+        called = after == "("
+        applied = after_type == tokenize.NUMBER or (
+            after_type == tokenize.NAME and not _is_word(after))
+        if name in _FUNCTION_HINTS and (called or applied):
+            return _FUNCTION_HINTS[name]
+        if name in _FUNCTION_ALIASES or name in _LOG_BASES:
+            if applied:
+                return f"'{name}' needs parentheses around its argument: {name}(...)"
+        elif _is_sympy_name(name, namespace):
+            if _is_greek(name) and callable(namespace[name]) and not called:
+                return (f"'{name}' is a SymPy function here, not a variable: call it as "
+                        f"{name}(...), or rename the variable, for example {name}_1")
+        elif called:
+            return (f"unknown function '{name}': if a product was meant, write "
+                    f"{name}*(...); otherwise use a function SymPy defines")
+    return None
+
+
+def read_names(parts: list[str], variables: list[str] | tuple = ()) -> tuple[str | None, str | None]:
+    """How the names in one request were read: `(note, refusal)`.
+
+    `parts` are all the expressions of ONE request, each already accepted by
+    `safe_parse`; `variables` are the names it asks to solve for. Looks across
+    all of them, which `safe_parse` cannot: `xy` alone is a fair name, but
+    `xy` compared with `x*y` is a product that lost its `*`.
+    """
+    namespace = safe_global_dict()
+    used, unknown = set(variables), []
+    for part in parts:
+        for name, (_, after) in _names_in(part):
+            if _is_word(name) or (after == "(" and (name in _FUNCTION_ALIASES
+                                                    or name in _LOG_BASES)):
+                continue
+            used.add(name)
+            if not _is_sympy_name(name, namespace) and name not in unknown:
+                unknown.append(name)
+    # An underscore or a Greek letter's name was never split, and no one means
+    # a product by it.
+    whole = [n for n in unknown if len(n) > 1 and "_" not in n and not _is_greek(n)]
+    for name in whole:
+        if name.isalpha() and set(name) <= used:
+            return None, (f"'{name}' is read as one name, but {', '.join(sorted(set(name)))} "
+                          f"also appear on their own: write {'*'.join(name)} for the product, "
+                          "or rename it")
+    for var in variables:
+        if _is_sympy_name(var, namespace):
+            return None, (f"cannot use '{var}' as the variable: SymPy already defines it; "
+                          f"rename it in the expression too, for example {var}_1")
+        if len(var) == 1 and var not in unknown:
+            for name in whole:
+                if var in name:
+                    return None, (f"'{var}' does not appear on its own: '{name}' is read as one "
+                                  f"name; write {'*'.join(name)} if a product was meant")
+    if not whole:
+        return None, None
+    return ("read as one name each, not as a product of letters: "
+            f"{', '.join(whole)} (write x*y for a product)"), None
+
+
+def _rename_functions(tokens: list, local_dict: dict, global_dict: dict) -> list:
+    """The transformation that applies `_FUNCTION_ALIASES` and `_LOG_BASES`.
+
+    Only a CALL is renamed, so `min*60` keeps a variable called min.
+    """
+    result: list = []
+    open_parens: list = []  # per open "(": the base to append, or None
+    base = None
+    for i, (kind, text) in enumerate(tokens):
+        if (kind == tokenize.NAME and text not in local_dict
+                and tokens[i + 1:i + 2] == [(tokenize.OP, "(")]):
+            base = _LOG_BASES.get(text)
+            text = "log" if base else _FUNCTION_ALIASES.get(text, text)
+        elif (kind, text) == (tokenize.OP, "("):
+            open_parens.append(base)
+            base = None
+        elif (kind, text) == (tokenize.OP, ")") and open_parens:
+            closing = open_parens.pop()
+            if closing:
+                result += [(tokenize.OP, ","), (tokenize.NUMBER, closing)]
+        result.append((kind, text))
+    return result
+
+
 #: The `parse_expr` transformations every safe-parse call site enables:
 #: implicit multiplication (`2x`) and `^` as power. A single cached tuple
 #: rather than logic.py/linalg.py/exact.py each keeping their own
-#: copy — three copies is how one of them drifts unnoticed.
+#: copy — three copies is how one of them drifts unnoticed. The three
+#: implicit steps are `implicit_multiplication_application` without its
+#: `split_symbols`; see "how a name is read" above.
 _MATH_TRANSFORMS = None
 
 
@@ -3454,13 +3640,14 @@ def math_transforms():
     if _MATH_TRANSFORMS is None:
         from sympy.parsing.sympy_parser import (
             convert_xor,
-            implicit_multiplication_application,
+            function_exponentiation,
+            implicit_application,
+            implicit_multiplication,
             standard_transformations,
         )
-        _MATH_TRANSFORMS = standard_transformations + (
-            implicit_multiplication_application,
-            convert_xor,
-        )
+        _MATH_TRANSFORMS = (_rename_functions, *standard_transformations,
+                            implicit_multiplication, implicit_application,
+                            function_exponentiation, convert_xor)
     return _MATH_TRANSFORMS
 
 
@@ -3536,7 +3723,8 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
     of a caller string reaching SymPy — this is that logic, factored out:
 
       1. `classify_unsafe` — the syntax denylist above (attribute access,
-         string literals, leading underscores, ...).
+         string literals, leading underscores, ...), then `_name_violation`
+         — a call of an unknown function has no reading worth guessing.
       2. `parse_expr(..., evaluate=False)` through `_deferred_global_dict()`
          (`scan_shape`, inert stand-ins — see that function's own docstring
          and `_DEFERRED_STANDIN_NAMES`'s), fed to `reject_explosive`, FIRST
@@ -3624,6 +3812,9 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
     cls = classify_unsafe(expression)
     if cls:
         return None, cls
+    unreadable = _name_violation(expression, local_dict)
+    if unreadable:
+        return None, (CATEGORY_VALIDATION, unreadable)
     from sympy.parsing.sympy_parser import parse_expr
 
     # THE-1095 round 2: this MUST be the only parse that runs before a

@@ -48,7 +48,7 @@ import math
 from . import errors
 from .guarded import guarded_call
 from .optional import require
-from .safe_expr import classify_unsafe, safe_parse
+from .safe_expr import classify_unsafe, read_names, safe_parse
 
 #: Same DoS cap as logic.py/exact.py's expression-length guards, applied per
 #: CELL rather than to one big string — there is no single string here to cap.
@@ -158,6 +158,17 @@ def _parse_entry(value: str, row_i: int, col_i: int):
 
 
 def _matrix(rows, op: str) -> dict:
+    """`_compute`, plus how the names in the entries were read."""
+    result = _compute(rows, op)
+    if not result["ok"]:
+        return result
+    note, refusal = read_names([e for row in rows for e in row if isinstance(e, str)])
+    if refusal:
+        return errors.error_result(errors.VALIDATION, refusal)
+    return {**result, "note": note} if note else result
+
+
+def _compute(rows, op: str) -> dict:
     """The actual work. Runs inside the guard, never called directly."""
     if not isinstance(op, str) or op not in _ALL_OPS:
         return errors.error_result(

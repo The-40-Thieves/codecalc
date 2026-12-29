@@ -14,7 +14,7 @@ import threading
 from . import errors
 from .guarded import guarded_call
 from .optional import require
-from .safe_expr import classify_unsafe, safe_parse
+from .safe_expr import classify_unsafe, read_names, safe_parse
 from .smt_screen import screen as screen_smt
 from .z3_isolated import IsolatedZ3
 
@@ -95,6 +95,9 @@ def _evaluate_expression(expression: str, **variables) -> dict:
     if _err:
         _category, _message = _err
         return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
+    note, refusal = read_names([expression])
+    if refusal:
+        return errors.error_result(errors.VALIDATION, refusal)
 
     # NOT EVERY SymPy CALL RETURNS A SymPy OBJECT. `nextprime(100)` returns a
     # plain int, `primefactors(60)` and `divisors(12)` return lists, and
@@ -114,6 +117,7 @@ def _evaluate_expression(expression: str, **variables) -> dict:
             "simplified": str(expr),
             "type": type(expr).__name__,
             "value": str(expr),
+            **({"note": note} if note else {}),
         }
 
     # Building the result is itself unbounded work, and it used to sit outside
@@ -133,6 +137,8 @@ def _evaluate_expression(expression: str, **variables) -> dict:
         }
         if expr.is_number:
             result["value"] = str(expr.evalf(12))
+        if note:
+            result["note"] = note
     except _RESOURCE_ERRORS as exc:
         return {"ok": False,
                 "error": f"expression exceeded a resource limit while evaluating: {exc}"}
@@ -534,6 +540,11 @@ def _solve_linear(system: str, variables: str | list[str]) -> dict:
                 if err:
                     return err
                 eqs.append(val)
+        names, refusal = read_names([side for raw in system.split(";")
+                                     for side in raw.strip().split("=", 1)],
+                                    [str(s) for s in syms])
+        if refusal:
+            return errors.error_result(errors.VALIDATION, refusal)
         sol = sp.solve(eqs, list(syms), dict=True)
         # A variable the caller ASKED for and the system does not constrain is
         # dropped by sympy without comment: solve("x+y=10; x-y=2", "x, y, z")
@@ -547,6 +558,8 @@ def _solve_linear(system: str, variables: str | list[str]) -> dict:
             out["unsolved"] = unsolved
             out["note"] = (f"the system does not determine {', '.join(unsolved)}; "
                            f"the solution covers the remaining variable(s) only")
+        if names:
+            out["note"] = f"{out['note']}; {names}" if "note" in out else names
         return out
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
