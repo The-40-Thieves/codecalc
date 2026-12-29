@@ -70,8 +70,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # The executor resolves its shim next to its own binary (current_exe()), so the
-# two travel together into one directory. Beside them go only
-# the licence texts of what the binary contains.
+# two travel together into one directory. The licence texts of what the binary
+# contains go to /usr/share/doc/codecalc-exec.
 COPY --from=builder /build/target/release/codecalc-exec /usr/local/bin/codecalc-exec
 COPY --from=builder /build/target/release/blocknet.so /usr/local/bin/blocknet.so
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/codecalc-exec/
