@@ -418,6 +418,8 @@ for _lbl, _src, _lang, _want in (
     ("two comprehensions in one list", "r = [\n  [a for a in x],\n  [b for b in y],\n]", "python", (2, 1)),
     ("floor division", "y = [x // 2 for x in xs]", "python", (1, 1)),
     ("a first clause after a closing bracket", "r = {\n    x: (\n        y\n    ) for x in xs\n    for y in ys\n}", "python", (2, 2)),
+    ("a later clause after a closing bracket", "r = {x: y for x in xs for y in (\n    ys\n) for z in zs\nfor w in ws}", "python", (4, 4)),
+    ("a loop in a command inside a shell expansion", 'out=${msg:-$(for i in a b; do echo "$i"; done)}', "bash", (1, 1)),
     ("words inside a shell expansion", "out=${msg//for/while}", "bash", (0, 0)),
     ("a # inside a shell expansion", "n=${#a[@]}; for i in $n; do :; done", "bash", (1, 1)),
     ("a glob", "ls /tmp/*\nfor f in a b; do :; done", "bash", (1, 1)),

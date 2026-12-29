@@ -134,6 +134,24 @@ def _graded(result: dict, grade: str, basis: str) -> dict:
             "grade_rules_version": GRADE_RULES_VERSION}
 
 
+def _loosened(verification: dict) -> str:
+    """What the comparison was told to overlook, and whether the inputs missed the
+    canary, so that such a pass never reads like a strict one."""
+    masks = verification.get("masks_applied") or []
+    tolerance = verification.get("tolerance_applied")
+    said = ""
+    if masks:
+        more = f" and {len(masks) - 3} more" if len(masks) > 3 else ""
+        said += f"; not compared: text matching {', '.join(f'`{m[:80]}`' for m in masks[:3])}{more}"
+    if tolerance:
+        said += (f"; floats may differ by rel {tolerance['rel']}, abs {tolerance['abs']} "
+                 f"({tolerance['why']})")
+    canary = verification.get("canary")
+    if canary and canary["caught"] is not True:
+        said += f"; the canary was not caught: {canary['detail']}"
+    return said
+
+
 def grade_verify_translation(result: dict, source_language: str,
                              target_language: str) -> dict:
     """Grade a `translation.verify_translation` result.
@@ -150,7 +168,8 @@ def grade_verify_translation(result: dict, source_language: str,
         return _graded(result, UNGRADED, f"not graded: {reason}")
     matched, total = result.get("matched"), result.get("total")
     basis = (f"cross-checked: {source_language} source and {target_language} "
-             f"port independently agreed on {matched}/{total} test input(s)")
+             f"port independently agreed on {matched}/{total} test input(s)"
+             + _loosened(result))
     return _graded(result, CROSS_CHECKED, basis)
 
 
@@ -209,7 +228,8 @@ def grade_verify_optimization(result: dict, language: str) -> dict:
                        f"(> 1x) — 'genuine optimisation' is unproven")
     sizes_measured = len(speedup.get("per_size") or [])
     basis = (f"cross-checked: original and candidate independently agreed on "
-             f"{matched}/{total} test input(s) under {language} execution; "
+             f"{matched}/{total} test input(s) under {language} execution"
+             f"{_loosened(verification)}; "
              f"speed measured at {ratio}x (median) across {sizes_measured} size(s)")
     # How far the agreement reaches: the timed sizes are inputs too, and a very
     # fast candidate also runs at larger ones where the original never did.

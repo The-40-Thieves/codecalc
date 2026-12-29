@@ -78,7 +78,8 @@ _MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
 
 #: Allowlisted modules whose top-level worker helpers may execute in the
 #: persistent spawn worker when fork() is unavailable (e.g. Windows).
-_SPAWN_ALLOWED_MODULES = frozenset({"codecalc.logic", "codecalc.exact", "codecalc.linalg"})
+_SPAWN_ALLOWED_MODULES = frozenset({"codecalc.logic", "codecalc.exact", "codecalc.linalg",
+                                    "codecalc.comparison"})
 _SPAWN_LOCK = threading.Lock()
 _SPAWN_WORKER: _SpawnWorker | None = None
 _REPO_PARENT = str(Path(__file__).resolve().parents[1])

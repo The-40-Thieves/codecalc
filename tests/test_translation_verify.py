@@ -20,15 +20,17 @@ that gets checked.
 
 from __future__ import annotations
 
+import itertools
 import json
 import pathlib
+import re
 import sys
 import time
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from codecalc import errors, executor, grades, optimization, stats, translation
+from codecalc import comparison, errors, executor, grades, guarded, input_gen, optimization, stats, translation
 from codecalc import server as _server
 from codecalc.translation import aggregate, classify_case, compare_edge_cases
 
@@ -66,6 +68,11 @@ outcome, _ = classify_case(rte("ZeroDivisionError"), rte("panic: nil map"))
 check("both failed -> INCONCLUSIVE, not match", outcome == "inconclusive",
       f"-> {outcome}")
 
+outcome, reason = classify_case(rte(stdout="error: too big"), rte(stdout="value is 7"))
+check("two failures after different output are a MISMATCH", outcome == "mismatch" and "different output" in reason,
+      f"-> {outcome} {reason!r}")
+check("  ...a line ending does not make them differ",
+      classify_case(rte(stdout="x\r\n"), rte(stdout="x"))[0] == "inconclusive")
 outcome, _ = classify_case(rte(), tle())
 check("both failed, different verdicts -> inconclusive", outcome == "inconclusive",
       f"-> {outcome}")
@@ -1960,8 +1967,44 @@ check("an unstable runtime never certifies the translation",
       _flaky.get("passed") is False,
       f"-> passed={_flaky.get('passed')} inconclusive={_flaky.get('inconclusive')}")
 
-# Detector shape check: only ok=True + empty-vs-nonempty qualifies. A real
-# failure on one side is a genuine divergence and must stay one.
+# A second run that did not end, or was only partly read, is no second look.
+for _label, _again, _say in (("timed out", tle(), "timed out"),
+                             ("was only partly read", ok("", ok=False, output_error="read failed"), "partly read"),
+                             ("never started", {"ok": False, "stdout": "", "error": "gone"}, "could not be started")):
+    for _side in ("target", "source"):
+        _seq = {"python3": [ok("0.0")], "node": [ok("0.0")]}
+        _lang = "node" if _side == "target" else "python3"
+        _seq[_lang] = [ok("0.0"), ok(""), _again]
+        translation._run = lambda lang, code, stdin, timeout, _q=_seq: (
+            _q[lang].pop(0) if len(_q[lang]) > 1 else _q[lang][0])
+        try:
+            _res = translation.verify_translation("python3", "s", "node", "t", ["1", "2"])
+        finally:
+            translation._run = _orig_run
+        check(f"a re-run of an empty {_side} that {_label} is INCONCLUSIVE, and nothing passes",
+              _res["cases"][1]["outcome"] == "inconclusive" and _say in _res["cases"][1]["reason"]
+              and _res["mismatched"] == 0 and _res["matched"] == 1 and _res["passed"] is False,
+              f"-> {_res['cases'][1]['outcome']} {_res['cases'][1]['reason']!r} {_res['passed']}")
+
+# Output can be lost when both programs fail, too.
+for _label, _again, _want in (("prints on a second run", rte(stdout="error: x"), "inconclusive"),
+                              ("is empty again", rte(), "mismatch"), ("times out then", tle(), "inconclusive")):
+    for _side in ("node", "python3"):
+        _seq = {"python3": [ok("0"), rte(stdout="error: x")], "node": [ok("0"), rte(stdout="error: x")]}
+        _seq[_side] = [ok("0"), rte(), _again]
+        translation._run = lambda lang, code, stdin, timeout, _q=_seq: _q[lang].pop(0)
+        try:
+            _res = translation.verify_translation("python3", "s", "node", "t", ["1"], generate_inputs=True, min_inputs=2)
+        finally:
+            translation._run = _orig_run
+        # on a generated input, missing evidence only costs PROVEN; a port that alone hangs fails
+        _passes = _want == "inconclusive" and not (_side == "node" and _again.get("timed_out"))
+        check(f"both fail and the empty side ({_side}) {_label}: {_want}, passed {_passes}",
+              _res["cases"][1]["outcome"] == _want and _res["passed"] is _passes and _res["proof"] != "PROVEN"
+              and _res["generated_inputs"]["set_aside"] == 0, f"-> {_res['cases'][1]['reason']!r} {_res['passed']}")
+
+# Detector shape check: only two runs that both succeed, or both fail, qualify. A
+# failure on one side only is a genuine divergence and must stay one.
 _full_r = {"ok": True, "stdout": "0.0"}
 _empty_r = {"ok": True, "stdout": ""}
 check("vanished-output detector ignores a genuine failure",
@@ -2012,6 +2055,19 @@ for _tol_label, _tol_a, _tol_b in [
     _tol_outcome, _ = classify_case(ok(_tol_a), ok(_tol_b))
     check(f"#286 control: {_tol_label} is STILL tolerated (still a match)",
           _tol_outcome == "match", f"-> {_tol_outcome} ({_tol_a!r} vs {_tol_b!r})")
+
+# What the tolerance does not list is a difference (THE-2136): spaces, tabs and
+# blank lines before the first text were dropped too, on neither document's word.
+for _lead_label, _lead_a, _lead_b in [
+    ("leading spaces", "  A\nB", "A\nB"),
+    ("a leading tab", "\tA", "A"),
+    ("leading blank lines", "\n\nA\nB", "A\nB"),
+    ("a leading line of spaces", "   \nA", "A"),
+]:
+    check(f"{_lead_label}: a mismatch",
+          classify_case(ok(_lead_a), ok(_lead_b))[0] == "mismatch", f"-> {_lead_a!r} vs {_lead_b!r}")
+check("output of only spaces and blank lines is still no output",
+      classify_case(ok(" \n\t\n"), ok(""))[0] == "inconclusive")
 
 # End to end, the issue's own repro shape, on BOTH execution backends: a
 # source printing U+2028 and a port printing a real `\n` must be a MISMATCH,
@@ -2385,7 +2441,7 @@ check("finished lines in another order may still be the same set",
 # speed start in the thousands. A candidate printing 0 from 1000 up was accepted
 # as "verified faster: 3.1x median". Both programs are functions here, so every
 # time and every output is exact.
-def _fake_verify(original, candidate, sizes=(1000, 2000, 3000)):
+def _fake_verify(original, candidate, sizes=(1000, 2000, 3000), **options):
     """verify_optimization over two `f(n, k) -> (ms, stdout or whole result)`,
     `k` counting the runs of that program at that n."""
     seen = {}
@@ -2399,7 +2455,7 @@ def _fake_verify(original, candidate, sizes=(1000, 2000, 3000)):
     real, executor.execute = executor.execute, execute
     try:
         return optimization.verify_optimization("original", "candidate", "python3",
-                                                sizes=list(sizes)), seen
+                                                sizes=list(sizes), **options), seen
     finally:
         executor.execute = real
 
@@ -2570,6 +2626,116 @@ else:
     print("SKIP live wrong-at-larger-sizes check (no native executor built)")
 
 
+# ── a cut output ending in blank lines (THE-2187) ───────────────────────────
+for _part, _whole, _kind in (("b\na\n\n", "a\nb", "undetermined"),
+                             ("b\na\n\n\n", "a\nb", "undetermined"),
+                             ("b\n\n", "c\nb", "content"),  # more must follow, so the blank is real
+                             ("b\nx\n\n", "a\nb", "content"),
+                             ("b\n\n", "\nc\nb", "undetermined")):
+    check(f"cut: {_part!r} against {_whole!r} is {_kind}",
+          translation._pair_difference((True, _part, True), (True, _whole, False)) == _kind
+          and translation._pair_difference((True, _whole, False), (True, _part, True)) == _kind)
+
+
+# ── a cut output ending in spaces: every short case (THE-2187) ──────────────
+# Two kept parts may belong to equal outputs only if some pair of equal outputs
+# begins with them. All outputs of up to 6 characters, cut after 1 to 3.
+def _cut_part(text):
+    return ok(text + translation._CUT_MARKERS[0], output_truncated=True)
+
+
+_texts = ["".join(t) for n in range(7) for t in itertools.product("ab \n", repeat=n)]
+_equal: dict = {}
+for _text in _texts:
+    _equal.setdefault(translation._normalize(_text), []).append(_text)
+_both = {(a[:i], b[:j]) for g in _equal.values() for a, b in itertools.product(
+    {t[:4] for t in g if len(t) > 1}, repeat=2) for i in range(1, min(4, len(a))) for j in range(1, min(4, len(b)))}
+_one = {(t[:i], whole) for whole, g in _equal.items() if len(whole) < 4 for t in g for i in range(1, min(4, len(t)))}
+_parts = [t for t in _texts if 0 < len(t) < 4]
+_kept_of = {t: (True, *translation._kept_stdout(_cut_part(t))) for t in _parts}
+for _name, _pairs, _others, _side in (
+        ("two cut outputs", _both, _parts, _kept_of.get),
+        ("a cut and a whole one", _one, [w for w in _equal if len(w) < 4], lambda w: (True, w, False))):
+    _seen = {(p, o): translation._pair_difference(_kept_of[p], _side(o)) for p in _parts for o in _others}
+    _missed = [k for k, v in _seen.items() if v is None and k not in _pairs]
+    _invented = [k for k, v in _seen.items() if v is not None and k in _pairs]
+    check(f"cut, {_name}: no difference in the spaces is missed", not _missed, f"-> {len(_missed)}, such as {_missed[:3]}")
+    check("  ...and none is invented", not _invented, f"-> {len(_invented)}, such as {_invented[:3]}")
+_wrong = [(p, w) for (p, w), v in _seen.items() if v == "content" and any(
+    sorted(translation._normalize(t).split("\n")) == sorted(w.split("\n")) for t in _texts if len(t) > len(p) and t.startswith(p))]
+check("  ...nor called content where another order explains it", not _wrong, f"-> {len(_wrong)}, such as {_wrong[:3]}")
+for _a, _b in ((_cut_part("x   "), ok("x b")), (ok("x b"), _cut_part("x   ")), (_cut_part("x   "), _cut_part("x b "))):
+    check("cut: spaces where the other has a letter are a difference", classify_case(_a, _b)[0] == "mismatch",
+          f"-> {classify_case(_a, _b)}")
+check("  ...spaces that may end the line are not", classify_case(_cut_part("x   "), ok("x\ny"))[0] == "inconclusive")
+for _a, _b, _want in ((tle(stdout="x   "), ok("x b"), "mismatch"), (ok("x b"), tle(stdout="x   "), "mismatch"),
+                      (tle(stdout="x   "), ok("x"), "inconclusive"), (ok("x"), tle(stdout="x  "), "inconclusive"),
+                      (tle(stdout="x   "), ok("x\ny"), "inconclusive"), (tle(stdout="x\n\n"), ok("x"), "inconclusive"),
+                      (tle(stdout="x  "), tle(stdout="x b"), "mismatch"), (tle(stdout="x  "), tle(stdout="x\n"), "inconclusive")):
+    check(f"  ...the same after a time limit: {_a['stdout']!r} and {_b['stdout']!r}", classify_case(_a, _b)[0] == _want,
+          f"-> {classify_case(_a, _b)}")
+
+
+# ── a timeout on one side is no verdict (THE-1011) ──────────────────────────
+_slow_build = compile_error(timed_out=True, verdict="TLE")
+for _name, _a, _b in (("the source timed out", tle(), ok("1")), ("the translation timed out", ok("1"), tle()),
+                      ("the translation timed out and the source failed", rte(), tle()),
+                      ("the translation's compile timed out", ok("1"), _slow_build),
+                      ("the source's compile timed out", _slow_build, ok("1"))):
+    _o, _why = classify_case(_a, _b)
+    check(f"{_name}: inconclusive, and the reason says so",
+          _o == "inconclusive" and "timed out" in _why, f"-> {_o} {_why!r}")
+check("a real compile error is still wrong, whatever the source did",
+      classify_case(tle(), compile_error())[0] == "mismatch")
+
+
+def _translate(target):
+    """verify_translation on inputs "1" and "2", `target` giving each its result."""
+    real, executor.execute = executor.execute, lambda language, code, stdin="", **kw: (
+        ok(stdin) if code == "source" else target(stdin))
+    try:
+        return translation.verify_translation("python3", "source", "node", "target", ["1", "2"])
+    finally:
+        executor.execute = real
+
+
+_r = _translate(lambda n: ok(n) if n == "1" else tle())
+check("a port that hangs on one input does not pass on the other",
+      _r["passed"] is False and _r["matched"] == 1 and _r["mismatched"] == 0 and _r["inconclusive"] == 1
+      and "timed out" in _r["reason"], f"-> {_r['passed']} {_r['reason']!r}")
+_r = _translate(lambda n: ok("9") if n == "1" else tle())
+check("  ...and a difference on the other is still what is reported",
+      _r["passed"] is False and _r["mismatched"] == 1 and "different behaviour" in _r["reason"])
+_v, _ = _fake_verify(lambda n, k: (2 + k / 10 if str(n)[0] == "7" else 100 + k, str(n)),
+                     lambda n, k: (2 + k / 10 if str(n)[0] == "7" else 20 + k,
+                                   tle() if n == 70 else str(n)), sizes=(7, 1000, 2000))
+check("a candidate that hangs at a size the original finishes is not accepted",
+      _v.get("accepted") is False and _v["reason"] == "equivalence not verified at size 70",
+      f"-> {_v.get('reason')!r}")
+
+
+# output that was only partly read says no more than output that was cut
+_unread = ok("1", ok=False, output_error="stdout: read failed")
+for _name, _a, _b in (("the source's", _unread, ok("12")), ("the translation's", ok("12"), _unread),
+                      ("both", _unread, _unread), ("the source's, and the port failed,", _unread, rte())):
+    _o, _why = classify_case(_a, _b)
+    check(f"{_name} output was only partly read: inconclusive, and the reason says so",
+          _o == "inconclusive" and "partly" in _why, f"-> {_o} {_why!r}")
+check("  ...a compile error is still wrong", classify_case(_unread, compile_error())[0] == "mismatch")
+for _name, _b in (("one side", ok), ("neither side", lambda n: dict(_unread))):
+    _r = _stubbed(lambda: translation.verify_translation("a", "s", "b", "t", ["1", "2"]), {
+        ("a", "1"): [ok("x")], ("b", "1"): [ok("x")], ("a", "2"): [_unread], ("b", "2"): [_b("2")]})
+    check(f"  ...and with {_name} read in full the check does not pass on the other input",
+          _r["passed"] is False and _r["mismatched"] == 0 and _r["inconclusive"] == 1
+          and "partly" in _r["reason"], f"-> {_r['passed']} {_r['reason']!r}")
+_v, _ = _fake_verify(lambda n, k: (2 + k / 10 if str(n)[0] == "7" else 100 + k, str(n)),
+                     lambda n, k: (2 + k / 10 if str(n)[0] == "7" else 20 + k,
+                                   dict(_unread) if n == 70 else str(n)), sizes=(7, 1000, 2000))
+check("  ...nor does an optimisation with such a run at a timed size",
+      _v.get("accepted") is False and _v["reason"] == "equivalence not verified at size 70"
+      and "partly" in _v["detail"], f"-> {_v.get('reason')!r}: {_v.get('detail')!r}")
+
+
 # ── two sizes that meet after scaling are one ───────────────────────────────
 for _how, _cand in (("a slower", lambda n, k: (20 + k, str(n))),
                     ("one that steps back", lambda n, k: (0, str(n)))):
@@ -2624,6 +2790,885 @@ finally:
 check("a size with no recorded pair is counted",
       _v["verification"]["inconclusive"] == 3 and _v["verification"]["total"] == 10,
       f"-> {_v['verification']['inconclusive']} of {_v['verification']['total']}")
+
+
+# ── a candidate that crashes at a timed size is said to crash ───────────────
+def _with_runs(at, runs, original=_slow, candidate=_fast):
+    """verify_optimization, the candidate's recorded runs at size `at` replaced by `runs`."""
+    real = optimization._timed
+
+    def timed(code, *args, **kw):
+        found = real(code, *args, **kw)
+        return {**found, "outputs": {**found["outputs"], at: runs}} if code == "candidate" else found
+
+    optimization._timed = timed
+    try:
+        return _fake_verify(original, candidate)[0]
+    finally:
+        optimization._timed = real
+
+
+_v = _with_runs(3000, [rte(error="killed", exit_code=-9)])
+check("a candidate that crashed at a timed size: the result says so",
+      _v["accepted"] is False and _v["detail"] == "size 3000: the candidate crashed there (exit code -9)",
+      f"-> {_v['reason']!r}: {_v['detail']!r}")
+_v = _with_runs(3000, [{"ok": False, "stdout": "", "error": "gone", "exit_code": None}])
+check("  ...and one that could not be started", _v["accepted"] is False
+      and _v["detail"] == "size 3000: the candidate could not be started there", f"-> {_v['detail']!r}")
+_v = _with_runs(3000, [ok("6000"), rte(exit_code=1)])
+check("  ...a crash on one of the runs is not called an output that differs",
+      _v["accepted"] is False and _v["reason"] == "not equivalent: the candidate crashed at size 3000",
+      f"-> {_v['reason']!r}")
+_v = _with_runs(3000, [rte(exit_code=1)], candidate=lambda n, k: (20 + k, "0" if n == 2000 else str(n * 2)))
+check("  ...and both are named where both happen",
+      _v["reason"] == "not equivalent: the outputs differ at size 2000, and the candidate crashed at size 3000",
+      f"-> {_v['reason']!r}")
+_v, _ = _fake_verify(_slow, lambda n, k: (2 + k / 10, rte() if n >= 10000 else str(n * 2)))
+check("  ...also at a size where the original never ran", _v["accepted"] is True
+      and _v["reason"].endswith("the candidate also ran at size 10000, where they were not compared"
+                                 " (it crashed at size 10000)"), f"-> {_v['reason']!r}")
+
+
+# ── a program that never ran is no difference (THE-2136) ────────────────────
+_gone = {"ok": False, "stdout": "", "stderr": "", "exit_code": None}
+_no_runtime = {**_gone, "phase": "run", "error": "runtime unavailable for the run phase of 'lua'"}
+_no_compiler = {**_gone, "phase": "compile", "error": "runtime unavailable for the compile phase of 'go'"}
+_no_gleam = {**_gone, "phase": "run", "language": "gleam", "exit_code": 127, "verdict": "RTE"}
+for _name, _a, _b in (("the port's runtime", ok("1"), _no_runtime), ("the port's compiler", ok("1"), _no_compiler),
+                      ("the source's runtime", _no_runtime, ok("1")),
+                      ("the source's compiler", _no_compiler, ok("1")),
+                      ("a runtime behind a shell", ok("1"), _no_gleam)):
+    _o, _why = classify_case(_a, _b)
+    check(f"{_name} is missing: inconclusive, and the reason says so",
+          _o == "inconclusive" and "could not be started" in _why, f"-> {_o} {_why!r}")
+check("a program that exits with 127 itself still failed",
+      classify_case(ok("1"), rte(exit_code=127, language="python3"))[0] == "mismatch")
+_r = _translate(lambda n: ok(n) if n == "1" else dict(_no_runtime))
+check("a port that could not be started on one input does not pass on the other",
+      _r["passed"] is False and _r["mismatched"] == 0 and _r["matched"] == 1, f"-> {_r['reason']!r}")
+
+
+# ── the comparison is checked too (THE-1428) ────────────────────────────────
+_r = translation.verify_translation("python3", "print(input())", "python3", "print(input())", ["12", "ab"])
+check("self-check: a strict comparison notices a changed character",
+      _r["passed"] is True and _r["self_check"]["passed"] is True, f"-> {_r['self_check']}")
+_r = translation.verify_translation("python3", "print(1)", "python3", "print(2)", [""])
+check("self-check: nothing matched, nothing to check",
+      _r["self_check"]["passed"] is None and _r["mismatched"] == 1, f"-> {_r['self_check']}")
+_r = aggregate([("match", ""), ("match", "")], matches=[("7", False), ("8", True)])
+check("self-check: a match that any output would have given is no pass",
+      _r["passed"] is False and _r["self_check"]["passed"] is False and "'7'" in _r["reason"],
+      f"-> {_r['reason']!r}")
+check("  ...and is not graded",
+      grades.grade_verify_translation(_r, "python3", "go")["grade"] == grades.UNGRADED)
+_real = comparison.normalize
+comparison.normalize = lambda text: "gone"  # a comparison that has gone blind
+try:
+    check("self-check: a comparison that drops everything is caught",
+          {"same": True, "noticed": False}.items() <= comparison.compare("abc", "gone").items())
+finally:
+    comparison.normalize = _real
+for _text in ("0", "x", "\u00e9", "a b", "1\n2", "\ud83d", "9" * 5000):
+    check(f"self-check: a change in {_text[:8]!a} is noticed",
+          comparison.compare(_text, _text)["noticed"])
+for _name, _text, _blind in (
+        ("only the first line", "ab\ncd\nef", lambda t: t.split("\n")[0]),
+        ("only the last line", "ab\ncd\nef", lambda t: t.split("\n")[-1]),
+        ("no line but the first after it", "a" * 90 + "\nb\n" + "c" * 90,
+         lambda t: "\n".join([t.split("\n")[0], *t.split("\n")[2:]])),
+        ("no last character", "ab\ncd\nef", lambda t: t[:7]),
+        ("nothing that follows", "ab\ncd", lambda t: t[:5]),
+        ("no digits", "total 7 of 9", lambda t: re.sub("[0-9]", "", t))):
+    comparison.normalize = _blind
+    try:
+        _got = comparison.compare(_text, _blind(_text))
+    finally:
+        comparison.normalize = _real
+    check(f"self-check: a comparison that sees {_name} is caught", _got["same"] and not _got["noticed"], f"-> {_got}")
+_real_float = comparison._FLOAT
+comparison._FLOAT = re.compile(r"[-+]?[0-9.]+")
+try:
+    check("self-check: a tolerance that takes in whole numbers is caught",
+          not comparison.compare("Total: 10000", "Total: 10000", [], "0.01")["noticed"])
+finally:
+    comparison._FLOAT = _real_float
+_real_within = comparison._within
+comparison._within = lambda *args: True
+try:
+    check("self-check: a tolerance without a bound is caught",
+          not comparison.compare("1.5 x", "1.5 x", [], "0.01")["noticed"])
+finally:
+    comparison._within = _real_within
+for _text, _masks in (("0.30000000000000004", []), ("1e-9 0.0 -0.0", []), ("1.0000001\n2.123456789e-7\nend", []),
+                      ("t=1.23456789012 v1.2.3", ["t="]), ("a1.23456789012", ["a"]), ("7.5e99 -7.5e99", []),
+                      ("at 12:30 total 7", [r"\d+:\d+"]), ("id 1234\nx", [r"\d+"]), ("a 1", ["1"]), ("7 x", [r"total.*", "7"]),
+                      ("x total 7", [r"(?s)total.*"])):
+    check(f"self-check: masks {_masks} and a tolerance leave {_text!r} checked",
+          comparison.compare(_text, _text, _masks, "0.01", "0.000001")["noticed"])
+_v, _ = _fake_verify(_slow, _fast)
+check("self-check: covers the timed sizes", "all 10 matched" in _v["verification"]["self_check"]["detail"],
+      f"-> {_v['verification']['self_check']}")
+
+_real = translation.compare
+translation.compare = lambda *args: {**_real(*args), "noticed": False}
+try:
+    _r = translation.verify_translation("python3", "print(1)", "python3", "print(1)", [""])
+finally:
+    translation.compare = _real
+check("  ...and verify_translation acts on it", _r["matched"] == 1 and _r["passed"] is False,
+      f"-> {_r['reason']!r}")
+
+
+# ── masks and a float tolerance, asked for and disclosed (THE-1427) ─────────
+_STAMP = r"\d{4}-\d\d-\d\dT[\d:.]+"
+_TWO = ("print('at 2026-01-02T03:04:05 total 7')", "print('at 2027-11-12T13:14:15.5 total 7')")
+_r = translation.verify_translation("python3", _TWO[0], "python3", _TWO[1], [""])
+check("mask: without one, a timestamp is a mismatch", _r["mismatched"] == 1
+      and _r["masks_applied"] == [] and _r["tolerance_applied"] is None, f"-> {_r['reason']}")
+_r = translation.verify_translation("python3", _TWO[0], "python3", _TWO[1], [""], mask=[_STAMP])
+check("mask: with one it matches, and the result says so",
+      _r["passed"] is True and _r["masks_applied"] == [_STAMP] and _r["self_check"]["passed"] is True,
+      f"-> {_r['reason']} {_r['self_check']}")
+check("  ...the compared text is shown, beside the raw one",
+      _r["cases"][0]["source"]["stdout"] == "at <masked> total 7"
+      and "2026-01-02" in _r["cases"][0]["source"]["stdout_raw"], f"-> {_r['cases'][0]['source']}")
+_g = grades.grade_verify_translation(_r, "python3", "python3")
+check("  ...and the grade basis names the mask",
+      _g["grade"] == grades.CROSS_CHECKED and _STAMP in _g["grade_basis"], f"-> {_g['grade_basis']}")
+_r = translation.verify_translation("python3", "print('x 1')", "python3", "print('x 2')", [""], mask=["x"])
+check("mask: what it does not cover still counts", _r["mismatched"] == 1)
+for _wide in (".*", r"(?s).+", r"\S", "[a-z0-9 ]+"):
+    _r = translation.verify_translation("python3", "print('abc 1')", "python3", "print('abc 1')", [""], mask=[_wide])
+    check(f"mask: {_wide!r} covers everything, so a match proves nothing",
+          _r["passed"] is False and _r["self_check"]["passed"] is False, f"-> {_r['passed']} {_r['self_check']}")
+_r = translation.verify_translation("python3", "print('<masked> 7')", "python3", "print('123 7')", [""],
+                                    mask=[r"\d{3}"])
+check("mask: printing the marker is not being masked", _r["mismatched"] == 1, f"-> {_r['cases'][0]['target']}")
+_t0 = time.monotonic()
+_r = translation.verify_translation("python3", "print('a' * 5000)", "python3", "print('a' * 5000)", ["", "1"],
+                                    mask=["(a+)+b"])
+check("mask: one that never finishes is stopped and refused",
+      _r["ok"] is False and _r["code"] == errors.TIMEOUT and time.monotonic() - _t0 < 30, f"-> {_r}")
+# the time is for the whole call, not for each comparison
+_real, _limit = guarded.run_guarded, translation._MASK_SECONDS
+_walls = []
+
+
+def _slow_mask(fn, *args, **kw):
+    """Each comparison's masks take 0.4 of the time that a call has."""
+    _walls.append(kw["wall_seconds"])
+    outcome = _real(fn, *args, **kw)
+    outcome["value"]["seconds"] = 0.4 * _limit
+    return outcome
+
+
+guarded.run_guarded = _slow_mask
+try:
+    _r = translation.verify_translation("python3", "print(input())", "python3", "print(input())",
+                                        ["1", "2", "3", "4", "5"], mask=["zzz"])
+    check("mask: the time limit is a total for the call",
+          _r["ok"] is False and _r["code"] == errors.TIMEOUT and len(_walls) == 3
+          and _walls == sorted(_walls, reverse=True) and _walls[0] == _limit, f"-> {len(_walls)} {str(_r)[:90]}")
+    check("  ...which the refusal says", "in all" in str(_r.get("error")), f"-> {_r.get('error')}")
+    _walls.clear()
+    _r, _ = _fake_verify(_slow, _fast, mask=["zzz"], test_inputs=["1", "2"])
+    check("  ...and verify_optimization's timed sizes share it",
+          _r["ok"] is False and _r["code"] == errors.TIMEOUT and len(_walls) == 3, f"-> {len(_walls)} {str(_r)[:90]}")
+finally:
+    guarded.run_guarded = _real
+for _bad in (["("], [""] * 1, ["a"] * 21, ["a" * 501], "abc", [3]):
+    _r = translation.verify_translation("python3", "print(1)", "python3", "print(1)", [""], mask=_bad)
+    check(f"mask: {str(_bad)[:20]} is refused before anything runs",
+          _r["ok"] is False and _r["code"] == errors.VALIDATION, f"-> {str(_r)[:90]}")
+
+_FLOATS = ("print(0.1 + 0.2)", "print('0.3')")
+_TOL = {"rel": 1e-9, "why": "the port prints fewer digits"}
+_r = translation.verify_translation("python3", _FLOATS[0], "python3", _FLOATS[1], [""])
+check("tolerance: off by default", _r["mismatched"] == 1)
+_r = translation.verify_translation("python3", _FLOATS[0], "python3", _FLOATS[1], [""], float_tolerance=_TOL)
+check("tolerance: 0.30000000000000004 and 0.3 match, and the result says why",
+      _r["passed"] is True and _r["tolerance_applied"] == {"rel": 1e-9, "abs": 0, "why": _TOL["why"]}
+      and _r["self_check"]["passed"] is True, f"-> {_r['reason']} {_r['tolerance_applied']}")
+check("  ...and so does the grade basis",
+      _TOL["why"] in grades.grade_verify_translation(_r, "python3", "python3")["grade_basis"])
+
+
+def _near(a, b, rel="0", abs_="0"):
+    return comparison.compare(a, b, [], rel, abs_)["same"]
+
+
+for _name, _got, _want in (
+        ("at the bound", _near("1.01 x", "1.0 x", abs_="0.01"), True),
+        ("past it by one digit in thirty", _near("1.0100000000000000000000000000001", "1.0", abs_="0.01"), False),
+        ("whole numbers stay exact", _near("1000000", "1000001", rel="0.01"), False),
+        ("text around them too", _near("a 1.0", "b 1.0", rel="0.01"), False),
+        ("a number more", _near("1.0 2.0", "1.0", rel="0.01"), False),
+        ("a sign", _near("-1.0", "1.0", rel="0.01"), False),
+        ("nan is text", _near("nan", "nan", rel="0.01"), True),
+        ("huge exponents", _near("1e999999999", "1.5", rel="0.01"), False),
+        ("an exponent no number has", _near("1e" + "9" * 40, "1e" + "9" * 39, rel="0.01"), False),
+        ("1.0 and 1", _near("1.0", "1", rel="0.01"), False),
+        ("a sentence that ends on a whole number", _near("Total: 1000.", "Total: 1001.", rel="0.01"), False),
+        ("a whole number and a float", _near("1000000", "1000001.0", rel="0.01"), False),
+        ("an address", _near("192.0.2.1", "192.0.2.10", rel="0.01"), False),
+        ("the parts of an address", _near("192.0.2.100", "192.0.2.101", rel="0.01"), False),
+        ("a version", _near("v1.2.3", "v1.2.30", rel="0.01"), False),
+        ("a version of two parts", _near("v1.200", "v1.201", rel="0.01"), False),
+        ("an identifier", _near("a1234567e5", "a1234568e5", rel="0.01"), False),
+        ("a number with a unit glued on", _near("100.0ms", "100.1ms", rel="0.01"), False),
+        ("minus zero", _near("-0.0", "0.0", rel="0.01", abs_="0.000001"), False),
+        ("minus zero with an exponent", _near("0e5", "-0e5", rel="0.01"), False),
+        ("two minus zeros", _near("-0.0 1.0", "-0.00 1.001", rel="0.01"), True),
+        ("a tiny number of the other sign", _near("-1.0e-17", "0.0", abs_="0.000001"), True),
+        ("floats in brackets", _near("[1.0,-2.5e3](x=.5)", "[1.001,-2.501e3](x=.501)", rel="0.01"), True),
+        ("a version after a hyphen", _near("python-3.10", "python-3.11", rel="0.01"), False),
+        ("one after two hyphens", _near("python--3.10", "python--3.11", rel="0.01"), False),
+        ("one before a hyphen and a word", _near("3.10-rc1", "3.11-rc1", rel="0.01"), False),
+        ("one before a plus and a word", _near("3.10+b1", "3.11+b1", rel="0.01"), False),
+        ("a range", _near("1.00-2.00", "1.00-2.01", rel="0.01"), False),
+        ("a commit that looks like an exponent", _near("commit 123456e7", "commit 123457e7", rel="0.01"), False),
+        ("a negative float after a space", _near("x -3.10 - 2.5", "x -3.11 - 2.51", rel="0.01"), True),
+        ("an exponent without a point on one side", _near("1e5", "1.001e5", rel="0.01"), False),
+        ("one with a point", _near("1.0e5", "1.001e5", rel="0.01"), True)):
+    check(f"tolerance: {_name}", _got is _want, f"-> {_got}")
+for _bad in ({"rel": 0.02, "why": "x"}, {"abs": 1e-5, "why": "x"}, {"rel": 1e-9}, {"rel": 1e-9, "why": " "},
+             {"why": "x"}, {"rel": -1e-9, "why": "x"}, {"rel": float("nan"), "why": "x"},
+             {"rel": True, "why": "x"}, {"rel": "1", "why": "x"}, {"rel": 1e-9, "why": "x", "ulps": 1}, 3):
+    _r = translation.verify_translation("python3", "print(1)", "python3", "print(1)", [""], float_tolerance=_bad)
+    check(f"tolerance: {_bad} is refused", _r["ok"] is False and _r["code"] == errors.VALIDATION, f"-> {str(_r)[:90]}")
+
+_cutrun = {"python3": ok("2026 1\n…[truncated]", output_truncated=True)}
+check("a cut output under a mask is never a certain difference",
+      translation.judge(_cutrun["python3"], ok("2027 1"), translation.rules_from([r"\d{4}"], None))[0]
+      == "inconclusive")
+_rules = translation.rules_from([r"\d{4}"], None)
+check("a mask also covers what two failing programs print",
+      translation.judge(rte(stdout="2026 x"), rte(stdout="2027 x"), _rules)[0] == "inconclusive"
+      and translation.judge(rte(stdout="2026 x"), rte(stdout="2027 y"), _rules)[0] == "mismatch")
+_v, _ = _fake_verify(lambda n, k: (100 + k, f"id {100 + k} total {n}"), lambda n, k: (20 + k, f"id {500 + k} total {n}"),
+                     mask=[r"id \d+"])
+check("verify_optimization uses the mask on test inputs and timed sizes",
+      _v["accepted"] is True and _v["verification"]["masks_applied"] == [r"id \d+"]
+      and r"id \d+" in grades.grade_verify_optimization(_v, "python3")["grade_basis"], f"-> {_v['reason']!r}")
+_v, _ = _fake_verify(lambda n, k: (100 + k, f"id {n}"), lambda n, k: (20 + k, "id 7" if n >= 1000 else f"id {n}"),
+                     mask=[r"\d{4,}"])
+check("  ...where one that covers a timed output does not help it", _v["accepted"] is False, f"-> {_v['reason']!r}")
+
+# a host without fork runs the masks in a worker process
+_real = guarded.CAN_FORK
+guarded.CAN_FORK = False
+try:
+    check("mask: the comparison may run in the worker process", guarded._is_spawnable(comparison.timed_compare))
+    _r = guarded.run_guarded(comparison.timed_compare, "at 12 x", "at 34 x", [r"\d+"], "0", "0")
+    check("  ...and gives the same answer there",
+          _r["ok"] and _r["value"]["found"] == comparison.compare("at 12 x", "at 34 x", [r"\d+"]), f"-> {_r}")
+finally:
+    guarded.CAN_FORK = _real
+    guarded._shutdown_spawn_worker()
+
+
+# ── how much a result proves (THE-1429) ─────────────────────────────────────
+_ECHO = "print(input())"
+_TEN = [str(n) for n in range(10)]
+
+
+def _proof(target, inputs, source=_ECHO, **options):
+    r = translation.verify_translation("python3", source, "python3", target, inputs, **options)
+    return r["proof"], " ".join(r["proof_reasons"]), r["passed"]
+
+
+check("proof: ten strict matches are PROVEN", _proof(_ECHO, _TEN)[::2] == ("PROVEN", True), f"-> {_proof(_ECHO, _TEN)}")
+for _name, _args, _options, _want, _say, _passed in (
+        ("nine matches", (_ECHO, _TEN[:9]), {}, "PARTLY", "9", True),
+        ("an input on which both fail", (_ECHO, [*_TEN, ""]), {}, "PARTLY", "inconclusive", True),
+        ("a mask", (_ECHO, _TEN), {"mask": ["zzz"]}, "PARTLY", "mask", True),
+        ("a tolerance", (_ECHO, _TEN), {"float_tolerance": {"rel": 1e-9, "why": "w"}}, "PARTLY", "tolerance", True),
+        ("one difference among eleven", ("print(int(input()) % 10)", [*_TEN, "10"]), {}, "NOT", "different", False),
+        ("nothing that ran", ("x", ["1"]), {"source": "x"}, "NOT", "nothing", False),
+        ("one input ten times", (_ECHO, ["1"] * 10), {}, "PARTLY", "1 different input(s) matched", True),
+        ("nine and one again", (_ECHO, [*_TEN[:9], "0"]), {}, "PARTLY", "9 different", True),
+        ("nine and one again with a line break", (_ECHO, [*_TEN[:9], "0\n"]), {}, "PARTLY", "9 different", True),
+        ("one input with more and more blanks", (_ECHO.replace("input()", "input().strip()"),
+                                                 ["5" + " " * n for n in range(10)]),
+         {"source": "print(input().strip())"}, "PARTLY", "1 different", True),
+        ("nine and one again with a blank and a line break", (_ECHO, [*_TEN[:9], "0 \t\n"]), {}, "PARTLY", "9 different", True),
+        ("ten and one again", (_ECHO, [*_TEN, "0"]), {}, "PROVEN", "10 different", True),
+        ("ten long ones that begin alike", (_ECHO, ["y" * 80 + n for n in _TEN]), {}, "PROVEN", "10 different", True),
+        ("a blind comparison", (_ECHO, _TEN), {"mask": [".*"]}, "NOT", "unnoticed", False)):
+    _got = _proof(*_args, **_options)
+    check(f"proof: {_name}: {_want}", _got[0] == _want and _say in _got[1] and _got[2] is _passed, f"-> {_got}")
+_r = translation.verify_translation("python3", _ECHO, "python3", _ECHO, ["1"])
+check("proof: a PARTLY that passes keeps its grade",
+      grades.grade_verify_translation(_r, "python3", "python3")["grade"] == grades.CROSS_CHECKED)
+_v, _ = _fake_verify(_slow, _fast)
+check("proof: verify_optimization without the caller's inputs is PARTLY", _v["accepted"] is True
+      and _v["verification"]["proof"] == "PARTLY"
+      and "no input of the caller's matched" in " ".join(_v["verification"]["proof_reasons"]),
+      f"-> {_v['verification']['proof_reasons']}")
+_v, _ = _fake_verify(_slow, _fast, test_inputs=_TEN[:7])
+check("proof: verify_optimization counts the timed sizes too", _v["verification"]["proof"] == "PROVEN",
+      f"-> {_v['verification']['proof_reasons']}")
+_v, _ = _fake_verify(_slow, lambda n, k: (20 + k, str(n * 2) if n < 3000 else "0"))
+check("  ...and a difference there", _v["verification"]["proof"] == "NOT")
+_v, _ = _fake_verify(_slow, _fast, test_inputs=["1"] * 9)
+check("  ...and a repeated test input once", _v["accepted"] is True and _v["verification"]["matched"] == 12
+      and _v["verification"]["proof"] == "PARTLY", f"-> {_v['verification']['proof_reasons']}")
+_v, _ = _fake_verify(_slow, _fast, test_inputs=[*_TEN[:7], "1000", "2000\n"])
+check("  ...also one that is a timed size", _v["verification"]["matched"] == 12
+      and _v["verification"]["proof"] == "PROVEN"
+      and "10 different" in " ".join(_v["verification"]["proof_reasons"]), f"-> {_v['verification']['proof_reasons']}")
+_v, _ = _fake_verify(_slow, _fast, test_inputs=["x" * 80 + n for n in _TEN[:7]])
+check("  ...but not two long ones that begin alike", _v["verification"]["proof"] == "PROVEN",
+      f"-> {_v['verification']['proof_reasons']}")
+
+
+# ── generated inputs and a canary (THE-1430) ────────────────────────────────
+_g1, _g2 = (input_gen.generated(["1", "b\na\nc"], 50) for _ in range(2))
+check("generated inputs repeat, are new, and make up the number asked for",
+      _g1 == _g2 and len(_g1) == 48 and len({*_g1, "1", "b\na\nc"}) == 50, f"-> {len(_g1)}")
+check("  ...every kind is among the first 13", all(x in input_gen.generated([], 13) for x in (
+    "2147483647", "42", "2.5", "\n", "9" * 400, "2\n1\n3")), f"-> {[x[:20] for x in input_gen.generated([], 13)]}")
+check("  ...the caller's own lines are reordered", "c\na\nb" in _g1)
+check("  ...none are asked for, none given", input_gen.generated(["1", "2"], 2) == [])
+
+_SUM = "import sys\nprint(sum(int(t) for t in sys.stdin.read().split()))"
+_WRAP = "import sys\nv = sum(int(t) for t in sys.stdin.read().split())\nprint((v + 2**31) % 2**32 - 2**31)"
+_r = translation.verify_translation("python3", _SUM, "python3", _WRAP, ["1 2", "7"])
+check("control: a port that wraps at 32 bits passes on small inputs", _r["passed"] is True
+      and _r["generated_inputs"] is None and _r["canary"] is None)
+_r = translation.verify_translation("python3", _SUM, "python3", _WRAP, ["1 2", "7"], generate_inputs=True)
+check("generated inputs find it", _r["passed"] is False and _r["mismatched"] > 0, f"-> {_r['reason']}")
+_LINES = "import sys\nv = sum(int(t) for t in sys.stdin.read().split())\n"
+for _name, _print in (("32 bits", "(v + 2**31) % 2**32 - 2**31"), ("64 bits", "(v + 2**63) % 2**64 - 2**63"),
+                      ("a double's precision", "int(float(v))")):
+    _r = translation.verify_translation("python3", _LINES + "print(v)", "python3", _LINES + f"print({_print})",
+                                        _TEN, generate_inputs=True)
+    check(f"  ...also beside ten inputs of the caller's, a port that only has {_name}",
+          _r["passed"] is False and _r["proof"] == "NOT", f"-> {_r['proof']} {_r['proof_reasons']}")
+_r = translation.verify_translation("python3", _SUM, "python3", _SUM, ["1 2", "7"], generate_inputs=True)
+_gi = _r["generated_inputs"]
+check("a right port still passes, on 20 inputs", _r["passed"] is True and _r["total"] == 20
+      and len(_gi["inputs"]) == 18 and _gi["not_run"] == 0, f"-> {_r['reason']} {_gi}")
+check("  ...inputs that no version takes are set aside, and it is PROVEN",
+      _gi["set_aside"] == _r["inconclusive"] > 0 and _r["proof"] == "PROVEN"
+      and "set aside" in " ".join(_r["proof_reasons"]), f"-> {_r['proof_reasons']}")
+_r = translation.verify_translation("python3", _SUM, "python3", _SUM, [*_TEN, "abc"], generate_inputs=True)
+check("  ...but not one that the caller chose", _r["proof"] == "PARTLY", f"-> {_r['proof_reasons']}")
+_r = translation.verify_translation("python3", _SUM, "python3", _SUM, None, generate_inputs=True, min_inputs=9)
+check("min_inputs sets the number, defaults first", _r["total"] == 9
+      and [c["input"] for c in _r["cases"]][:7] == translation.DEFAULT_EDGE_INPUTS, f"-> {_r['total']}")
+for _bad in ({"min_inputs": 5}, {"generate_inputs": True, "min_inputs": 51}, {"generate_inputs": True, "min_inputs": 0}):
+    _r = translation.verify_translation("python3", _SUM, "python3", _SUM, ["1"], **_bad)
+    check(f"{_bad} is refused", _r["ok"] is False and _r["code"] == errors.VALIDATION, f"-> {str(_r)[:80]}")
+
+
+def _generate_with(source, target, language="python3"):
+    real, executor.execute = executor.execute, lambda language, code, stdin="", **kw: (
+        source if code == "source" else target)(stdin)
+    try:
+        return translation.verify_translation(language, "source", "node", "target", ["1"], generate_inputs=True)
+    finally:
+        executor.execute = real
+
+
+def _on_one(source, target, language="python3"):
+    """Both programs echo, but on one generated input they end as given here."""
+    r = _generate_with(*(lambda t, end=end: dict(end) if t == "2147483647" else ok(t.strip() or "-") for end in (source, target)), language)
+    return r, r["generated_inputs"]["set_aside"], " ".join(r["proof_reasons"])
+
+
+for _name, _a, _b in (("both fail and print nothing", rte("ValueError"), rte("ValueError")),
+                      ("only the error output differs", rte("ValueError"), rte("IndexError")),
+                      ("both choose the same code", rte("usage", exit_code=2), rte("bad", exit_code=2)),
+                      ("both fail after the same output", rte(stdout="x\n"), rte(stdout="x"))):
+    _r, _aside, _why = _on_one(_a, _b)
+    check(f"generated: {_name}: set aside, and the proof says how many",
+          _r["passed"] is True and _aside == 1 and _r["proof"] == "PROVEN" and "1 generated input(s)" in _why
+          and "set aside" in _why, f"-> {_aside} {_r['proof']} {_why}")
+for _name, _a, _b, _say in (
+        ("the exit codes differ", rte("bad", exit_code=2), rte("bad", exit_code=1),
+         "exit code 2 for the source program, 1 for the translation"),
+        ("the source did not crash for certain", rte("ValueError"), rte("panic", exit_code=101),
+         "exit code 1 for the source program, 101 for the translation"),
+        ("only the port is killed by a signal", rte(), rte(exit_code=-11),
+         "exit code 1 for the source program, -11 for the translation")):
+    _r, _aside, _why = _on_one(_a, _b)
+    check(f"generated: both fail, but {_name}: set aside, PARTLY, and the proof names it",
+          _r["passed"] is True and _aside == 1 and _r["proof"] == "PARTLY" and _say in _why
+          and "'2147483647'" in _why and "in the same way were" not in _why, f"-> {_aside} {_r['proof']} {_why}")
+    check("  ...and so does failed_differently", _r["failed_differently"]
+          == [{"difference": _say, "count": 1, "first_input": "2147483647"}], f"-> {_r['failed_differently']}")
+_TB = 'Traceback (most recent call last):\n  File "main.py", line 1, in <module>\n    int("")\nValueError: bad: \'\'\n'
+_JAVA = 'Exception in thread "main" java.lang.Error: x\n\tat Main.main(main.java:1)\n'
+_GO = "panic: x\n\ngoroutine 1 [running]:\nmain.main()\n\t/x/main.go:2 +0x9\nexit status 2\n"
+_RUST = "\nthread 'main' (32) panicked at main.rs:1:32:\nx\nnote: run with `RUST_BACKTRACE=1`\n"
+_NODE = "main.js:1\nthrow 1\n^\n\nError: x\n    at main.js:1:7\n\nNode.js v22.23.3\n"
+_DENO = "\x1b[0m\x1b[1m\x1b[31merror\x1b[0m: Uncaught (in promise) Error: x\n    at \x1b[36mmain.ts\x1b[0m:1:7\n"
+for _lang, _run in (("python3", rte(_TB)), ("py", rte("a warning\n" + _TB)), ("c", rte("", exit_code=-6)),
+                    ("java", rte(_JAVA)), ("kotlin", rte(_JAVA)), ("go", rte(_GO)), ("go", rte("signal: segmentation fault\n")),
+                    ("rust", rte(_RUST, exit_code=101)), ("node", rte(_NODE)), ("typescript", rte(_DENO))):
+    _r, _aside, _why = _on_one(_run, rte("bad", exit_code=77), _lang)
+    check(f"generated: a {_lang} source that crashed, and a port that failed with another code: PROVEN",
+          _r["passed"] is True and _aside == 1 and _r["proof"] == "PROVEN" and _r["failed_differently"] == []
+          and _r["generated_inputs"]["other_exit_code"] == 1
+          and "1 generated input(s) on which both programs fail were set aside" in _why
+          and "on 1 of them the source program appears to have crashed and the exit codes differ" in _why, f"-> {_r['proof']} {_why}")
+for _name, _lang, _run in (
+        ("prints a traceback and goes on", "python3", rte(_TB + "giving up\n")),
+        ("prints a traceback and chooses 2", "python3", rte(_TB, exit_code=2)),
+        ("only names one", "python3", rte("Traceback (most recent call last):\n")),
+        ("shows one from a thread", "python3", rte("Exception in thread Thread-1 (f):\n" + _TB)),
+        ("exits with a message", "python3", rte("bad input\n")),
+        ("prints a Java trace from Python", "python3", rte(_JAVA)),
+        ("exits with 101", "rust", rte("bad\n", exit_code=101)),
+        ("says panicked and exits with 1", "rust", rte(_RUST)),
+        ("exits with 2 from Go", "go", rte("panic: said so\nexit status 2\n")),
+        ("prints a stack and goes on", "java", rte(_JAVA + "giving up\n")),
+        ("logs an error", "node", rte("Error: x\n    at main.js:1:7\n"))):
+    _r, _aside, _why = _on_one(_run, rte("bad", exit_code=77), _lang)
+    check(f"generated: a source that {_name} is not known to have crashed: PARTLY",
+          _r["proof"] == "PARTLY" and _aside == 1 and "77 for the translation" in _why, f"-> {_r['proof']} {_why}")
+for _codes, _a, _b, _want in (("3 and 3", rte("exit status 3\n"), rte("", exit_code=3), "PROVEN"),
+                              ("3 and 1", rte("exit status 3\n"), rte(""), "PARTLY")):
+    _r, _aside, _why = _on_one(_a, _b, "go")
+    check(f"generated: `go run` hides the program's own exit code behind 1, {_codes}: {_want}",
+          _r["proof"] == _want and _aside == 1, f"-> {_r['proof']} {_why}")
+_r, _aside, _why = _on_one(rte(_TB, stdout="a"), rte("bad", stdout="b"))
+check("generated: a crash after different output is still a mismatch", _r["passed"] is False and _r["proof"] == "NOT")
+_r = translation.verify_translation("python3", "int('')", "python3", "raise SystemExit(3)", ["1"])
+check("the caller's own input: a crash beside another exit code is still named",
+      "exit code 1 for the source program, 3 for the translation" in " ".join(_r["proof_reasons"]), f"-> {_r['proof_reasons']}")
+_PLAIN = "print(int(input()))"
+_REFUSE = "try:\n    n = int(input())\nexcept Exception:\n    raise SystemExit(2)\nprint(n)"
+for _name, _source, _want in (("a crash", _PLAIN, "PROVEN"), ("sys.exit(2)", _REFUSE, "PARTLY")):
+    _r = translation.verify_translation("python3", _source, "python3", _REFUSE.replace("(2)", "(7)"), _TEN, generate_inputs=True)
+    check(f"live: {_name} in the source against a port that exits with 7 is {_want}",
+          _r["passed"] is True and _r["proof"] == _want, f"-> {_r['proof']} {_r['proof_reasons']}")
+_r = translation.verify_translation("python3", _REFUSE, "python3", _PLAIN, _TEN, generate_inputs=True)
+check("live: sys.exit(2) in the source against a port that crashes is PARTLY", _r["proof"] == "PARTLY", f"-> {_r['proof_reasons']}")
+_BIG = {
+    "node": "const s=require('fs').readFileSync(0,'utf8').split('\\n')[0].trim();\n"
+            "if(!/^[+-]?[0-9]+$/.test(s)) throw new Error('bad');\nconsole.log(String(BigInt(s)));",
+    "go": 'package main\nimport ("bufio";"fmt";"math/big";"os";"strings")\nfunc main(){\n'
+          'l,_ := bufio.NewReader(os.Stdin).ReadString(10)\nn,ok := new(big.Int).SetString(strings.TrimSpace(l),10)\n'
+          'if !ok {panic("bad")}\nfmt.Println(n)}',
+    "rust": 'fn main(){let mut l=String::new();std::io::stdin().read_line(&mut l).unwrap();let t=l.trim();\n'
+            'let d=t.strip_prefix(\'-\').unwrap_or(t);\n'
+            'if d.is_empty()||!d.bytes().all(|b|b.is_ascii_digit()){panic!("bad")}\n'
+            'let z=d.trim_start_matches(\'0\');println!("{}{}",if t.len()>d.len()&&!z.is_empty(){"-"}else{""},if z.is_empty(){"0"}else{z});}',
+    "c": '#include <stdio.h>\n#include <string.h>\n#include <ctype.h>\nint main(){static char b[70000];\n'
+         'if(!fgets(b,sizeof b,stdin))return 3;char*s=b;while(isspace(*s))s++;char*e=s+strlen(s);\n'
+         'while(e>s&&isspace(e[-1]))*--e=0;int g=*s==\'-\';if(g)s++;if(!*s)return 3;\n'
+         'for(char*p=s;*p;p++)if(!isdigit(*p))return 3;while(*s==\'0\'&&s[1])s++;\n'
+         'printf("%s%s\\n",g&&*s!=\'0\'?"-":"",s);return 0;}'}
+for _lang, _code in _BIG.items():
+    if sys.platform == "win32" or not executor.probe().get(_lang):  # 20 slow starts each on a Windows runner
+        print(f"SKIP live crash against a {_lang} port (Windows, or no runtime)")
+        continue
+    _r = translation.verify_translation("python3", _PLAIN, _lang, _code, _TEN, 30, generate_inputs=True)
+    check(f"live: int('') raising in Python against a {_lang} port that fails is PROVEN",
+          _r["passed"] is True and _r["proof"] == "PROVEN" and _r["generated_inputs"]["set_aside"] > 0,
+          f"-> {_r['proof']} {_r['proof_reasons']} {[c for c in _r['cases'] if c['outcome'] == 'mismatch'][:1]}")
+for _name, _a, _b, _passes in (
+        ("the port hangs where the source fails", rte(exit_code=1), tle(), False),
+        ("the port hangs where the source answers", ok("1"), tle(), False),
+        ("the source hangs where the port fails", tle(), rte(exit_code=1), True),
+        ("the source hangs where the port answers", tle(), ok("2147483647"), True),
+        ("the source hangs after printing too much", tle(output_truncated=True), ok("1"), True),
+        ("one runs out of memory", rte(verdict="RTE", exit_code=-9), rte(verdict="MLE", exit_code=-9), True),
+        ("neither could be started", {"ok": False, "stdout": "", "error": "gone"},
+         {"ok": False, "stdout": "", "error": "gone"}, True),
+        ("the output was cut", rte(stdout="x\n…[truncated]", output_truncated=True),
+         rte(stdout="x\n…[truncated]", output_truncated=True), True)):
+    _r, _aside, _why = _on_one(_a, _b)
+    check(f"generated: {_name}: counted, so not PROVEN",
+          _aside == 0 and _r["proof"] == "PARTLY" and "1 input(s) were inconclusive" in _why
+          and _r["passed"] is _passes, f"-> {_aside} {_r['proof']} {_r['passed']} {_why}")
+_r, _aside, _why = _on_one(rte(stdout="error: too big"), rte(stdout="value is 7"))
+check("generated: the two print something else before they fail: a mismatch",
+      _r["passed"] is False and _aside == 0 and _r["mismatched"] == 1 and _r["proof"] == "NOT", f"-> {_why}")
+_r = translation.verify_translation("python3", "raise SystemExit(2)", "python3", "raise SystemExit(1)", ["1"])
+check("the caller's own input: the proof names two exit codes too",
+      "exit code 2 for the source program, 1 for the translation" in " ".join(_r["proof_reasons"]),
+      f"-> {_r['proof_reasons']}")
+_v, _ = _fake_verify(lambda n, k: (100 + k, rte(exit_code=2) if n == 0 else str(n)),
+                     lambda n, k: (20 + k, rte() if n == 0 else str(n)), test_inputs=["0", *_TEN[1:]])
+check("  ...also in verify_optimization", _v["accepted"] is True and _v["verification"]["proof"] == "PARTLY"
+      and "exit code 2" in " ".join(_v["verification"]["proof_reasons"])
+      and _v["verification"]["failed_differently"][0]["count"] == 1, f"-> {_v['reason']}")
+for _name, _source, _target, _mismatched in (("prints something else before both fail", rte(stdout="a"), rte(stdout="b"), 1),
+                                             ("answers where the source hangs", tle(), ok("2"), 0)):
+    _r = _stubbed(lambda: translation.verify_translation("a", "s", "b", "t", ["1", "2"]), {
+        ("a", "1"): [ok("x")], ("b", "1"): [ok("x")], ("a", "2"): [_source], ("b", "2"): [_target]})
+    check(f"the caller's own input: a port that {_name} does not pass",
+          _r["passed"] is False and _r["mismatched"] == _mismatched, f"-> {_r['reason']!r}")
+_r = _generate_with(lambda t: rte() if t == "2147483647" else ok("1"), lambda t: rte() if t == "2147483647" else ok("2"))
+check("generated: a NOT also says how many were set aside", _r["proof"] == "NOT"
+      and "1 generated input(s)" in " ".join(_r["proof_reasons"]), f"-> {_r['proof_reasons']}")
+_r = _generate_with(lambda t: ok("1"), lambda t: tle() if t == "2147483647" else ok("1"))
+check("  ...one on which only the port hangs does", _r["passed"] is False and "timed out" in _r["reason"])
+_real = translation._GENERATED_SECONDS
+translation._GENERATED_SECONDS = 0
+try:
+    _r = _generate_with(lambda t: ok("1"), lambda t: ok("1"))
+finally:
+    translation._GENERATED_SECONDS = _real
+check("generated inputs stop when their time is up, and the result says so",
+      _r["total"] == 1 and _r["generated_inputs"]["not_run"] == 19, f"-> {_r['generated_inputs']}")
+check("  ...in the proof too", "19 generated input(s) were not run" in " ".join(_r["proof_reasons"]),
+      f"-> {_r['proof_reasons']}")
+_r = {**aggregate([("match", "")] * 10, matches=[(n, True) for n in _TEN]), **translation.STRICT.disclosed(),
+      "canary": None, "generated_inputs": {"inputs": ["a"], "set_aside": 0, "not_run": 1}}
+check("  ...which is then not PROVEN", translation.proof(_r, translation.Evidence([(n, n) for n in _TEN]))["proof"] == "PARTLY")
+
+_BROKEN = _SUM.replace("sum(", "1 + sum(")
+_r = translation.verify_translation("python3", _SUM, "python3", _SUM, _TEN, canary_code=_BROKEN)
+check("canary: a broken port is caught, on the first input that shows it",
+      _r["passed"] is True and _r["proof"] == "PROVEN" and _r["canary"]["caught"] is True
+      and _r["canary"]["input"] == "0", f"-> {_r['canary']}")
+_r = translation.verify_translation("python3", _SUM, "python3", _SUM, _TEN, canary_code=_WRAP)
+check("canary: one that no input tells apart means that the inputs are too weak",
+      _r["passed"] is True and _r["proof"] == "PARTLY" and _r["canary"]["caught"] is False
+      and "too weak" in _r["canary"]["detail"] and "canary" in " ".join(_r["proof_reasons"]), f"-> {_r['canary']}")
+_g = grades.grade_verify_translation(_r, "python3", "python3")
+check("  ...which the grade basis says", _g["grade"] == grades.CROSS_CHECKED and "canary" in _g["grade_basis"])
+_real = executor.execute
+executor.execute = lambda language, code, stdin="", **kw: compile_error() if code == "c" else ok(stdin)
+try:
+    _r = translation.verify_translation("python3", "a", "go", "b", _TEN, canary_code="c")
+finally:
+    executor.execute = _real
+check("canary: one that does not compile shows nothing",
+      _r["canary"]["caught"] is None and _r["proof"] == "PARTLY"
+      and "invalid canary" in _r["canary"]["detail"], f"-> {_r['canary']}")
+for _name, _code, _say in (("a syntax error", _SUM + "\n)", "failed"), ("a crash", "import sys\nsys.exit(3)", "failed"),
+                           ("a crash after another answer", "print('no')\nraise SystemExit(1)", "failed"),
+                           ("no output", "pass", "printed nothing")):
+    _r = translation.verify_translation("python3", _SUM, "python3", _SUM, _TEN, canary_code=_code)
+    check(f"canary: {_name} is an invalid canary, not a caught one",
+          _r["canary"]["caught"] is None and _r["proof"] == "PARTLY" and _r["passed"] is True
+          and "invalid canary" in _r["canary"]["detail"] and _say in _r["canary"]["detail"]
+          and "invalid canary" in " ".join(_r["proof_reasons"]), f"-> {_r['canary']} {_r['proof']}")
+
+
+def _canary(*runs):
+    """The `canary` of two right ports, given its result on input 0, 1 and so on."""
+    real, executor.execute = executor.execute, lambda language, code, stdin="", **kw: (
+        dict(runs[int(stdin)]) if code == "canary" else ok(stdin))
+    try:
+        r = translation.verify_translation("python3", "s", "node", "t", [str(n) for n in range(len(runs))],
+                                           canary_code="canary")
+        return r["canary"]
+    finally:
+        executor.execute = real
+
+
+for _name, _runs, _caught, _say in (
+        ("that hangs", [tle(), ok("9")], None, "invalid canary: it timed out"),
+        ("without a runtime", [{"ok": False, "stdout": "", "error": "gone"}] * 2, None, "could not be started"),
+        ("that crashes once and is wrong later", [rte(), ok("9")], True, "tells it from"),
+        ("that crashes once and is right elsewhere", [ok("0"), rte(), ok("2")], None, "invalid canary: it failed"),
+        ("that is right everywhere", [ok("0"), ok("1")], False, "too weak")):
+    _got = _canary(*_runs)
+    check(f"canary: one {_name}", _got["caught"] is _caught and _say in _got["detail"], f"-> {_got}")
+for _empty in ("", " \n"):
+    for _r in (translation.verify_translation("python3", "print(1)", "python3", "print(1)", [""], canary_code=_empty),
+               optimization.verify_optimization("print(1)", "print(1)", "python3", canary_code=_empty)):
+        check(f"canary: {_empty!r} is refused, not ignored",
+              _r.get("ok") is False and _r.get("code") == errors.VALIDATION, f"-> {str(_r)[:90]}")
+
+_v, _ = _fake_verify(_slow, _fast, generate_inputs=True)
+check("verify_optimization takes generated inputs", _v["accepted"] is True
+      and len(_v["verification"]["generated_inputs"]["inputs"]) == 20, f"-> {_v['reason']}")
+_v = optimization.verify_optimization(_SUM, _SUM, "python3", test_inputs=["1"], canary_code=_WRAP, sizes=[10, 20])
+check("  ...and a canary", _v["verification"]["canary"]["caught"] is False
+      and _v["verification"]["proof"] == "PARTLY", f"-> {_v['verification']['canary']}")
+
+
+# ── what PROVEN may not be said about (final review of r2/c) ────────────────
+_IN = "import sys\nt = sys.stdin.read()\n"
+_READ = _IN + "try:\n    n = int(t)\nexcept Exception:\n    {}\nprint(n * 2)"
+_CLI = (_IN + "p = t.split()\nif len(p) != 3 or p[0] not in ('add', 'mul'):\n    print('usage: add|mul A B')\n"
+        "else:\n    a, b = int(p[1]), int(p[2])\n    print(a + b if p[0] == 'add' else a * b)")
+
+
+def _gen(source, target, inputs=None, **options):
+    r = translation.verify_translation("python3", source, "python3", target, inputs, generate_inputs=True, **options)
+    return r, " | ".join(r["proof_reasons"])
+
+
+for _name, _source, _target in (
+        ("a usage line", _CLI, "print('usage: add|mul A B')"),
+        ("one word for all that is not JSON", _IN + "import json\ntry:\n    print(sum(json.loads(t)['items']))\n"
+         "except Exception:\n    print('invalid')", "print('invalid')"),
+        ("a program that reads nothing", "print(7)", "print(7)")):
+    _r, _why = _gen(_source, _target)
+    check(f"proof: {_name} on every input is one path: PARTLY",
+          _r["proof"] == "PARTLY" and _r["passed"] is True and "one path" in _why and "test_inputs" in _why
+          and "1 different output" in _why, f"-> {_r['proof']} {_why}")
+_r, _why = _gen(_CLI, _CLI, ["add 1 2", "mul 3 4"])
+check("  ...with inputs in the program's own format it is PROVEN, and the number of outputs is given",
+      _r["proof"] == "PROVEN" and "3 different outputs" in _why, f"-> {_r['proof']} {_why}")
+_v, _ = _fake_verify(lambda n, k: (100 + k, "same"), lambda n, k: (20 + k, "same"))
+check("  ...verify_optimization counts the outputs at the timed sizes too",
+      _v["verification"]["proof"] == "PARTLY" and "one path" in " ".join(_v["verification"]["proof_reasons"]),
+      f"-> {_v['verification']['proof_reasons']}")
+_ECHOED = (_IN + "w = t.split()\nif len(w) == 3 and w[0] == 'add': print(int(w[1]) + int(w[2]))\n"
+           "else: print('unknown command:', t.strip()[:20])", _IN + "print('unknown command:', t.strip()[:20])")
+_OWN = "no input of the caller's matched: codecalc cannot know the program's input format, so pass test_inputs in it"
+for _name, _source, _target, _inputs in (("a right port", _SUM, _SUM, None), ("an error text that repeats the input", *_ECHOED, None),
+                                         ("a right port, an empty list", _SUM, _SUM, []),
+                                         ("a caller's input on which both fail", _SUM, _SUM, ["abc"]),
+                                         ("a caller's input on which both print nothing", _IN + "print(t.strip())", _IN + "print(t.strip())", [" "])):
+    _r, _why = _gen(_source, _target, _inputs)
+    check(f"proof: without a match on the caller's own input it is PARTLY: {_name}",
+          _r["proof"] == "PARTLY" and _r["passed"] is True and _OWN in _r["proof_reasons"], f"-> {_r['proof']} {_why}")
+check("  ...with one in the program's format, the port that only repeats is caught",
+      _gen(*_ECHOED, ["add 1 2"])[0]["proof"] == "NOT")
+for _r in (_server.verify_translation(source_language="python3", source_code=_SUM, target_language="python3",
+                                      target_code=_SUM, generate_inputs=True),
+           _server.verify_optimization("print(input())", "print(input())", "python3", generate_inputs=True)["verification"],
+           _server.verify_translation(source_language="python3", source_code=_SUM, target_language="python3", target_code=_SUM)):
+    check("  ...through the tools as well", _r["proof"] == "PARTLY" and _OWN in _r["proof_reasons"], f"-> {_r['proof_reasons']}")
+_r, _why = _gen(_SUM, _SUM, ["5"])
+check("proof: PROVEN says what was compared",
+      _r["proof"] == "PROVEN" and "same standard output" in _why and "files, stderr and later runs were not" in _why
+      and "exactly" not in _why and "pass test_inputs" not in _why, f"-> {_why}")
+for _whole in ("int(t)", "float(t)"):
+    _r, _why = _gen(_IN + f"print({_whole} * 2)", _IN + f"n = {_whole}\nprint(n + n)", ["5"])
+    check(f"  ...a program that takes one number only, {_whole}, can be PROVEN with one of the caller's inputs",
+          _r["proof"] == "PROVEN", f"-> {_r['proof']} {_why}")
+
+_r, _aside, _why = _on_one(tle(), tle())
+check("generated: both time out: not a failure of both, so PARTLY",
+      _r["passed"] is True and _aside == 0 and _r["proof"] == "PARTLY"
+      and "both were stopped at the time limit" in _why and "'2147483647'" in _why, f"-> {_r['proof']} {_why}")
+_SLOW = _IN + "w = t.split()\nif len(w) > 1000:\n    {}\nprint(len(w))"
+_r, _why = _gen(_SLOW.format("import time; time.sleep(9)"), _SLOW.format("while True: pass"), timeout=2)
+check("  ...live, where the port never ends", _r["proof"] == "PARTLY" and "time limit" in _why, f"-> {_why}")
+for _name, _run in (("the memory limit", rte(verdict="MLE", exit_code=-9)), ("a kill", rte(exit_code=-9)),
+                    ("MemoryError", rte(_TB.replace("ValueError: bad: \'\'", "MemoryError"))),
+                    ("a heap that is full", rte("FATAL ERROR: JavaScript heap out of memory\n", exit_code=-6))):
+    _r, _aside, _why = _on_one(_run, dict(_run))
+    check(f"generated: both end at {_name}: the limit's doing, not set aside",
+          _aside == 0 and _r["proof"] == "PARTLY" and "limit" in _why, f"-> {_aside} {_r['proof']} {_why}")
+
+_RAW = _IN + "sys.stdout.buffer.write({} + b' ' + t.encode() + b'\\n')"
+for _name, _a, _b in (("two different bytes", "b'x\\xe9'", "b'x\\xe8'"),
+                      ("a byte and a real U+FFFD", "b'x\\xe9'", "'x\\ufffd'.encode()"),
+                      ("two encodings of the euro sign", "'price €'.encode('cp1252')", "b'price \\xac'")):
+    for _inputs in (None, ["5", "6"]):
+        _r, _why = _gen(_RAW.format(_a), _RAW.format(_b), _inputs)
+        check(f"bytes that are not UTF-8, {_name}, {_inputs}: nothing is shown",
+              _r["proof"] != "PROVEN" and _r["matched"] == 0 and _r["passed"] is False and "not UTF-8" in _why,
+              f"-> {_r['proof']} {_r['matched']} {_why}")
+check("  ...a difference elsewhere is a mismatch", classify_case(ok("x\ufffd 1"), ok("x\ufffd 2"))[0] == "mismatch"
+      and classify_case(ok("x\ufffd"), ok("xe"))[0] == "mismatch")
+_r, _aside, _why = _on_one(rte(stdout="\ufffd"), rte(stdout="\ufffd"))
+check("  ...also before both fail", _aside == 0 and _r["proof"] == "PARTLY" and "not UTF-8" in _why, f"-> {_why}")
+_rules = translation.rules_from(["name: .*"], None)
+check("  ...a mask that covers the bytes is a way out",
+      translation.judge(ok("name: \ufffd\n5"), ok("name: \ufffd\n5"), _rules)[0] == "match"
+      and translation.judge(ok("n: \ufffd\n5"), ok("n: \ufffd\n5"), _rules)[0] == "inconclusive")
+_v, _ = _fake_verify(lambda n, k: (100 + k, f"{n} \ufffd" if n >= 1000 else str(n)),
+                     lambda n, k: (20 + k, f"{n} \ufffd" if n >= 1000 else str(n)))
+check("  ...and verify_optimization does not accept them", _v["accepted"] is False and "not UTF-8" in _v["detail"],
+      f"-> {_v['reason']}")
+
+for _name, _end in (("print_exc and exit(1)", "import traceback; traceback.print_exc(); sys.exit(1)"),
+                    ("logging.exception and exit(1)", "import logging; logging.exception('bad'); sys.exit(1)"),
+                    ("text like a traceback", ("print('Traceback (most recent call last):\\n  File \"x\", line 1\\n"
+                                                "ValueError: no', file=sys.stderr); sys.exit(1)"))):
+    _r, _why = _gen(_READ.format(_end), _READ.format("sys.exit(7)"), [str(n) for n in range(2, 9)])
+    check(f"crash: {_name} is a choice, not a crash: PARTLY",
+          _r["proof"] == "PARTLY" and "exit code 1 for the source program, 7" in _why and "crashed" not in _why,
+          f"-> {_r['proof']} {_why}")
+for _lang, _run, _codes in (
+        ("python3", rte(_TB), ("exit(1)", "os._exit(1)", "raise SystemExit(1)", "import traceback", "import logging",
+                               "sys.excepthook = f", "quit(1)", "# exit")),
+        ("go", rte(_GO), ("os.Exit(2)", "debug.Stack()", "syscall.Exit(2)", "runtime.Stack(b, true)")),
+        ("rust", rte(_RUST, exit_code=101), ("std::process::exit(101)", "ExitCode::from(101)")),
+        ("node", rte(_NODE), ("process.exit(1)", "process.exitCode = 1")),
+        ("typescript", rte(_DENO), ("Deno.exit(1)", "Deno.exitCode = 1")),
+        ("java", rte(_JAVA), ("System.exit(1);", "Runtime.getRuntime().halt(1);")),
+        ("kotlin", rte(_JAVA), ("exitProcess(1)",))):
+    check(f"crash: {_lang} source that never names an exit is recognised", translation._crashed(_run, _lang, "exits = 1"))
+    for _code in _codes:
+        check(f"  ...{_code!r} in it is a veto", not translation._crashed(_run, _lang, _code))
+check("  ...but not for a signal", translation._crashed(rte(exit_code=-11), "c", "exit(1);")
+      and translation._crashed(rte("signal: segmentation fault\n"), "go", "os.Exit(1)"))
+
+_FILTERS = {
+    "reverse the lines": (_IN + "print('\\n'.join(t.splitlines()[::-1]))",
+                          "import sys\nfor x in reversed([x.rstrip('\\n') for x in sys.stdin]):\n    print(x)"),
+    "uniq": (_IN + "o = []\nfor x in t.splitlines():\n    if not o or o[-1] != x: o.append(x)\nprint('\\n'.join(o))",
+             _IN + "import itertools\nfor k, _ in itertools.groupby(t.splitlines()): print(k)"),
+    "upper case": (_IN + "sys.stdout.write(t.upper())", "import sys\nfor x in sys.stdin: print(x.upper(), end='')")}
+for _name, (_source, _target) in _FILTERS.items():
+    _r, _why = _gen(_source, _target, ["b\nb\na\n"])
+    check(f"a right port of a filter can be PROVEN: {_name}",
+          _r["proof"] == "PROVEN" and _r["generated_inputs"]["no_output"] > 0
+          and "both programs printed nothing" in _why, f"-> {_r['proof']} {_why}")
+_r, _why = _gen(_FILTERS["upper case"][0], _FILTERS["upper case"][1], [""])
+check("  ...but the caller's own blank input still counts, and the reason says which and why",
+      _r["proof"] == "PARTLY" and "1 input(s) were inconclusive: on 1, " in _why and "produced no output" in _why
+      and "first input ''" in _why, f"-> {_why}")
+_r, _why = _gen(_IN, _IN)
+check("  ...and nothing is certified by empty output alone", _r["proof"] == "NOT" and _r["passed"] is False)
+_r, _aside, _why = _on_one(tle(), ok("1"))
+check("an inconclusive input is never only counted", "on 1, the source program timed out" in _why
+      and "first input '2147483647'" in _why, f"-> {_why}")
+
+# small mistakes that people make, which the first 20 inputs have to find
+for _name, _source, _target, _inputs in (
+        ("counts the line end at the end as a line", _IN + "print(len(t.splitlines()), 'lines')",
+         _IN + "print(len(t.split('\\n')) if t else 0, 'lines')", None),
+        ("puts the last line end first", _FILTERS["reverse the lines"][0], _IN + "print('\\n'.join(t.split('\\n')[::-1]))", _TEN),
+        ("counts bytes, not characters", _IN + "print(len(t))", _IN + "print(len(t.encode()))", None),
+        ("counts UTF-16 units", _IN + "print(len(t))", _IN + "print(len(t.encode('utf-16-le')) // 2)", _TEN),
+        ("rounds halves up", "print(round(float(input())))", "import math\nprint(math.floor(float(input()) + .5))", None),
+        ("only knows ASCII capitals", _IN + "print(t.lower())",
+         _IN + "print(''.join(chr(ord(c) + 32) if 'A' <= c <= 'Z' else c for c in t))", _TEN),
+        ("puts the rest of a word in the wrong case", _IN + "print(t.title())", _IN + "print(t.capitalize())", _TEN),
+        ("does not split at tabs", _IN + "print(t.split())",
+         _IN + "import re\nprint([x for x in re.split('[ \\n]+', t) if x])", _TEN),
+        ("replaces the first comma only", _IN + "print(t.strip().replace(',', ''))",
+         _IN + "print(t.strip().replace(',', '', 1))", _TEN),
+        ("never reads the CSV", _IN + "v = [r.split(',') for r in t.splitlines()]\nprint(len(v), sum(int(r[1]) for r in v[1:] if len(r) > 1))",
+         _IN + "print(len(t.splitlines()), 0)", None),
+        ("never reads the JSON", _IN + "import json\ntry:\n    print(json.dumps(json.loads(t), sort_keys=True))\nexcept Exception:\n    print('bad')",
+         _IN + "try:\n    print(int(t))\nexcept Exception:\n    print('bad')", None),
+        ("has one wrong ordinary number", _IN + "n = int(t.split()[0])\nprint(n % 7)",
+         _IN + "n = int(t.split()[0])\nprint(n % 7 if n != 42 else 1)", _TEN)):
+    _r, _why = _gen(_source, _target, _inputs)
+    check(f"generated inputs find a port that {_name}", _r["proof"] == "NOT" and _r["passed"] is False, f"-> {_r['proof']} {_why}")
+
+_r, _why = _gen(_SUM, _SUM.replace("in sys.stdin.read().split()", "in sys.stdin.read().split()[:1000]"))
+_bad = [c for c in _r["cases"] if c["outcome"] == "mismatch"]
+check("an input that is shown cut says so, with its length", len(_bad) == 1 and "characters)" in _bad[0]["input"]
+      and any("characters)" in x for x in _r["generated_inputs"]["inputs"]), f"-> {_bad[0]['input'] if _bad else _why}")
+
+_SETS = _IN + "print({w + str(i) for i, w in enumerate('abcdefghij')})"
+_r = translation.verify_translation("python3", _SETS, "python3", _SETS, ["1", "2", "3"])
+_why = " | ".join(_r["proof_reasons"])
+check("a source with an order of its own is no difference, and no pass",
+      _r["mismatched"] == 0 and _r["passed"] is False and "does not repeat its own output" in _why, f"-> {_r['reason']} {_why}")
+_calls = []
+_real, executor.execute = executor.execute, lambda language, code, stdin="", **kw: (
+    _calls.append(code) or ok("1" if code == "source" else "2"))
+try:
+    _r = translation.verify_translation("python3", "source", "node", "target", ["1", "2", "3"])
+finally:
+    executor.execute = _real
+check("  ...one that does repeat it still differs",
+      _r["mismatched"] == 3 and _calls.count("source") == 6, f"-> {_r['mismatched']} {_calls.count('source')}")
+
+
+# ── missing evidence, known differences and `passed` (re-review of r2/c) ────
+def _pair_on(own, source, target, language="python3", **options):
+    """Two programs that echo 0 to 9, all the caller's, and on one more input, the
+    caller's (`own`) or a generated one, end as given: (result, that case, reasons)."""
+    at = "77" if own else "9223372036854775809"
+    real, executor.execute = executor.execute, lambda language, code, stdin="", **kw: (
+        dict(source if code == "source" else target) if stdin == at else ok(stdin.strip() or "-"))
+    try:
+        r = translation.verify_translation(language, "source", "node", "target", [*_TEN, *([at] if own else [])],
+                                           generate_inputs=True, **options)
+    finally:
+        executor.execute = real
+    return r, next(c for c in r["cases"] if c["input"] == at), " | ".join(r["proof_reasons"])
+
+
+_OOM = rte("MemoryError\n")
+_KEPT = "the outputs already differed before the"
+for _name, _a, _b, _limit in (
+        ("both are stopped after other text", tle(stdout="total 1\n"), tle(stdout="total 2\n"), "time limit"),
+        ("the source is stopped after text that the port does not print", tle(stdout="total 1\n"), ok("WRONG"), "time limit"),
+        ("the port is stopped after other text", ok("total 1\nend"), tle(stdout="total 2\n"), "time limit"),
+        ("the source is stopped after more than the port prints in all", tle(stdout="1\n2\n3\n"), ok("1\n2"), "time limit"),
+        ("the source runs out of memory after other text", {**_OOM, "stdout": "total 1"}, ok("total 2"), "memory"),
+        ("both run out of memory after other text", {**_OOM, "stdout": "a"}, {**_OOM, "stdout": "b"}, "memory")):
+    for _own in (True, False):
+        _r, _c, _why = _pair_on(_own, _a, _b)
+        check(f"a known difference fails, own input {_own}: {_name}",
+              _c["outcome"] == "mismatch" and _KEPT in _c["reason"] and _limit in _c["reason"]
+              and _r["passed"] is False and _r["proof"] == "NOT", f"-> {_c['outcome']} {_c['reason']!r} {_r['passed']}")
+for _name, _a, _b in (("empty", tle(), tle(stdout="total 2")), ("shorter", tle(stdout="tot"), tle(stdout="total 2\n")),
+                      ("cut in a character", tle(stdout="x\ufffd"), ok("xé")),
+                      ("cut in a line that goes on", tle(stdout="a "), ok("a  b"))):
+    _r, _c, _why = _pair_on(False, _a, _b)
+    check(f"  ...what a stopped source kept is {_name}: inconclusive", _c["outcome"] == "inconclusive" and _r["passed"] is True,
+          f"-> {_c['reason']!r}")
+_stopped = (tle(stdout="at 12 x"), tle(stdout="at 34 x"))
+check("  ...under a mask, which can reach over the cut, nothing is certain",
+      _pair_on(True, *_stopped, mask=[r"\d+"])[1]["outcome"] == "inconclusive"
+      and _pair_on(True, *_stopped)[1]["outcome"] == "mismatch")
+check("  ...a compiler that was stopped printed nothing of the program's",
+      classify_case(tle(stdout="x", phase="compile"), ok("y"))[0] == "inconclusive")
+_v, _ = _fake_verify(_small7(100, lambda n, k: str(n)),
+                     _small7(20, lambda n, k: tle(stdout="wrong") if n == 70 else str(n)), sizes=(7, 1000, 2000))
+check("  ...verify_optimization names it as a difference", _v["reason"] == "not equivalent: the outputs differ at size 70",
+      f"-> {_v['reason']!r}")
+
+for _name, _a, _b in (
+        ("both time out", tle(), tle()), ("only the source times out", tle(), ok("1")),
+        ("only the source runs out of memory", _OOM, ok("973")),
+        ("only the source is killed for its memory", rte(verdict="MLE", exit_code=-9), ok("973")),
+        ("both run out of memory, and one loses its buffer", {**_OOM, "stdout": "table"}, rte("std::bad_alloc", exit_code=-6)),
+        ("bytes that are not UTF-8", ok("x\ufffd"), ok("x\ufffd")),
+        ("both outputs are cut", ok("1\n…[truncated]", output_truncated=True), ok("1\n…[truncated]", output_truncated=True)),
+        ("an output is only partly read", ok("1", ok=False, output_error="x"), ok("1"))):
+    _r, _c, _why = _pair_on(True, _a, _b)
+    check(f"missing evidence on the caller's input: not passed: {_name}",
+          _c["outcome"] == "inconclusive" and _r["passed"] is False and _r["reason"].startswith("could not verify")
+          and _r["mismatched"] == 0 and _r["proof"] == "PARTLY", f"-> {_c['outcome']} {_r['passed']} {_r['reason']!r}")
+    _r, _c, _why = _pair_on(False, _a, _b)
+    check(f"  ...on a generated one it only costs PROVEN: {_name}",
+          _c["outcome"] == "inconclusive" and _r["passed"] is True and _r["proof"] == "PARTLY" and _c["reason"] in _why,
+          f"-> {_c['outcome']} {_r['passed']} {_r['proof']} {_r['reason']!r}")
+check("a port that runs out of memory where the source fails too: missing evidence",
+      [_pair_on(_own, rte("ValueError"), _OOM)[0]["passed"] for _own in (True, False)] == [False, True])
+for _name, _a, _b in (("runs out of memory", ok("973"), _OOM),
+                      ("times out", ok("1"), tle()), ("times out where the source fails", rte(), tle())):
+    for _own in (True, False):
+        _r, _c, _why = _pair_on(_own, _a, _b)
+        check(f"a port that alone {_name} does not pass, own input {_own}", _r["passed"] is False, f"-> {_r['reason']!r}")
+for _name, _a, _b in (("both fail", rte(), rte()), ("both fail with other codes", rte(exit_code=2), rte()), ("both print nothing", ok(""), ok(""))):
+    check(f"  ...{_name} on the caller's input: both ended by themselves, so `passed` does not depend on it",
+          _pair_on(True, _a, _b)[0]["passed"] is True)
+# petabytes for the large numbers, which no host tries to give, and little for the others
+_TABLE = "n = int(input())\ndp = [0] * (n * n // 1000 + 1)\na, b = 0, 1\nfor i in range(n % 1000): a, b = b, (a + b) % 9973\nprint(a)"
+for _name, _inputs, _passes in (("generated", _TEN[:3], True), ("the caller's", [*_TEN[:3], "2147483648"], False)):
+    _r = translation.verify_translation("python3", _TABLE, "python3", _TABLE.replace("dp = [0] * (n * n // 1000 + 1)\n", "if n > 10**15: raise ValueError(n)\n"),
+                                        _inputs, generate_inputs=True, min_inputs=20)
+    check(f"live: a source that needs memory for a table, and a port that does not: {_name}",
+          _r["mismatched"] == 0 and _r["passed"] is _passes, f"-> {_r['passed']} {_r['reason']} {_r['proof_reasons']}")
+
+
+def _repeats(*later, inputs=5):
+    """A source that prints 1, but on its further runs as `later` says, and a port that prints 2:
+    the result and how often the source ran."""
+    seen, more = {}, list(later)
+
+    def execute(language, code, stdin="", **kw):
+        if code == "target":
+            return ok("2")
+        seen[stdin] = seen.get(stdin, 0) + 1
+        return dict(more.pop(0)) if seen[stdin] > 1 and more else ok("1")
+
+    real, executor.execute = executor.execute, execute
+    try:
+        return translation.verify_translation("python3", "source", "node", "target", [str(n) for n in range(inputs)]), sum(seen.values())
+    finally:
+        executor.execute = real
+
+
+check("a source is repeated on three differences", _repeats()[0]["mismatched"] == 5 and _repeats()[1] == 8, f"-> {_repeats()[1]}")
+for _name, _first in (("agrees", ok("1")), ("fails", rte()), ("times out", tle())):
+    _r, _runs = _repeats(_first, ok("3"), ok("3"), ok("3"), ok("3"))
+    check(f"  ...a first repeat that {_name} does not end that: later ones show that it varies",
+          _r["mismatched"] == 1 and _r["inconclusive"] == 4 and _runs == 10 and _r["passed"] is False,
+          f"-> {_r['mismatched']} {_r['inconclusive']} {_runs}")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else

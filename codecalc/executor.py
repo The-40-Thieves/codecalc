@@ -1161,6 +1161,7 @@ def _stdin_not_stored_result(language: str, exc: OSError, workdir: str | None,
         name, "run", f"cannot store stdin: {exc}", _RUNNER_IO_ERROR.format(phase="run"),
         workdir or "", started, no_net=False)
     result["backend"] = "rust"
+    result["unenforced"] = []  # what it names is the fallback's, which is not used here
     return result
 
 
@@ -2170,8 +2171,9 @@ async def execute_stream(spec, on_progress=None) -> dict:
                     stdin_path = stdin_file.name
                     stdin_file.write(spec.stdin)
             except OSError as exc:
-                return contract.stamp(_ensure_strict_profile_disclosure(
-                    _stdin_not_stored_result(spec.language, exc, str(workdir), started)))
+                unstored = _stdin_not_stored_result(spec.language, exc, str(workdir), started)
+                unstored["streamed"] = False
+                return contract.stamp(_ensure_strict_profile_disclosure(unstored))
             args += ["--stdin-file", stdin_path]
 
         proc = await asyncio.create_subprocess_exec(

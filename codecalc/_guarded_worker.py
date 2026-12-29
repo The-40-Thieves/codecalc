@@ -1,7 +1,8 @@
 """Out-of-process worker for bounded symbolic evaluation on platforms without fork().
 
 Reads one JSON request per line from stdin, invokes an allowlisted callable from
-``codecalc.logic`` / ``codecalc.exact`` / ``codecalc.linalg``, and writes one
+``codecalc.logic`` / ``codecalc.exact`` / ``codecalc.linalg`` /
+``codecalc.comparison`` (a caller's regular expressions), and writes one
 JSON result line to stdout.  No ``eval``, ``exec``, or ``pickle``; SymPy/Z3 are
 only imported lazily when an evaluation request arrives.
 """
@@ -43,6 +44,10 @@ def _load_target(module: str, name: str):
         from . import linalg
 
         return getattr(linalg, name, None)
+    if module == "codecalc.comparison":
+        from . import comparison
+
+        return getattr(comparison, name, None)
     return None
 
 
@@ -51,9 +56,8 @@ def _invoke(req: dict) -> str:
     name = req.get("name")
     args = req.get("args", ())
     kwargs = req.get("kwargs", {})
-    if module not in ("codecalc.logic", "codecalc.exact", "codecalc.linalg") or not isinstance(
-        name, str
-    ) or name.startswith("__"):
+    if module not in ("codecalc.logic", "codecalc.exact", "codecalc.linalg",
+                      "codecalc.comparison") or not isinstance(name, str) or name.startswith("__"):
         return json.dumps(errors.error_result(errors.PERMISSION_DENIED, "target not allowlisted"))
     if not isinstance(args, (list, tuple)) or not isinstance(kwargs, dict):
         return json.dumps(errors.error_result(errors.VALIDATION, "invalid worker arguments"))

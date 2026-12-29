@@ -27,12 +27,20 @@ import secrets
 import symtable
 import time
 
-from . import executor, stats, tools
+from . import errors, executor, stats, tools
 from .translation import (
     DEFAULT_EDGE_INPUTS,
+    STRICT,
+    Evidence,
+    MaskError,
+    Rules,
     aggregate,
     case_row,
-    classify_case,
+    judge,
+    left_unchecked,
+    noticed,
+    proof,
+    rules_from,
     vanished_output_side,
     verify_translation,
 )
@@ -1037,12 +1045,13 @@ def _accept_decision(sp: dict, min_speedup: float, inference: dict) -> tuple[boo
                   f"alpha={inference.get('effective_alpha', inference.get('alpha'))}")
 
 
-def _compare_outputs(before: dict, after: dict) -> list[tuple[int, str, str, dict, dict]]:
+def _compare_outputs(before: dict, after: dict, rules: Rules = STRICT) -> list[tuple[int, str, str, dict, dict]]:
     """Compare what the two programs printed at every size both ran at.
 
     One `(n, outcome, reason, baseline run, candidate run)` per size, by
     `classify_case`'s rules, except that a candidate run that timed out is no
-    difference: late in the budget it had less time than the baseline. A size
+    difference, unless it had printed something else by then: late in the budget it
+    had less time than the baseline. A size
     where the baseline did not finish, or where either program never started, is
     left out: nothing was timed there.
     """
@@ -1054,26 +1063,49 @@ def _compare_outputs(before: dict, after: dict) -> list[tuple[int, str, str, dic
         if not b_runs or not a_runs:
             continue
         first = b_runs[0]
-        varies = next((r for r in b_runs[1:] if classify_case(first, r)[0] == "mismatch"), None)
+        varies = next((r for r in b_runs[1:] if judge(first, r, rules)[0] == "mismatch"), None)
         if varies is not None:
             rows.append((n, "inconclusive", "the original does not repeat its own output",
                          first, a_runs[0]))
             continue
-        judged = [("inconclusive", "the candidate timed out", r) if r.get("timed_out")
-                  else (*classify_case(first, r), r) for r in a_runs]
+        judged = []
+        for r in a_runs:
+            outcome, why, shown, r = judge(first, r, rules)
+            judged.append(("inconclusive", "the candidate timed out", shown, r)
+                          if r.get("timed_out") and outcome != "mismatch" else (outcome, why, shown, r))
         # As in verify_translation: output missing from only some runs was lost.
-        if any(outcome == "match" for outcome, _, _ in judged):
-            judged = [("inconclusive", "the candidate printed nothing on some runs only", r)
-                      if vanished_output_side(first, r) == "target" else (outcome, reason, r)
-                      for outcome, reason, r in judged]
+        if any(outcome == "match" for outcome, *_ in judged):
+            judged = [("inconclusive", "the candidate printed nothing on some runs only", shown, r)
+                      if vanished_output_side(first, r) == "target" else (outcome, reason, shown, r)
+                      for outcome, reason, shown, r in judged]
         worst = min(judged, key=lambda j: ("mismatch", "inconclusive", "match").index(j[0]))
         # `first` stood for all of the original's runs, and one of them was cut.
         cut = next((r for r in b_runs if r.get("output_truncated")), None)
         if worst[0] == "match" and cut is not None:
             why = "output hit the output limit on one of the original's runs"
-            worst, first = ("inconclusive", why, worst[2]), cut
-        rows.append((n, worst[0], worst[1], first, worst[2]))
+            worst = ("inconclusive", why, cut, worst[3])
+        rows.append((n, *worst))
     return rows
+
+
+def _why_unpaired(before: dict, after: dict, n: int) -> str:
+    """Why there is no pair of finished runs to compare at size `n`."""
+    for who, side in (("original", before), ("candidate", after)):
+        run = next((r for r in (side.get("outputs") or {}).get(n, []) if not r.get("ok")), None)
+        if run is None:
+            continue
+        if run.get("timed_out"):
+            return f"the {who} timed out there"
+        if run.get("exit_code") is None:
+            return f"the {who} could not be started there"
+        return f"the {who} crashed there (exit code {run['exit_code']})"
+    return "the two programs were not both run there"
+
+
+def _crashed(run: dict) -> bool:
+    """Did the program start and then fail by itself?"""
+    return not (run.get("ok") or run.get("timed_out") or run.get("output_error")
+                or run.get("exit_code") in (0, None))
 
 
 #: How many sizes a sentence or a list in the result names.
@@ -1114,7 +1146,11 @@ def verify_optimization(original: str, candidate: str, language: str,
                         sizes: list[int] | None = None,
                         min_speedup: float = DEFAULT_MIN_SPEEDUP,
                         timeout: int = 30,
-                        on_progress: tools.ProgressFn | None = None) -> dict:
+                        on_progress: tools.ProgressFn | None = None, *,
+                        mask: list[str] | None = None,
+                        float_tolerance: dict | None = None,
+                        generate_inputs: bool = False,
+                        canary_code: str | None = None) -> dict:
     """Decide whether `candidate` is a genuine optimisation of `original`.
 
     Two gates, both measured, neither of them an opinion:
@@ -1187,12 +1223,20 @@ def verify_optimization(original: str, candidate: str, language: str,
     #                          '0.30000000000000004' vs '0.3'
     #
     # Cost of the change, measured: 0.38s -> 0.67s per call.
-    inputs = test_inputs if test_inputs else DEFAULT_EDGE_INPUTS
+    inputs = test_inputs or None  # None: the defaults, which are not the caller's
     # a size given twice would count the same runs as two sizes
     size_list = list(dict.fromkeys(sizes or [2000, 5000, 10000, 20000]))
 
+    try:
+        rules = rules_from(mask, float_tolerance)
+    except ValueError as exc:
+        return errors.error_result(errors.VALIDATION, str(exc))
+    evidence = Evidence()
     ver = verify_translation(language, original, language, candidate, inputs,
-                             timeout=timeout)
+                             timeout=timeout, rules=rules, evidence=evidence,
+                             generate_inputs=generate_inputs, canary_code=canary_code)
+    if ver.get("ok") is False:  # refused: nothing was compared
+        return ver
     if not ver.get("passed"):
         reason = "not equivalent"
         detail = ("the candidate does not reproduce the original's output; "
@@ -1253,33 +1297,55 @@ def verify_optimization(original: str, candidate: str, language: str,
 
     # The small inputs above agreed. A candidate can still be wrong only at the
     # larger sizes, and its time there is then the time of a wrong answer. A
-    # difference counts at any size, and so do a cut output and a candidate that
-    # did not finish; another missing verdict only where the time is used.
+    # difference counts at any size, and so do a cut or partly read output and a
+    # candidate that did not finish; another missing verdict only where the time is used.
     cut = {n for side in (before, after) for n, runs in (side.get("outputs") or {}).items()
            if any(r.get("output_truncated") for r in runs)}
     used = {n for e in positions[0] for n in (e["size"], e.get("size_after", e["size"]))}
-    rows = [row for row in _compare_outputs(before, after)
-            if row[1] != "inconclusive" or row[0] in used | cut or row[4].get("timed_out")]
+    try:
+        compared_rows = _compare_outputs(before, after, rules)
+        seen = {row[0]: noticed(row[3], row[4], rules) for row in compared_rows if row[1] == "match"}
+    except MaskError as exc:
+        return exc.result
+    rows = [row for row in compared_rows
+            if row[1] != "inconclusive" or row[0] in used | cut or left_unchecked(row[3], row[4])]
     matched = {n for n, outcome, *_ in rows if outcome == "match"}
     differ = [n for n, outcome, *_ in rows if outcome == "mismatch"]
     unsure = {n: why for n, outcome, why, *_ in rows if outcome == "inconclusive"}
     unpaired = used - matched - set(differ) - unsure.keys()
-    unsure.update(dict.fromkeys(unpaired, "the two programs were not both run there"))
+    unsure.update({n: _why_unpaired(before, after, n) for n in unpaired})
     cases = ver.get("cases", [])
     ver = {**aggregate([*((c["outcome"], c["reason"]) for c in cases),
                         *((outcome, why) for _, outcome, why, *_ in rows),
                         *(("inconclusive", unsure[n]) for n in unpaired)],
-                       truncated=len(cut.intersection(n for n, *_ in rows))),
+                       truncated=len(cut.intersection(n for n, *_ in rows)),
+                       unfinished=sum(left_unchecked(b, a) for *_, b, a in rows),
+                       # the test inputs passed, so their matches were checked
+                       matches=[*((c["input"], True) for c in cases if c["match"]),
+                                *((f"size {n}", ok) for n, ok in seen.items())]),
+           **rules.disclosed(), "canary": ver.get("canary"),
+           "failed_differently": ver.get("failed_differently", []),
+           "generated_inputs": ver.get("generated_inputs")}
+    evidence.matched += [(f"{n}\n", b.get("compared", b.get("stdout", "")).rstrip())
+                         for n, outcome, _, b, _ in rows if outcome == "match"]
+    evidence.unsure += [(f"{n}\n", why) for n, why in unsure.items()]
+    ver = {**ver, **proof(ver, evidence),
            "cases": [*cases, *_size_cases(rows)]}
     not_compared = sorted((after.get("outputs") or {}).keys() - matched - set(differ))
     compared = {"up_to": max(matched, default=None), "not_compared": not_compared[:_LISTED],
                 "not_compared_count": len(not_compared)}
-    if differ or unsure:
+    if differ or unsure or ver["self_check"]["passed"] is False:
         if differ:
-            reason = f"not equivalent: the outputs differ at size {_listed(differ)}"
+            crashed = [n for n, outcome, _, _, a in rows if outcome == "mismatch" and _crashed(a)]
+            printed = [n for n in differ if n not in crashed]
+            said = [f"the outputs differ at size {_listed(printed)}"] if printed else []
+            said += [f"the candidate crashed at size {_listed(crashed)}"] if crashed else []
+            reason = f"not equivalent: {', and '.join(said)}"
             detail = ("the candidate does not reproduce the original's output at every "
                       "size it was timed at, and a faster wrong answer is not an "
                       "optimisation; see the last cases of verification")
+        elif not unsure:
+            reason, detail = "equivalence not verified", ver["reason"]
         else:
             sizes = sorted(unsure)
             reason = f"equivalence not verified at size {_listed(sizes)}"
@@ -1299,6 +1365,9 @@ def verify_optimization(original: str, candidate: str, language: str,
         if not_compared:
             reason += (f", and the candidate also ran at size {_listed(not_compared)}, "
                        "where they were not compared")
+            crashed = [n for n in not_compared if any(_crashed(r) for r in after["outputs"][n])]
+            if crashed:
+                reason += f" (it crashed at size {_listed(crashed)})"
     return {
         "ok": True,
         "accepted": accepted,
@@ -1556,7 +1625,7 @@ def _standalone(code: str, closure: str, name: str, call: str | None,
     lines = [f"import builtins as {cc}builtins"]
     # stdin preamble: whitespace-separated tokens become arguments, for the
     # default call and for one that asks for them
-    named = "__cc_args" in call_reads and "__cc_args" not in bound
+    named = "__cc_args" in call_reads
     if not call or named:
         lines += [
             f"import sys as {cc}sys",
@@ -1570,7 +1639,10 @@ def _standalone(code: str, closure: str, name: str, call: str | None,
             f"{cc}args = [{cc}conv(t) for t in {cc}tokens]",
         ]
     if named:
-        lines.append(f"__cc_args = {cc}args")
+        # The module's own, if it has one once it has run, as in the harness.
+        # Reading the source cannot tell: `if False: __cc_args = ...` binds none.
+        lines = [lines[0], f"if '__cc_args' not in {cc}builtins.globals():",
+                 *(f"    {line}" for line in lines[1:]), f"    __cc_args = {cc}args"]
     if "sys" in call_reads - bound:
         lines.append("import sys")  # `call` may use it unimported
     lines += [f"{cc}result = {call or f'{name}(*{cc}args)'}",
@@ -1601,6 +1673,7 @@ def harness(source, name, line, call, call_reads, token):
         handle.write(source)
     write, stream = os.write, sys.stdout
     repr_, str_, int_, float_, bad = repr, str, int, float, ValueError
+    ascii_ = ascii
     type_, anything, failed = type, BaseException, Exception
     seed, setstate, seeded = random.seed, random.setstate, []
     # not a value a program is likely to seed with itself
@@ -1622,6 +1695,14 @@ def harness(source, name, line, call, call_reads, token):
         data = text.encode("utf-8", "backslashreplace")
         while data:
             data = data[write(1, data):]
+
+    def paired(text):
+        # JSON reads two surrogates as the one character they stand for
+        try:
+            text.encode("utf-8")
+            return False
+        except failed:
+            return True
 
     def convert(token_):
         for kind in (int_, float_):
@@ -1677,15 +1758,20 @@ def harness(source, name, line, call, call_reads, token):
         except anything:
             message = "<unprintable>"
         # each run has a directory of its own
-        message = message.replace(os.path.dirname(path), "<dir>")
+        home = os.path.dirname(path)
+        message = message.replace(home, "<dir>")
+        if paired(message):
+            message = ascii_(message)
         kind = type_(error)
         emit("<<" + token + ":raised>>"
-             + dumps([kind.__module__ + "." + kind.__qualname__, message])
+             + dumps([kind.__module__ + "." + kind.__qualname__, message, home])
              + "<<" + token + ":done>>")
         raise
     # a text is its own repr and str: sent once, to spare the output budget
     shown = (["str", result] if type_(result) is str
              else ["other", repr_(result), str_(result)])
+    if paired("".join(shown)):
+        shown.insert(0, ascii_(shown))
     emit("<<" + token + ":end>>" + dumps([bool(ran), *shown], ensure_ascii=False)
          + "<<" + token + ":done>>")
 
@@ -1714,7 +1800,8 @@ def _run_source(source: str, name: str, ex: dict, stdin: str, timeout: int) -> d
         f"<<{token}:raised>>")[2].partition(f"<<{token}:done>>")
     if finished_failing:
         printing = during.partition(f"<<{token}:raised>>")[0]
-        run.update(raised=(printing, *json.loads(failure)),
+        kind, message, home = json.loads(failure)
+        run.update(raised=(printing.replace(home, _HOME), kind, message),
                    stdout=run["stdout"].partition(f"<<{token}:raised>>")[0])
     if r.get("ok") and begun and ended and finished:
         ran, *shown = json.loads(record)
@@ -1722,6 +1809,10 @@ def _run_source(source: str, name: str, ex: dict, stdin: str, timeout: int) -> d
                    stdout=before + during + shown[-1] + "\n")
     return run
 
+
+#: Stands for a run's own directory in what it printed. Not text that a program
+#: is likely to print itself, which must not pass for a path.
+_HOME = "\0dir\0"
 
 #: The address in an object's default repr, `<... at 0x...>`: where it happens
 #: to be, not what it holds.
@@ -1736,6 +1827,19 @@ def _comparable(run: dict) -> tuple | None:
     return (run["done"], *(_ADDRESS.sub("0x?", part) for part in ended))
 
 
+def _printed_apart(a: dict, b: dict) -> str:
+    """Why two runs that raised the same cannot be told apart or called equal
+    by what they printed first, or "" where they can."""
+    if not (a["raised"] and b["raised"]) or a["raised"][0] == b["raised"][0]:
+        return ""
+    if _comparable(a) == _comparable(b):  # it can be the program's own text
+        return "what looks like an object's address"
+    if a["raised"][1:] == b["raised"][1:] and all(_HOME in x["raised"][0] for x in (a, b)):
+        # a printed traceback: extracting rewrites the source, and moves its lines
+        return "text that names the program's own file"
+    return ""
+
+
 def _raised(run: dict) -> str:
     _, kind, message = run["raised"]
     return f"{kind.removeprefix('builtins.')}({_ADDRESS.sub('0x?', message)[:80]!r})"
@@ -1748,6 +1852,9 @@ def _judge(original: dict, extracted: dict) -> tuple[bool | None, str]:
     if not original["done"]:
         if extracted["done"]:
             return None, "the extracted program completes a call the original does not"
+        apart = _printed_apart(original, extracted)
+        if apart:
+            return None, f"both fail the same way, but what they print first differs in {apart}"
         if (original["raised"] and extracted["raised"]
                 and _comparable(original) != _comparable(extracted)):
             return False, ("the two fail differently: the original raises "
@@ -1792,7 +1899,8 @@ def _compare_runs(code: str, name: str, ex: dict, inputs: list[str], timeout: in
         label = f"input {index + 1} ({stdin[:60]!r})"
         verdict, why = _judge(original, extracted)
         if set_aside_failures and verdict is None and not any(
-                run["cut"] or run["done"] for run in (original, extracted)):
+                run["cut"] or run["done"] for run in (original, extracted)
+        ) and not _printed_apart(original, extracted):
             aside.append(label)
             continue
         further = 0
@@ -1871,8 +1979,9 @@ def extract_function(code: str, language: str, function_name: str,
     differs where the original works, or both fail with a different exception
     type or message or after the call printed something else. It is null, with a `warning`, when there is nothing sound
     to compare: both fail the same way, the original alone fails or does not
-    repeat itself, output was cut, the function never ran, or the result shows
-    only an address.
+    repeat itself, output was cut, the function never ran, the result shows
+    only an address, or both raise the same after printing different addresses
+    or a traceback.
 
     `random` is seeded alike in every run before the import, and again before
     the call unless the program called `random.seed` or `random.setstate`

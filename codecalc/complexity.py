@@ -85,8 +85,9 @@ _DASH_COMMENTS = ("lua", "haskell", "sql")
 _SLASH_COMMENTS = ("c", "cpp", "csharp", "gleam", "go", "java", "javascript", "kotlin",
                    "php", "rust", "swift", "typescript", "zig", None)
 _HASKELL_BLOCK_RE = re.compile(r"\{-|-\}")
-_BASH_EXPANSION_RE = re.compile(r"\$\{[^{}\n]*\}")
+_BASH_EXPANSION_RE = re.compile(r"\$\{(?:(?!\$\()[^{}`\n])*\}")  # with no command in it
 _CLAUSE_RE = re.compile(r"\s*(?:async\s+)?for\b")
+_CLOSED_CLAUSE_RE = re.compile(r"([)\]}]+)\s*(?:async\s+)?for\b")
 _LUA_LONG_RE = re.compile(r"(?:--)?\[(=*)\[")
 
 
@@ -176,7 +177,12 @@ def _join_clause_lines(cleaned: str) -> str:
         text = line.lstrip()
         if len(homes) > 1 and not text:
             continue  # blank, or only a comment: the clauses around it still nest
-        if len(homes) > 1 and text.startswith(("for ", "async for ", "if ")):
+        closed = _CLOSED_CLAUSE_RE.match(text)
+        above = homes[-1 - len(closed[1])] if closed and len(homes) > len(closed[1]) else None
+        if above is not None and re.search(r"\bfor\b", " ".join(out[above])):
+            row = above  # it ends the iterable of one clause and starts the next
+            out[row].append(text)
+        elif len(homes) > 1 and text.startswith(("for ", "async for ", "if ")):
             row = homes[-1]
             out[row].append(text)
         else:

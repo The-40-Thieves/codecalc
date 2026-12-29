@@ -25,9 +25,16 @@ wrote even when the normalized comparison calls it a match (codecalc #286).
 from __future__ import annotations
 
 import collections
+import dataclasses
 import itertools
+import math
+import re
+import time
 
-from . import errors, executor
+from . import errors, executor, guarded, input_gen
+from .comparison import NORMALIZE_TOLERANCE as NORMALIZE_TOLERANCE  # part of this module's interface
+from .comparison import compare, timed_compare
+from .comparison import normalize as _normalize
 
 #: default edge-case inputs (each is stdin for the program)
 DEFAULT_EDGE_INPUTS = ["", "0", "1", "-1", "10", "100", "0.1\n0.2"]
@@ -35,8 +42,22 @@ DEFAULT_EDGE_INPUTS = ["", "0", "1", "-1", "10", "100", "0.1\n0.2"]
 #: Why a case whose output went over the cap is not scored (THE-2129).
 TRUNCATED_REASON = "output was longer than the limit, so it was not fully compared"
 
+#: Why two equal outputs are no match. Every byte that is not UTF-8 is read as
+#: U+FFFD, so two different ones look the same.
+UNDECODED_REASON = "the output has bytes that are not UTF-8 text, which cannot be compared"
+
+#: Why two failures are no evidence of anything.
+FAILED_REASON = "both programs failed at run time; their errors are not comparable"
+
+#: Why an input on which a limit of the sandbox ended a program says nothing.
+LIMIT_REASON = "a limit on memory or output, or a kill from outside, ended a program that fails there"
+SOURCE_LIMIT_REASON = ("a limit on memory or output, or a kill from outside, ended the source program, "
+                       "so nothing was compared")
+
 #: How much of each output a compare_edge_cases run shows.
 SHOWN_CHARS = 300
+
+_UNDECODED = "\ufffd"
 
 #: What the executors append to a stream they cut: the Python backends' spelling
 #: and the Rust one's (executor/src/bounds.rs).
@@ -47,36 +68,6 @@ def _run(language: str, code: str, stdin: str, timeout: int = 15) -> dict:
     return executor.execute(language, code, stdin=stdin, timeout=timeout)
 
 
-#: The ONLY cross-platform differences `_normalize` tolerates. Kept as one
-#: named constant rather than left implicit in the function body, so there is
-#: a single place that says what "the same output" means here.
-#:
-#: `str.splitlines()` used to be the implementation, and it splits on far more
-#: than `\n`: VT (0x0B), FF (0x0C), FS/GS/RS (0x1C-0x1E), NEL (0x85), U+2028
-#: LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are ALL line boundaries to
-#: Python, and the old `"\n".join(...)` rewrote every one of them to `\n` —
-#: seven distinct characters silently canonicalised into one, so a source
-#: printing a real `\n` and a port printing U+2028 compared equal (codecalc
-#: issue #286). Almost no language treats those seven as line terminators on
-#: output; they are DATA a program chose to emit, and a difference in them is
-#: a difference this tool exists to catch, not a formatting quirk to smooth
-#: over. `str.rstrip()`/`str.strip()` have the same problem one level down:
-#: bare `.rstrip()` trims the same VT/FF/NEL/U+2028-class whitespace off the
-#: end of a line as SPACE ALSO. `split("\n")` and `rstrip(" \t")` below name
-#: exactly what is tolerated instead of reaching for "whitespace" in general.
-NORMALIZE_TOLERANCE = (
-    "\\r\\n and \\r are folded to \\n (line-ending convention); trailing "
-    "spaces/tabs are trimmed per line; trailing blank lines at the end of "
-    "the whole output are trimmed. Nothing else — no other character "
-    "Python calls a line or whitespace boundary is touched."
-)
-
-
-def _normalize(s: str) -> str:
-    s = s.replace("\r\n", "\n").replace("\r", "\n")
-    return "\n".join(line.rstrip(" \t") for line in s.split("\n")).strip(" \t\n")
-
-
 def _kept_stdout(result: dict) -> tuple[str, bool]:
     """(normalized stdout, whether it may be only the start of the output).
 
@@ -84,23 +75,35 @@ def _kept_stdout(result: dict) -> tuple[str, bool]:
     whole. A program can print the marker itself: on a run with something cut
     that reads as "possibly cut", which only ever makes fewer things certain.
 
-    A cut output keeps the newlines it ended on: those lines were finished.
+    A cut output keeps the newlines it ended on, since those lines were finished,
+    and the spaces after them: compare it with `_may_begin` or `_may_share`.
     """
     out = result.get("stdout", "")
     if result.get("output_truncated"):
         for marker in _CUT_MARKERS:
             if out.endswith(marker):
-                part = out.removesuffix(marker).replace("\r\n", "\n").replace("\r", "\n")
-                kept = _normalize(part)
-                ended = part[len(part.rstrip(" \t\n")):].count("\n") if kept else 0
-                return kept + "\n" * ended, True
+                return _start_of(out.removesuffix(marker)), True
     return _normalize(out), False
+
+
+def _start_of(part: str) -> str:
+    """The start of an output, normalized as far as it goes: whether spaces at its
+    end also end the line, and blank lines the output, only the rest would say."""
+    *lines, last = part.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join([*(line.rstrip(" \t") for line in lines), last])
 
 
 def _may_begin(part: str, whole: str) -> bool:
     """Can a whole output be `whole` if a cut one kept `part`? What was cut can
-    be blank, which normalizing drops from the end of `whole`."""
-    return whole.startswith(part) or whole == part.rstrip("\n")
+    be blank, which normalizing drops from the end of `whole`, and of a line."""
+    lines = part.rstrip(" \t")
+    return (whole.startswith(part) or whole == part.rstrip(" \t\n")
+            or (lines != part and whole.startswith(lines + "\n")))
+
+
+def _may_share(a: str, b: str) -> bool:
+    """Can one output have begun with both of these kept parts?"""
+    return _may_begin(a, b) or _may_begin(b, a) or a.rstrip(" \t") == b.rstrip(" \t")
 
 
 def _kept_parts_differ(a: dict, b: dict) -> bool:
@@ -110,8 +113,7 @@ def _kept_parts_differ(a: dict, b: dict) -> bool:
     """
     (a_out, a_cut), (b_out, b_cut) = _kept_stdout(a), _kept_stdout(b)
     if a_cut and b_cut:
-        shared = min(len(a_out), len(b_out))
-        return a_out[:shared] != b_out[:shared]
+        return not _may_share(a_out, b_out)
     if a_cut:
         return not _may_begin(a_out, b_out)
     if b_cut:
@@ -127,6 +129,53 @@ def _ran(result: dict) -> bool:
     """
     return bool(result.get("ok")) or (result.get("verdict") == "OLE"
                                       and result.get("exit_code") in (0, None))
+
+
+def _never_started(result: dict) -> bool:
+    """Is a runtime or compiler missing, or did the request fail another way?
+
+    The executors say so in `error`. A language that runs through a shell script
+    has none: there the shell exits with 127, its "command not found".
+    """
+    if result.get("ok") or result.get("timed_out"):
+        return False
+    return bool(result.get("error")) or (
+        result.get("exit_code") == 127
+        and result.get("language") in executor.registry.SHELL_WRAPPED)
+
+
+#: How a program ends that ran into a limit on memory, in its own words.
+_NO_MEMORY = re.compile(r"\bMemoryError\b|out of memory|OutOfMemoryError|bad_alloc|"
+                        r"memory allocation of \d+ bytes failed")
+
+
+def _limited(run: dict) -> bool:
+    """Was a failing run ended by a limit (time, memory, output, processor time,
+    file size) or a kill from outside? That says nothing about the program."""
+    if _ran(run):
+        return False
+    text = run.get("stderr") or ""
+    return (bool(run.get("timed_out")) or run.get("verdict") in ("TLE", "MLE", "OLE")
+            or run.get("exit_code") in (-9, -24, -25)  # SIGKILL, SIGXCPU, SIGXFSZ
+            or text.rstrip().endswith("signal: killed")  # `go run`, of the program
+            or _NO_MEMORY.search(text) is not None)
+
+
+def _stopped_after_other_text(a: dict, b: dict) -> bool:
+    """Is it certain that two programs print different text, though a limit ended
+    one or both? What a stopped program kept is a start of its output, or less: it
+    can lose its buffer. One that ran to its end printed all it prints."""
+    if not (_limited(a) or _limited(b)) or any(
+            run.get("phase") == "compile" or run.get("output_error") or _never_started(run) for run in (a, b)):
+        return False
+    # stopped inside a character, which then reads as U+FFFD
+    a_out, b_out = (_start_of(run.get("stdout", "").rstrip("\ufffd")) if _limited(run) and not run.get("output_truncated")
+                    else _kept_stdout(run)[0] for run in (a, b))
+    if _ran(a) and not a.get("output_truncated"):
+        return not _may_begin(b_out, a_out)
+    if _ran(b) and not b.get("output_truncated"):
+        return not _may_begin(a_out, b_out)
+    return not _may_share(a_out, b_out)
 
 
 def classify_case(a: dict, b: dict) -> tuple[str, str]:
@@ -154,6 +203,22 @@ def classify_case(a: dict, b: dict) -> tuple[str, str]:
     a_ok, b_ok = _ran(a), _ran(b)
     a_phase, b_phase = a.get("phase"), b.get("phase")
 
+    # A known difference counts, whatever ended the programs after it.
+    if _stopped_after_other_text(a, b):
+        limit = "time limit" if a.get("timed_out") or b.get("timed_out") else "memory or other limit"
+        return "mismatch", f"the outputs already differed before the {limit}"
+
+    # A run that was stopped measured the limit, and one whose runtime is missing
+    # measured the host, not the program. Only a compile that finished, and
+    # failed, still says something beside either.
+    unfinished = [f"{who} {'timed out' if run.get('timed_out') else 'could not be started'}"
+                  for who, run in (("the source program", a), ("the translation", b))
+                  if _unfinished(run)]
+    if a.get("timed_out") and b.get("timed_out"):
+        return "inconclusive", "both were stopped at the time limit, so nothing was compared"
+    if unfinished and (_unfinished(b) or b_ok or b_phase != "compile"):
+        return "inconclusive", f"{' and '.join(unfinished)}, so nothing was compared"
+
     # A source that will not even build gives nothing to compare against. Check
     # this BEFORE the target's compile status: if the source is broken, the
     # target's state tells us nothing about the translation.
@@ -166,6 +231,13 @@ def classify_case(a: dict, b: dict) -> tuple[str, str]:
     # source happened to error too.
     if not b_ok and b_phase == "compile":
         return "mismatch", "the translation failed to compile"
+
+    # What was not read can hold a difference, or explain one that is seen.
+    unread = [who for who, run in (("the source program", a), ("the translation", b))
+              if run.get("output_error")]
+    if unread:
+        return "inconclusive", (f"the output of {' and '.join(unread)} could only partly be read, "
+                                "so it was not compared")
 
     # Only the first part of a cut output exists, so agreement on it says
     # nothing about the rest. A difference inside what both kept is certain.
@@ -194,23 +266,366 @@ def classify_case(a: dict, b: dict) -> tuple[str, str]:
             return "inconclusive", ("both programs succeeded but produced no "
                                     "output; an absence of output is not "
                                     "evidence of a match")
+        if _UNDECODED in a_out:
+            return "inconclusive", UNDECODED_REASON
         return "match", ""
+
+    if b_ok and not a_ok and _limited(a):
+        return "inconclusive", SOURCE_LIMIT_REASON
 
     if a_ok != b_ok:
         which = "the translation" if a_ok else "the source program"
         return "mismatch", f"{which} failed while the other succeeded"
 
-    # Both failed at run time. Possibly both "correctly" raise on this input —
-    # but nothing observable here distinguishes that from two unrelated errors,
-    # so it is recorded as no evidence rather than guessed either way.
-    return "inconclusive", "both programs failed at run time; their errors are not comparable"
+    # What one of the two kept begins the other's, or it was dealt with above.
+    if _limited(a) or _limited(b):
+        return "inconclusive", LIMIT_REASON
+
+    # Both failed at run time. What they printed first was read in full, so a
+    # difference in it is one that a user of the port would see.
+    if _normalize(a.get("stdout", "")) != _normalize(b.get("stdout", "")):
+        return "mismatch", "both programs failed, after printing different output"
+    if _UNDECODED in a.get("stdout", ""):
+        return "inconclusive", UNDECODED_REASON
+
+    # Possibly both "correctly" raise on this input — but nothing observable
+    # here distinguishes that from two unrelated errors, so it is recorded as no
+    # evidence rather than guessed either way.
+    return "inconclusive", FAILED_REASON
 
 
-def aggregate(outcomes: list[tuple[str, str]], *, truncated: int = 0) -> dict:
+#: Limits on what a caller may loosen, and how long the masks of one call may take in all.
+MAX_MASKS, MAX_MASK_LENGTH = 20, 500
+MAX_REL, MAX_ABS = 0.01, 1e-6
+_MASK_SECONDS = 5
+
+
+@dataclasses.dataclass(frozen=True)
+class Rules:
+    """What two outputs may differ in beyond `NORMALIZE_TOLERANCE`: nothing,
+    unless the caller asked for it."""
+    masks: tuple[str, ...] = ()
+    tolerance: dict | None = None  # {"rel", "abs", "why"}
+    #: how long each comparison with these masks took: `_MASK_SECONDS` is for all
+    seconds: list[float] = dataclasses.field(default_factory=list, compare=False)
+
+    def disclosed(self) -> dict:
+        return {"masks_applied": list(self.masks), "tolerance_applied": self.tolerance}
+
+
+STRICT = Rules()
+
+
+class MaskError(Exception):
+    """The masks could not be applied; `result` is the refusal to return."""
+
+    def __init__(self, result: dict) -> None:
+        super().__init__(result["error"])
+        self.result = result
+
+
+def rules_from(mask: list[str] | None, float_tolerance: dict | None) -> Rules:
+    """The caller's options, checked. ValueError says what is wrong with them."""
+    if mask is not None and (not isinstance(mask, list | tuple) or len(mask) > MAX_MASKS or not all(
+            isinstance(m, str) and 0 < len(m) <= MAX_MASK_LENGTH for m in mask)):
+        raise ValueError(f"mask must be a list of at most {MAX_MASKS} regular expressions of 1 to "
+                         f"{MAX_MASK_LENGTH} characters")
+    for pattern in mask or ():
+        try:
+            re.compile(pattern)
+        except (re.error, RecursionError, OverflowError) as exc:
+            raise ValueError(f"mask {pattern[:60]!r} is not a valid regular expression: {exc}") from exc
+    if float_tolerance is None:
+        return Rules(tuple(mask or ()))
+    if not isinstance(float_tolerance, dict) or float_tolerance.keys() - {"rel", "abs", "why"}:
+        raise ValueError("float_tolerance must be an object with rel, abs and why")
+    bounds = {}
+    for key, most in (("rel", MAX_REL), ("abs", MAX_ABS)):
+        value = float_tolerance.get(key, 0)
+        if (isinstance(value, bool) or not isinstance(value, int | float)
+                or not math.isfinite(value) or not 0 <= value <= most):
+            raise ValueError(f"float_tolerance {key} must be a number from 0 to {most}")
+        bounds[key] = value
+    why = float_tolerance.get("why")
+    if not isinstance(why, str) or not why.strip():
+        raise ValueError("float_tolerance needs a why: the reason this difference is acceptable")
+    if not any(bounds.values()):
+        raise ValueError("float_tolerance needs rel or abs above 0")
+    return Rules(tuple(mask or ()), {**bounds, "why": why.strip()[:200]})
+
+
+def _compared(a: dict, b: dict, rules: Rules) -> dict:
+    """`comparison.compare` on two runs' stdout, under `rules`."""
+    args = [_normalize(run.get("stdout", "")) for run in (a, b)]
+    if rules == STRICT:
+        return compare(*args)
+    tolerance = rules.tolerance or {}
+    args += [list(rules.masks), *(str(tolerance.get(key, 0)) for key in ("rel", "abs"))]
+    if not rules.masks:
+        return compare(*args)
+    # The masks are the caller's, and one can take exponential time: run them
+    # where they can be stopped.
+    left = _MASK_SECONDS - sum(rules.seconds)
+    outcome = {"code": errors.TIMEOUT} if left <= 0 else guarded.run_guarded(
+        timed_compare, *args, cpu_seconds=2 * _MASK_SECONDS, wall_seconds=left)
+    if not outcome.get("ok"):
+        code = outcome.get("code", errors.INTERNAL)
+        why = (f"they may take {_MASK_SECONDS}s in all, and were stopped"
+               if code == errors.TIMEOUT else outcome.get("error"))
+        raise MaskError(errors.error_result(code, f"the masks could not be applied: {why}"))
+    rules.seconds.append(outcome["value"]["seconds"])
+    return outcome["value"]["found"]
+
+
+def judge(a: dict, b: dict, rules: Rules = STRICT) -> tuple[str, str, dict, dict]:
+    """`classify_case` under `rules`: (outcome, reason, a, b), the runs with the
+    text that was compared added as `compared` where that is not their stdout, and
+    `compare`'s `noticed` with it."""
+    if rules == STRICT or _ran(a) != _ran(b) or any(
+            _unfinished(run) or run.get("phase") == "compile" for run in (a, b)):
+        if rules != STRICT and (_limited(a) or _limited(b)):
+            # as for a cut output: a mask or a number can reach over the place
+            return (*classify_case({**a, "stdout": ""}, {**b, "stdout": ""}), a, b)
+        return (*classify_case(a, b), a, b)
+    if a.get("output_truncated") or b.get("output_truncated"):
+        # a mask or a number can reach across the place where it was cut
+        return "inconclusive", TRUNCATED_REASON, a, b
+    found = _compared(a, b, rules)
+    a, b = {**a, "compared": found["a"], "noticed": found["noticed"]}, {**b, "compared": found["b"]}
+    if found["same"]:  # what is left, that both printed something, is unchanged
+        text = a.get("stdout", "")
+        if not found["undecoded"]:  # a mask covers those bytes
+            text = text.replace(_UNDECODED, "?")
+        return (*classify_case({**a, "stdout": text}, {**b, "stdout": text}), a, b)
+    return (*classify_case(a, b), a, b)
+
+
+def noticed(a: dict, b: dict, rules: Rules = STRICT) -> bool:
+    """Would every change tried in two matching runs' output be noticed? `a` and
+    `b` are as `judge` returned them."""
+    return a["noticed"] if "noticed" in a else _compared(a, b, rules)["noticed"]
+
+
+def _unfinished(result: dict) -> bool:
+    return bool(result.get("timed_out")) or _never_started(result)
+
+
+#: The end of a Python traceback that nothing caught, when it is all that follows:
+#: a message of several lines cannot be told from what a program printed next.
+_TRACEBACK_END = re.compile(r'(  File "[^\n]*\n)(\s[^\n]*\n)*[A-Za-z_][\w.]*(:[^\n]*)?')
+#: What in a program's own source says that it may choose its exit code, or print
+#: a stack itself. A word match, in comments too: a veto too many only costs PROVEN.
+_NAMES_AN_EXIT = {
+    "python3": r"exit|_exit|quit|SystemExit|traceback|logging|excepthook",
+    "node": r"exit|exitCode|reallyExit", "deno": r"exit|exitCode", "typescript": r"exit|exitCode",
+    "rust": r"exit|ExitCode|Termination", "go": r"Exit|debug|Stack",
+    "java": r"exit|halt", "kotlin": r"exit|exitProcess|halt",
+}
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _exit_code(run: dict, language: str | None) -> int | None:
+    """The program's own exit code. `go run` exits with 1 for any other than 0,
+    and says on the last line of stderr which one it was."""
+    if language == "go":
+        told = re.search(r"(?:^|\n)exit status (\d+)\s*$", run.get("stderr") or "")
+        if told:
+            return int(told[1])
+    return run.get("exit_code")
+
+
+def _crashed(run: dict, language: str | None, source_code: str) -> bool:
+    """Does it look as if a program that failed was ended by an error it did not
+    catch, or by a signal, rather than that it chose its exit code? By what each
+    language itself prints then, unless its source names a way to exit
+    (`_NAMES_AN_EXIT`), which can come after the same text. False also means
+    "cannot be told"."""
+    code = _exit_code(run, language)
+    if code is None or run.get("timed_out"):
+        return False
+    if code < 0:  # a signal
+        return True
+    text = _ANSI.sub("", (run.get("stderr") or "").replace("\r\n", "\n")).rstrip("\n")
+    last = text[text.rfind("\n") + 1:]
+    if language == "go" and last.startswith("signal: "):
+        return True
+    if language not in _NAMES_AN_EXIT or re.search(rf"\b(?:{_NAMES_AN_EXIT[language]})\b", source_code):
+        return False
+    if language == "python3":
+        before, header, after = text.rpartition("Traceback (most recent call last):\n")
+        line_before = before.rstrip("\n").rpartition("\n")[2]
+        return (code == 1 and bool(header) and (not before or before.endswith("\n"))
+                # one from a thread, or from a destructor, does not end the program
+                and not line_before.startswith("Exception ")
+                and _TRACEBACK_END.fullmatch(after) is not None)
+    if language == "node":
+        return code == 1 and re.fullmatch(r"Node\.js v\d+\.\d+\.\d+\S*", last) is not None
+    if language in ("deno", "typescript"):
+        return code == 1 and last.startswith("    at ") and re.search(r"^error: Uncaught ", text, re.M) is not None
+    if language == "rust":
+        return code == 101 and re.search(r"^thread '.*' (\(\d+\) )?panicked at ", text, re.M) is not None
+    if language == "go":
+        return (code == 2 and re.search(r"^(panic|fatal error): ", text, re.M) is not None
+                and re.search(r"^goroutine \d+ .*\[", text, re.M) is not None)
+    return (code == 1 and re.search(r'^Exception in thread "main" ', text, re.M) is not None  # java, kotlin
+            and re.match(r"\t(at |\.\.\. \d+ )", last) is not None)
+
+
+def _failures_apart(a: dict, b: dict, outcome: str, languages: tuple[str, str]) -> str | None:
+    """How the exit codes differ of two programs that both fail on an input, "" if
+    they do not. None if they do not both fail, one was ended by a limit, they
+    printed something else first (`outcome`, from `judge`, is then a mismatch) or
+    were not read in full: such an input counts."""
+    if outcome == "mismatch" or any(
+            _ran(run) or _never_started(run) or run.get("output_truncated") or run.get("output_error")
+            or _limited(run) for run in (a, b)):
+        return None
+    if a.get("phase") != b.get("phase"):
+        return None
+    code_a, code_b = (_exit_code(run, language) for run, language in zip((a, b), languages, strict=True))
+    return "" if code_a == code_b else f"exit code {code_a} for the source program, {code_b} for the translation"
+
+
+def _stderr(run: dict) -> str:
+    """What a run wrote to stderr, without the name of its own folder, which is
+    another one on every run."""
+    text = run.get("stderr") or ""
+    folder = run.get("workdir")
+    return _normalize(text.replace(folder, "<dir>") if folder else text)
+
+
+#: `generate_inputs`: how many inputs in all, by default and at most, and how long
+#: may go by before no further one that the caller did not choose is started.
+GENERATED_TOTAL, MAX_GENERATED_TOTAL = 20, 50
+_GENERATED_SECONDS = 45
+
+#: On how many differences the source is run again, to see whether it repeats itself.
+_LOOKS = 3
+
+#: How many inputs have to match before a result may say PROVEN.
+PROVEN_MATCHES = 10
+
+#: How much of an input a result shows.
+_SHOWN_INPUT = 60
+
+
+def _shown(text: str) -> str:
+    """An input as a result shows it: its start, and how long it is if that is not all."""
+    return text if len(text) <= _SHOWN_INPUT else f"{text[:_SHOWN_INPUT]}... ({len(text)} characters)"
+
+
+@dataclasses.dataclass
+class Evidence:
+    """What `proof` needs beside a result, which shows only a part of each text."""
+    matched: list[tuple[str, str]] = dataclasses.field(default_factory=list)  # (input, output)
+    unsure: list[tuple[str, str]] = dataclasses.field(default_factory=list)  # (input, why inconclusive)
+    chosen: bool = False  # did one of the caller's own inputs match?
+
+    def why_unsure(self) -> list[str]:
+        """One sentence with the reasons, how often each, and on which input first."""
+        found: dict[str, list[str]] = {}
+        for stdin, why in self.unsure:
+            found.setdefault(why, []).append(stdin)
+        return [f"{len(self.unsure)} input(s) were inconclusive: " + "; ".join(
+            f"on {len(on)}, {why} (first input {_shown(on[0])!r})" for why, on in found.items())] if found else []
+
+
+def proof(result: dict, evidence: Evidence) -> dict:
+    """How much the evidence in `result` proves, beside `passed`: PROVEN, PARTLY
+    (nothing differed, but less was shown than PROVEN asks) or NOT, and why. Of
+    the inputs that matched, one that was given twice counts once, also if the two
+    differ only in white space at the end. PROVEN takes a match on one of the
+    caller's own inputs: generated ones may all end in one error message. It is about
+    standard output on the inputs that were run, and nothing else.
+
+    `proof` rather than `verdict`: in the result contract, `verdict` is how one
+    program's run ended, and clients tell shapes apart by it.
+    """
+    different = len({stdin.rstrip() for stdin, _ in evidence.matched})
+    outputs = len({text for _, text in evidence.matched})
+    extra = result.get("generated_inputs") or {}
+    aside, not_run = extra.get("set_aside", 0), extra.get("not_run", 0)
+    apart = [f"on {found['count']} input(s), the first being {found['first_input']!r}, both programs "
+             f"failed, but differently: {found['difference']}" for found in result.get("failed_differently", ())]
+    other = extra.get("other_exit_code", 0)
+    silent = extra.get("no_output", 0)
+    noted = [f"{aside - silent} generated input(s) on which both programs fail were set aside"
+             + (f"; on {other} of them the source program appears to have crashed and the exit codes differ"
+                if other else "")] if aside > silent else []
+    if silent:
+        noted.append(f"{silent} generated input(s) on which both programs printed nothing were set aside")
+    unsure = evidence.why_unsure()
+    counted = f"{different} different input(s) matched, with {outputs} different output(s)"
+    left_out = [f"{not_run} generated input(s) were not run, for lack of time"] if not_run else []
+    against = []
+    if result["mismatched"]:
+        against.append(f"{result['mismatched']} input(s) gave different output or a failure")
+    if not result["matched"]:
+        against.append("nothing matched, so nothing was shown")
+    if result["self_check"]["passed"] is False:
+        against.append(result["self_check"]["detail"])
+    if against:
+        return {"proof": "NOT", "proof_reasons": [
+            *against, *([counted] if different else []), *unsure, *left_out, *apart, *noted]}
+    canary = result.get("canary")
+    short = []
+    if different < PROVEN_MATCHES:
+        short.append(f"{counted}, and PROVEN takes {PROVEN_MATCHES} different inputs")
+    if outputs < 2:
+        short.append("the source program printed the same output on every matched input, so the inputs may "
+                     "all take one path through it: pass test_inputs in the program's own format")
+    if not evidence.chosen:
+        short.append("no input of the caller's matched: codecalc cannot know the program's input format, "
+                     "so pass test_inputs in it")
+    short += unsure
+    if result["masks_applied"]:
+        short.append(f"{len(result['masks_applied'])} mask(s) left text out of the comparison")
+    if result["tolerance_applied"]:
+        short.append("a float tolerance was used")
+    if canary and canary["caught"] is not True:
+        short.append(f"the canary was not caught: {canary['detail']}")
+    short += left_out + apart
+    if short:
+        return {"proof": "PARTLY", "proof_reasons": [
+            *short, *([counted] if different >= PROVEN_MATCHES else []), *noted]}
+    return {"proof": "PROVEN", "proof_reasons": [
+        (f"on {different} different inputs, with {outputs} different outputs, both programs gave the same "
+         "standard output, and on none a different one; files, stderr and later runs were not compared"), *noted]}
+
+
+def _port_alone(a: dict, b: dict) -> bool:
+    """Was only the port `b` too slow, or not started? One that runs out of memory
+    where the source succeeds is a mismatch already."""
+    return _unfinished(b) and not (_unfinished(a) or _limited(a))
+
+
+def left_unchecked(a: dict, b: dict) -> bool:
+    """Did exactly one of the two get to finish, or was an output only partly read?"""
+    return _unfinished(a) != _unfinished(b) or bool(a.get("output_error") or b.get("output_error"))
+
+
+def self_check(matched: list[tuple[str, bool]]) -> dict:
+    """Would the comparison have noticed a difference on each input it matched?
+    `matched` is (input, `comparison.compare`'s `noticed`)."""
+    blind = [name for name, noticed in matched if not noticed]
+    if blind:
+        return {"passed": False,
+                "detail": (f"on {len(blind)} of {len(matched)} matched input(s), the first being "
+                           f"{_shown(blind[0])!r}, a change to the output went unnoticed")}
+    if not matched:
+        return {"passed": None, "detail": "no input matched, so there was no match to check"}
+    return {"passed": True,
+            "detail": f"every change tried was noticed on all {len(matched)} matched input(s)"}
+
+
+def aggregate(outcomes: list[tuple[str, str]], *, truncated: int = 0,
+              unfinished: int = 0, matches: list[tuple[str, bool]] | None = None) -> dict:
     """Turn per-case outcomes into a verdict. Pure — no I/O.
 
     A translation passes only when there is REAL evidence for it: no mismatch,
-    no input whose output was cut (`truncated` counts those), and at least one
+    no match that the comparison would have given anything (`matches`, see
+    `self_check`), no input whose output was cut (`truncated` counts those) or on which
+    other evidence is missing (`unfinished`), and at least one
     case where both programs actually ran and agreed. A run
     that is entirely inconclusive fails with a reason, because "we could not
     check" and "we checked and it was fine" are different answers and the
@@ -226,6 +641,7 @@ def aggregate(outcomes: list[tuple[str, str]], *, truncated: int = 0) -> dict:
     made `verify_translation`'s result the one shape in the published
     contract with no `ok` — fixed here instead of carved into the schema.
     """
+    checked = self_check(matches or [])
     matched = sum(1 for o, _ in outcomes if o == "match")
     mismatched = sum(1 for o, _ in outcomes if o == "mismatch")
     inconclusive = sum(1 for o, _ in outcomes if o == "inconclusive")
@@ -238,6 +654,15 @@ def aggregate(outcomes: list[tuple[str, str]], *, truncated: int = 0) -> dict:
         # ones that were.
         reason = f"could not verify: on {truncated} of {len(outcomes)} test input(s) the {TRUNCATED_REASON}"
         passed = False
+    elif unfinished:
+        # A port that hangs, or cannot start, on one input must not pass on the others.
+        reason = (f"could not verify: on {unfinished} of {len(outcomes)} test input(s) evidence is missing: "
+                  "a program timed out, ran into another limit or could not be started, an output was only "
+                  "partly read or is not UTF-8 text, or the source program did not repeat its own output")
+        passed = False
+    elif checked["passed"] is False:
+        reason = f"could not verify: {checked['detail']}, so a match there says nothing"
+        passed = False
     elif matched == 0:
         # Includes the empty-input case: verifying against nothing is not a pass.
         reason = ("could not verify: no test input produced a successful run of BOTH programs, "
@@ -249,11 +674,12 @@ def aggregate(outcomes: list[tuple[str, str]], *, truncated: int = 0) -> dict:
 
     return {"ok": True, "passed": passed, "reason": reason, "matched": matched,
             "mismatched": mismatched, "inconclusive": inconclusive,
-            "total": len(outcomes), "output_truncated": truncated}
+            "total": len(outcomes), "output_truncated": truncated, "self_check": checked}
 
 
 def vanished_output_side(a: dict, b: dict) -> str | None:
-    """Which side reported SUCCESS with no output while the other produced some.
+    """Which side reported SUCCESS with no output while the other produced some,
+    or failed with none while the other failed after producing some.
 
     `classify_case` already refuses to score two empty-but-ok results as a
     match, because an exit-0 run with no stdout cannot be distinguished from one
@@ -271,7 +697,7 @@ def vanished_output_side(a: dict, b: dict) -> str | None:
     Returning the side rather than a bool because the caller has to re-run
     exactly that one.
     """
-    if not (bool(a.get("ok")) and bool(b.get("ok"))):
+    if bool(a.get("ok")) != bool(b.get("ok")) or _ran(a) != _ran(b):
         return None
     a_out, b_out = _normalize(a.get("stdout", "")), _normalize(b.get("stdout", ""))
     if a_out and not b_out:
@@ -281,10 +707,23 @@ def vanished_output_side(a: dict, b: dict) -> str | None:
     return None
 
 
+def _side(run: dict, which: str) -> dict:
+    """One program's half of a case. A request-level failure (no runtime, a
+    timeout) carries `error`/`code`/`remedy`, by `errors.stamp_row`'s rule."""
+    side = {"ok": bool(run.get("ok")), "phase": run.get("phase"),
+            "stdout": run.get("compared", _normalize(run.get("stdout", "")))[:400],
+            "stdout_raw": (run.get("stdout") or "")[:400],
+            "stderr": (run.get("stderr") or "")[:200]}
+    if run.get("error"):
+        side["error"] = run["error"]
+    return errors.stamp_row(side, timed_out=bool(run.get("timed_out")),
+                            timeout_message=f"the {which} program timed out (wall-clock)")
+
+
 def case_row(stdin: str, outcome: str, reason: str, a: dict, b: dict) -> dict:
     """What a verification result shows for one compared input."""
     return {
-        "input": stdin[:60],
+        "input": _shown(stdin),
         "outcome": outcome,
         "reason": reason,
         # Retained for callers that predate the three-way outcome. Only a
@@ -298,32 +737,94 @@ def case_row(stdin: str, outcome: str, reason: str, a: dict, b: dict) -> dict:
         # a reader could use to notice — both fields are now always
         # present, not only when they differ, so a reader never has to
         # guess whether normalization changed anything.
-        "source": {"ok": bool(a.get("ok")), "phase": a.get("phase"),
-                   "stdout": _normalize(a.get("stdout", ""))[:400],
-                   "stdout_raw": (a.get("stdout") or "")[:400],
-                   "stderr": (a.get("stderr") or "")[:200]},
-        "target": {"ok": bool(b.get("ok")), "phase": b.get("phase"),
-                   "stdout": _normalize(b.get("stdout", ""))[:400],
-                   "stdout_raw": (b.get("stdout") or "")[:400],
-                   "stderr": (b.get("stderr") or "")[:200]},
+        "source": _side(a, "source"),
+        "target": _side(b, "target"),
     }
 
 
 def verify_translation(source: str, source_code: str, target: str,
-                       target_code: str, test_inputs: list[str],
-                       timeout: int = 15) -> dict:
+                       target_code: str, test_inputs: list[str] | None,
+                       timeout: int = 15, *, mask: list[str] | None = None,
+                       float_tolerance: dict | None = None, generate_inputs: bool = False,
+                       min_inputs: int | None = None, canary_code: str | None = None,
+                       rules: Rules | None = None, evidence: Evidence | None = None) -> dict:
     """Run both versions on the same inputs and decide whether they agree.
+
+    `mask` (regular expressions whose matches do not count) and
+    `float_tolerance` ({"rel", "abs", "why"}) loosen the comparison. Both are off
+    unless given, and the result names what was applied.
+
+    Without `test_inputs` (None), the default ones are used. `generate_inputs`
+    adds the default ones and generated ones (`input_gen`) to the caller's, up to
+    `min_inputs` in all. One of those on which both programs fail, or both print
+    nothing, is set aside: it says nothing about the port. Where they fail, their
+    exit codes have to be equal for PROVEN, unless the source appears to have crashed
+    (`_crashed`): it did not choose its code then. stderr does not
+    count, as on a run that succeeds. The result is not PROVEN either if only the
+    source runs out of time on one, but `passed` does not depend on that. Anything
+    else counts, as on an input that the caller chose.
+
+    `canary_code` is the port with a mistake put in on purpose, in the target's
+    language. If no input tells it from the source, the inputs are too weak to
+    show much about the port either. One that fails says nothing; see `_try_canary`.
+
+    `rules`, for a caller in this package that goes on comparing, is `mask` and
+    `float_tolerance` already checked, with the time that the masks have used, and
+    `evidence` gets what a further `proof` needs.
 
     See classify_case/aggregate for the decision rules — they are separated out
     so they can be tested without a sandbox, two runtimes and a built binary.
     """
+    try:
+        rules = rules or rules_from(mask, float_tolerance)
+        if min_inputs is not None and (not generate_inputs or isinstance(min_inputs, bool)
+                                       or not 1 <= min_inputs <= MAX_GENERATED_TOTAL):
+            raise ValueError(f"min_inputs must be from 1 to {MAX_GENERATED_TOTAL}, and needs "
+                             "generate_inputs")
+        if canary_code is not None and not canary_code.strip():
+            raise ValueError("canary_code is empty: leave it out, or give a port with one deliberate mistake")
+    except ValueError as exc:
+        return errors.error_result(errors.VALIDATION, str(exc))
+    extra = None
+    if generate_inputs:
+        given = list(test_inputs or [])
+        total = min_inputs or GENERATED_TOTAL
+        extra = [x for x in DEFAULT_EDGE_INPUTS if x not in given][:max(0, total - len(given))]
+        extra += input_gen.generated(given + extra, total)
+    elif test_inputs is None:
+        given = DEFAULT_EDGE_INPUTS
+    else:
+        given = test_inputs
+    try:
+        return _verify(source, source_code, target, target_code, given, extra, canary_code,
+                       timeout, rules, evidence or Evidence(), own=bool(test_inputs))
+    except MaskError as exc:
+        return exc.result
+
+
+def _verify(source: str, source_code: str, target: str, target_code: str,
+            given: list[str], extra: list[str] | None, canary_code: str | None,
+            timeout: int, rules: Rules, evidence: Evidence, own: bool) -> dict:
     cases = []
     outcomes: list[tuple[str, str]] = []
-    truncated = 0
-    for stdin in test_inputs:
+    matches = []
+    truncated = unfinished = set_aside = not_run = other_code = no_output = 0
+    looks, varied = 0, False  # how often the source was run again; did it ever print something else?
+    languages = tuple(executor.registry.canonical(name) or name for name in (source, target))
+    apart: dict[str, list[str]] = {}  # how both failed differently -> on which inputs
+    canary = None if canary_code is None else {
+        "caught": None, "input": None,
+        "detail": "it was never compared: no input gave a result to compare"}
+    try_canary = canary_code is not None
+    started = time.monotonic()
+    for position, stdin in enumerate([*given, *(extra or [])]):
+        generated = position >= len(given)
+        if generated and time.monotonic() - started >= _GENERATED_SECONDS:
+            not_run += 1
+            continue
         a = _run(source, source_code, stdin, timeout)
         b = _run(target, target_code, stdin, timeout)
-        outcome, reason = classify_case(a, b)
+        outcome, reason, a, b = judge(a, b, rules)
         cut = bool(a.get("output_truncated") or b.get("output_truncated"))
 
         # One side succeeded and printed nothing while the other printed
@@ -337,17 +838,26 @@ def verify_translation(source: str, source_code: str, target: str,
         #   still empty  -> reproducible, the mismatch stands (signal preserved)
         #   now non-empty -> the runtime is unstable on this input, which is not
         #                    evidence of equivalence either, so: inconclusive.
+        #   not finished, or not all read -> still nothing measured: inconclusive.
         #
         # Adopting the second result silently would be the wrong fix: a runtime
         # that produces output only sometimes has not shown the ports agree.
         side = vanished_output_side(a, b) if outcome == "mismatch" else None
+        last, moved = (a, b), False
         if side is not None:
             if side == "target":
                 retry = _run(target, target_code, stdin, timeout)
             else:
                 retry = _run(source, source_code, stdin, timeout)
+            last = (a, retry) if side == "target" else (retry, b)
             cut = cut or bool(retry.get("output_truncated"))
-            if _normalize(retry.get("stdout", "")):
+            if _unfinished(retry) or retry.get("output_error"):
+                outcome = "inconclusive"
+                how = ("timed out" if retry.get("timed_out") else
+                       "could not be started" if _unfinished(retry) else "was only partly read")
+                reason = (f"the {side} produced no output on the first run, and a second run of "
+                          f"the same input {how}, so nothing was compared")
+            elif _normalize(retry.get("stdout", "")):
                 outcome = "inconclusive"
                 reason = (f"the {side} produced no output on the first run and "
                           "output on a second run of the same input; the runtime "
@@ -355,10 +865,101 @@ def verify_translation(source: str, source_code: str, target: str,
                           "evidence about the translation")
             else:
                 reason = f"{reason} (the empty side was re-run and was empty again)"
+        elif (outcome == "mismatch" and _ran(a) == _ran(b) and b.get("phase") != "compile"
+              and (varied or looks < _LOOKS)
+              and (time.monotonic() - started < _GENERATED_SECONDS or not (generated or looks))):
+            # A difference says something only if the source repeats its own output.
+            # Where it is seen not to, every further difference is checked. A source
+            # that prints something else only rarely can still go unnoticed.
+            looks += 1
+            again = _run(source, source_code, stdin, timeout)
+            moved = (_ran(again) == _ran(a) and vanished_output_side(a, again) is None
+                     and judge(a, again, rules)[0] == "mismatch")
+            varied = varied or moved
+            if moved:
+                outcome = "inconclusive"
+                reason = "the source program does not repeat its own output, so nothing was compared"
+        # an output that was lost once is no more than one that was only partly read
+        lost = outcome == "inconclusive" and ((side is not None and not _ran(a)) or moved)
+        difference = None if lost or reason == UNDECODED_REASON else _failures_apart(a, b, outcome, languages)
+        why = reason
+        nothing = (outcome == "inconclusive" and a.get("ok") and b.get("ok") and not cut
+                   and not any(run.get("output_error") or _normalize(run.get("stdout", "")) for run in last))
+        if generated and difference and _crashed(a, languages[0], source_code):
+            other_code += 1
+            reason += f" ({difference}; the source program appears to have crashed)"
+            difference = ""
+        elif not generated and difference == "" and _stderr(a) != _stderr(b):
+            difference = f"stderr differs, with exit code {a.get('exit_code')} for both"
+        if difference:
+            reason += f" ({difference})"
+            apart.setdefault(difference, []).append(stdin)
+        if generated and (nothing or difference is not None):
+            set_aside += 1  # neither takes it, and nobody asked them to
+            no_output += nothing
+            reason += "; a generated input, set aside"
+            why = None
+        elif outcome == "inconclusive":
+            # Evidence is missing, unless both ended by themselves, in the same way. On
+            # the caller's input that is no pass. On a generated one, which nobody asked
+            # the source to take, it only costs PROVEN, but for a port that alone fails to end.
+            agree = nothing or difference is not None
+            unfinished += _port_alone(*last) or not (generated or agree)
+        cut = cut and not generated
+        if try_canary and _ran(a):
+            try_canary = _try_canary(canary, target, canary_code, stdin, a, timeout, rules)
         truncated += cut  # once per input, whichever run was cut
         outcomes.append((outcome, reason))
+        if outcome == "match":
+            matches.append((stdin, noticed(a, b, rules)))
+            evidence.matched.append((stdin, a["compared"] if rules.masks else _normalize(a.get("stdout", ""))))
+            evidence.chosen = evidence.chosen or (own and not generated)
+        elif outcome == "inconclusive" and why:
+            evidence.unsure.append((stdin, why))
         cases.append(case_row(stdin, outcome, reason, a, b))
-    return {**aggregate(outcomes, truncated=truncated), "cases": cases}
+    result = {**aggregate(outcomes, truncated=truncated, unfinished=unfinished, matches=matches),
+              **rules.disclosed(), "canary": canary,
+              "failed_differently": [{"difference": how, "count": len(on), "first_input": _shown(on[0])}
+                                     for how, on in apart.items()],
+              "generated_inputs": None if extra is None else {
+                  "inputs": [_shown(text) for text in extra], "set_aside": set_aside, "not_run": not_run,
+                  "other_exit_code": other_code, "no_output": no_output}}
+    return {**result, **proof(result, evidence), "cases": cases}
+
+
+def _try_canary(canary: dict, language: str, code: str, stdin: str, source_run: dict,
+                timeout: int, rules: Rules) -> bool:
+    """Does this input tell the canary from the source? Updates `canary`, and
+    returns whether to try it on a further input.
+
+    Only a canary that runs, finishes and prints something else is caught. One
+    that does not even do that would be told from anything, by any input.
+    """
+    run = _run(language, code, stdin, timeout)
+    if vanished_output_side(source_run, run) == "target":  # printed nothing, or it was lost
+        run = _run(language, code, stdin, timeout)
+    broken = again = None
+    if _unfinished(run):
+        broken = "timed out" if run.get("timed_out") else "could not be started"
+    elif not _ran(run) and run.get("phase") == "compile":
+        broken = "does not compile"
+    elif run.get("output_error"):
+        broken = again = "was only partly read"
+    elif not _ran(run):
+        broken = again = "failed"
+    elif vanished_output_side(source_run, run) == "target":
+        broken = again = "printed nothing"
+    if broken:
+        canary.update(caught=None, detail=(
+            f"invalid canary: it {broken} on input {_shown(stdin)!r}, and it has to run, finish and "
+            "give a different answer to say anything about the inputs"))
+        return bool(again)
+    outcome = judge(source_run, run, rules)[0]
+    if outcome == "mismatch":
+        canary.update(caught=True, input=_shown(stdin), detail="an input tells it from the source")
+    elif outcome == "match" and not canary["detail"].startswith("invalid"):
+        canary.update(caught=False, detail="no input tells it from the source: the inputs are too weak")
+    return outcome != "mismatch"
 
 
 def _pair_difference(a: tuple, b: tuple) -> str | None:
@@ -373,20 +974,24 @@ def _pair_difference(a: tuple, b: tuple) -> str | None:
     if a_ran != b_ran:
         return "content"
     if a_cut and b_cut:
-        shared = min(len(a_out), len(b_out))
-        return "undetermined" if a_out[:shared] != b_out[:shared] else None
+        return None if _may_share(a_out, b_out) else "undetermined"
     if a_cut or b_cut:
         part, whole = (a_out, b_out) if a_cut else (b_out, a_out)
         if _may_begin(part, whole):
             return None
+        rest = collections.Counter(whole.split("\n"))
+        # nothing but blank output may have followed, which drops the blank
+        # lines at the end of `part` as well: then only the order differs
+        if collections.Counter(part.rstrip(" \t\n").split("\n")) == rest:
+            return "undetermined"
         # every line that was kept, the last perhaps unfinished, must be there
         *lines, last = part.split("\n")
-        rest = collections.Counter(whole.split("\n"))
         if collections.Counter(lines) - rest:
             return "content"
         rest -= collections.Counter(lines)
-        # after a finished line, what was cut can be blank
-        return "undetermined" if not last or any(x.startswith(last) for x in rest) else "content"
+        # after a finished line, what was cut can be blank; spaces can end the line
+        line = last.rstrip(" \t")
+        return "undetermined" if not line or any(x == line or x.startswith(last) for x in rest) else "content"
     # `.split("\n")`, NOT `.splitlines()`: normalizing folds \r\n/\r to \n but
     # leaves VT/FF/FS/GS/RS/NEL/U+2028/U+2029 in place, and `.splitlines()`
     # would fold them into line breaks here, reintroducing #286.
