@@ -1634,9 +1634,10 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                         "type": "string",
                         "description": (
                             "Present only when accepted is false because the "
-                            "correctness gate failed — speed was never "
-                            "measured, because a faster wrong answer is not "
-                            "an optimisation."
+                            "correctness gate failed, on the test inputs (speed "
+                            "was then never measured) or on the output at the "
+                            "timed sizes: a faster wrong answer is not an "
+                            "optimisation. `reason` names the sizes."
                         ),
                     },
                     "verification": {

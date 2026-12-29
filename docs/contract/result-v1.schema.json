@@ -1181,7 +1181,7 @@
         },
         "detail": {
           "type": "string",
-          "description": "Present only when accepted is false because the correctness gate failed \u2014 speed was never measured, because a faster wrong answer is not an optimisation."
+          "description": "Present only when accepted is false because the correctness gate failed, on the test inputs (speed was then never measured) or on the output at the timed sizes: a faster wrong answer is not an optimisation. `reason` names the sizes."
         },
         "verification": {
           "type": "object",

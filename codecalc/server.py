@@ -3090,7 +3090,8 @@ def verify_optimization(original: Annotated[str, Field(description="Baseline pro
 
     Two gates, in order. Correctness: runs `candidate` against `original` on
     shared inputs — a faster-but-wrong candidate fails here and is never
-    timed. Speed: times both at increasing sizes; accepts only when the
+    timed. Speed: times both at increasing sizes, where their output must
+    match as well; accepts only when the
     median ratio clears `min_speedup` AND a one-sided Mann-Whitney U test
     rejects "not faster" at every counted size (2-3), or a
     Bonferroni-corrected majority above that — one size never accepts alone.

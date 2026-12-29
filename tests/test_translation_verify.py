@@ -243,6 +243,11 @@ _orig_vt843 = optimization.verify_translation
 _orig_timed843 = optimization._timed
 
 
+def _printed(sizes):
+    """The `outputs` of a `_timed`-shaped stub: both programs print the size."""
+    return {n: [ok(str(n))] for n in sizes}
+
+
 def _timed_stub(min_ms, n=5, sizes=(1000,)):
     """Build a `_timed`-shaped dict with `n` distinct, evenly-spaced runs per
     size, minimum exactly `min_ms` — separated widely enough from whatever
@@ -252,7 +257,7 @@ def _timed_stub(min_ms, n=5, sizes=(1000,)):
     runs = [min_ms + i for i in range(n)]
     return {"ok": True, "sizes": list(sizes),
             "durations_ms": [runs[0]] * len(sizes),
-            "all_runs_ms": [list(runs) for _ in sizes]}
+            "all_runs_ms": [list(runs) for _ in sizes], "outputs": _printed(sizes)}
 
 
 def _run843(ratio, min_speedup):
@@ -341,9 +346,9 @@ def _run_noise():
     optimization.verify_translation = lambda *a, **k: {"passed": True, "matched": 2, "total": 2}
     _seq = iter([
         {"ok": True, "sizes": [1000], "durations_ms": [min(_before_noise)],
-         "all_runs_ms": [_before_noise]},
+         "all_runs_ms": [_before_noise], "outputs": _printed([1000])},
         {"ok": True, "sizes": [1000], "durations_ms": [min(_after_noise)],
-         "all_runs_ms": [_after_noise]},
+         "all_runs_ms": [_after_noise], "outputs": _printed([1000])},
     ])
     optimization._timed = lambda *a, **k: next(_seq)
     try:
@@ -382,7 +387,7 @@ _ORIG850 = "original code"
 _CAND850 = "candidate code"
 
 
-def _mock_measure850(language, code, sizes, timeout, repeats, deadline=None):
+def _mock_measure850(language, code, sizes, timeout, repeats, deadline=None, on_run=None):
     # original: visible immediately at the default size, no rescale
     if code == _ORIG850 and tuple(sizes) == (1000,):
         return [{"n": 1000, "ok": True, "duration_ms": 500,
@@ -457,7 +462,7 @@ check("  ...built from the two arms' own 5-vs-5 samples (n_before/n_after), not 
 _calls850 = []
 
 
-def _counting_measure850(language, code, sizes, timeout, repeats, deadline=None):
+def _counting_measure850(language, code, sizes, timeout, repeats, deadline=None, on_run=None):
     _calls850.append((code, tuple(sizes)))
     return [{"n": n, "ok": True, "duration_ms": 10, "all_runs_ms": [10] * 5} for n in sizes], None
 
@@ -525,7 +530,7 @@ check("control: every baseline duration clears the floor (no rescale needed)",
 _calls_asym = []
 
 
-def _counting_measure_asym(language, code, sizes, timeout, repeats, deadline=None):
+def _counting_measure_asym(language, code, sizes, timeout, repeats, deadline=None, on_run=None):
     _calls_asym.append((code, tuple(sizes)))
     raise AssertionError(
         f"_align_sizes should not re-measure anything here: code={code!r} sizes={sizes!r}")
@@ -578,9 +583,11 @@ _orig_timed_asym = optimization._timed
 
 def _mock_timed_asym(code, language, sizes, timeout=30, deadline=None):
     if code == _ORIG_ASYM:
-        return dict(_ASYM_BEFORE)
+        return {**_ASYM_BEFORE, "outputs": _printed(sizes)}
     if code == _CAND_ASYM:
-        return dict(_ASYM_AFTER)
+        # it ran at the sizes asked for before it was scaled past them
+        return {**_ASYM_AFTER, "outputs": {
+            n: [ok(str(n), duration_ms=0) for _ in range(5)] for n in sizes}}
     raise AssertionError(f"unexpected _timed call: code={code!r}")
 
 
@@ -639,7 +646,7 @@ _RESCUE_TABLE = {
 _rescue_calls = []
 
 
-def _mock_measure_rescue(language, code, sizes, timeout, repeats, deadline=None):
+def _mock_measure_rescue(language, code, sizes, timeout, repeats, deadline=None, on_run=None):
     _rescue_calls.append((code, tuple(sizes)))
     table = _RESCUE_TABLE[code]
     return [{"n": n, "ok": True, "duration_ms": table[n][0], "all_runs_ms": list(table[n][1])}
@@ -712,7 +719,7 @@ _NEVER_TABLE = {
 }
 
 
-def _mock_measure_never(language, code, sizes, timeout, repeats, deadline=None):
+def _mock_measure_never(language, code, sizes, timeout, repeats, deadline=None, on_run=None):
     table = _NEVER_TABLE[code]
     return [{"n": n, "ok": True, "duration_ms": table[n][0], "all_runs_ms": list(table[n][1])}
             for n in sizes], None
@@ -1167,8 +1174,10 @@ _328e2e_samples = {
 }
 
 
-def _mock_measure_328e2e(language, code, sizes, timeout, repeats, deadline=None):
+def _mock_measure_328e2e(language, code, sizes, timeout, repeats, deadline=None, on_run=None):
     table = _328e2e_samples[code]
+    for n in sizes:
+        on_run(n, ok(str(n)))
     return [{"n": n, "ok": True, "duration_ms": min(table[n]), "all_runs_ms": table[n]}
             for n in sizes], None
 
@@ -1749,7 +1758,7 @@ else:
 _rescale_round_calls = []
 
 
-def _mock_measure_multi_round(language, code, sizes, timeout, repeats, deadline=None):
+def _mock_measure_multi_round(language, code, sizes, timeout, repeats, deadline=None, on_run=None):
     _rescale_round_calls.append((tuple(sizes), timeout))
     runs = []
     for n in sizes:
@@ -2356,6 +2365,136 @@ for _marker in ("\n…[truncated]", "\n...[truncated]"):
 _e = _rows({"a": ok("b\na\n\n…[truncated]", output_truncated=True), "b": ok("a\nb")})
 check("finished lines in another order may still be the same set",
       _e["divergences"][0]["kind"] == "undetermined", f"-> {_e['divergences']}")
+
+
+# ═══ faster code that is wrong only at the timed sizes (THE-2128) ═══════════
+# The inputs that decide correctness stop at 100, and the sizes that decide
+# speed start in the thousands. A candidate printing 0 from 1000 up was accepted
+# as "verified faster: 3.1x median". Both programs are functions here, so every
+# time and every output is exact.
+def _fake_verify(original, candidate, sizes=(1000, 2000, 3000)):
+    """verify_optimization over two `f(n, k) -> (ms, stdout or whole result)`,
+    `k` counting the runs of that program at that n."""
+    seen = {}
+
+    def execute(language, code, stdin="", timeout=15, **kw):
+        n = int(stdin.strip()) if stdin.strip().lstrip("-").isdigit() else 0
+        k = seen[code, n] = seen.get((code, n), -1) + 1
+        ms, out = {"original": original, "candidate": candidate}[code](n, k)
+        return {"duration_ms": ms, **(out if isinstance(out, dict) else ok(out))}
+
+    real, executor.execute = executor.execute, execute
+    try:
+        return optimization.verify_optimization("original", "candidate", "python3",
+                                                sizes=list(sizes)), seen
+    finally:
+        executor.execute = real
+
+
+def _slow(n, k):
+    return 100 + k, str(n * 2)
+
+
+def _fast(n, k):
+    return 20 + k, str(n * 2)
+
+
+_v, _seen = _fake_verify(_slow, _fast)
+check("timed sizes: a faster candidate that is right everywhere is accepted",
+      _v.get("accepted") is True, f"-> {_v.get('reason')!r}")
+check("  ...and verification shows the timed sizes as compared inputs",
+      [c["input"] for c in _v["verification"]["cases"][-3:]] == ["1000\n", "2000\n", "3000\n"]
+      and _v["verification"]["matched"] == _v["verification"]["total"] == 10,
+      f"-> {_v['verification']['matched']}/{_v['verification']['total']}")
+check("  ...with no run beyond the five per side and size",
+      all(_seen[code, n] == 4 for code in ("original", "candidate") for n in (1000, 2000, 3000)),
+      f"-> {_seen}")
+
+_v, _ = _fake_verify(_slow, lambda n, k: (20 + k, str(n * 2) if n < 2000 else "0"))
+check("timed sizes: a candidate printing 0 from 2000 up is rejected",
+      _v.get("ok") is True and _v.get("accepted") is False, f"-> {_v.get('reason')!r}")
+check("  ...naming the sizes that differ, and only those",
+      _v.get("reason") == "not equivalent: the outputs differ at size 2000, 3000",
+      f"-> {_v.get('reason')!r}")
+check("  ...in the verification evidence too",
+      _v["verification"]["passed"] is False and _v["verification"]["mismatched"] == 2,
+      f"-> {_v['verification']['reason']!r}")
+check("  ...and it earns no grade",
+      grades.grade_verify_optimization(_v, "python3")["grade"] == grades.UNGRADED)
+
+_v, _ = _fake_verify(_slow, lambda n, k: (20 + k, "0" if (n, k) == (3000, 1) else str(n * 2)))
+check("timed sizes: one wrong answer among the five runs is enough",
+      _v.get("accepted") is False and "differ at size 3000" in _v["reason"], f"-> {_v.get('reason')!r}")
+
+_v, _ = _fake_verify(*[lambda n, k, ms=ms: (ms + k, ok(str(n), output_truncated=n == 3000))
+                       for ms in (100, 20)])
+check("timed sizes: an output that was cut is not a match",
+      _v.get("accepted") is False and _v["reason"] == "equivalence not verified at size 3000"
+      and "limit" in _v["detail"] and _v["verification"]["output_truncated"] == 1
+      and _v["verification"]["passed"] is False,
+      f"-> {_v.get('reason')!r}")
+
+_v, _ = _fake_verify(*[lambda n, k, ms=ms: (ms + k, str(n) if n < 3000 else "")
+                       for ms in (100, 20)])
+check("timed sizes: two empty outputs are not a match",
+      _v.get("accepted") is False and _v["reason"] == "equivalence not verified at size 3000",
+      f"-> {_v.get('reason')!r}")
+
+_v, _ = _fake_verify(lambda n, k: (100 + k, str(n * 2 + (k if n >= 3000 else 0))), _fast)
+check("timed sizes: an original that does not repeat itself proves nothing",
+      _v.get("accepted") is False and _v["reason"] == "equivalence not verified at size 3000"
+      and "repeat" in _v["detail"], f"-> {_v.get('reason')!r}: {_v.get('detail')}")
+
+_v, _ = _fake_verify(_slow, lambda n, k: (20 + k, "" if (n, k) == (3000, 2) else str(n * 2)))
+check("timed sizes: output lost on one run is not called a difference",
+      _v.get("accepted") is False and _v["reason"] == "equivalence not verified at size 3000",
+      f"-> {_v.get('reason')!r}")
+
+# A candidate too fast to time at 1000 is run at up to 10,000 times that, where
+# the original never ran. Its time there may be the time of a wrong answer, so
+# the time used is the one from where the outputs were compared.
+_v, _seen = _fake_verify(_slow, lambda n, k: (0, str(n * 2) if n <= 3000 else "0"))
+check("timed sizes: a candidate too fast to time is still accepted",
+      _v.get("accepted") is True, f"-> {_v.get('reason')!r}")
+check("  ...on its own runs at the original's sizes, each counted as 1 ms",
+      [(r["n"], r["after_ms"], "n_after" in r) for r in _v["speedup"]["per_size"]]
+      == [(1000, 1.0, False), (2000, 1.0, False), (3000, 1.0, False)],
+      f"-> {(_v.get('speedup') or {}).get('per_size')}")
+check("  ...and the original is never run at the larger sizes",
+      ("original", 10000) not in _seen and ("candidate", 10000) in _seen)
+
+_v, _ = _fake_verify(lambda n, k: (n / 1000, str(n * 2)),
+                     lambda n, k: (n / 5000 + k / 100, str(n * 2) if n < 10000 else "0"))
+check("timed sizes: sizes both programs were scaled up to are compared as well",
+      _v.get("accepted") is False and "differ at size 10000" in _v["reason"],
+      f"-> {_v.get('reason')!r}")
+_v, _ = _fake_verify(_slow, lambda n, k: (20 + k, str(n * 2)) if n < 3000
+                     else (20 + k, rte()))
+check("timed sizes: a candidate that fails at a timed size is not accepted",
+      _v.get("accepted") is not True, f"-> {_v.get('error') or _v.get('reason')!r}")
+_v, _ = _fake_verify(lambda n, k: (2 + k / 10 if n == 500 else 100 + k, rte() if n == 5000 else str(n * 2)),
+                     lambda n, k: (20 + k, str(n * 2)), sizes=(500, 2000, 3000))
+check("timed sizes: a size the original cannot finish is no evidence against the candidate",
+      _v.get("accepted") is True, f"-> {_v.get('reason')!r} {_v.get('error')}")
+_real = optimization._timed
+optimization._timed = lambda *a, **k: {key: v for key, v in _real(*a, **k).items() if key != "outputs"}
+try:
+    _v, _ = _fake_verify(_slow, _fast)
+finally:
+    optimization._timed = _real
+check("timed sizes: a size with no recorded output is not a match",
+      _v.get("accepted") is False and _v["reason"].startswith("equivalence not verified at size"),
+      f"-> {_v.get('reason')!r}")
+if executor._rust:
+    _LOOP = "n = int(input())\ns = 0\nfor i in range({}):\n    s += i\nprint({})"
+    _v = optimization.verify_optimization(
+        _LOOP.format("n * 3", "n"), _LOOP.format("n", "n if n < 1000 else 0"), "python3",
+        test_inputs=["0", "1", "10", "100"], sizes=[100000, 200000, 400000])
+    check("timed sizes, live: the reported candidate is rejected with its sizes",
+          _v.get("accepted") is False
+          and "differ at size 100000, 200000, 400000" in _v.get("reason", ""), f"-> {_v.get('reason')!r}")
+else:
+    print("SKIP live wrong-at-larger-sizes check (no native executor built)")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else
