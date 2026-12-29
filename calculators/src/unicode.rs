@@ -270,8 +270,8 @@ pub(crate) fn is_alnum(c: char) -> bool {
     within(ALPHA, c) || within(NUMBERS, c)
 }
 
-/// Whether `c` is an accent or another mark. Python prints one on its own and
-/// Rust escapes it.
+/// Whether `c` is an accent or another mark. Python prints one on its own, and
+/// Rust escapes most of them.
 pub(crate) fn is_mark(c: char) -> bool {
     within(MARKS, c)
 }

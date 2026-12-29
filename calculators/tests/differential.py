@@ -390,15 +390,20 @@ def close(expr, x, y):
 
 def remainder_fits(expr, value):
     """Whether `value` can be the result of `expr` where that is one `%`: it has
-    the divisor's sign and is smaller. True for any other expression."""
+    the divisor's sign and is smaller. A divisor that went through libm may be a
+    little larger elsewhere. True for any other expression."""
     try:
         node = ast.parse(expr, mode="eval").body
         if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)):
             return True
+        exact._FLOAT_FUNCS_USED.clear()
         divisor = exact._num(exact._ev(node.right, expr.encode("utf-8").splitlines(keepends=True)))
     except Exception:
         return True
-    return value * divisor >= 0 and abs(value) <= abs(divisor)
+    limit = abs(divisor)
+    if LIBM.intersection(exact._FLOAT_FUNCS_USED):
+        limit *= 1 + MAX_RELATIVE
+    return value * divisor >= 0 and abs(value) < limit
 
 
 def size_in_ulps(x, y):
@@ -427,16 +432,21 @@ def libm_ran(texts):
 
 
 def quote_slack(tool, args, quotes):
-    """How far each number that Python's refusal quotes moves with libm nudged.
-    One worked out exactly does not move."""
+    """How far each number that Python's refusal quotes moves with libm nudged,
+    and the pairs of numbers that always move together, such as a shift count and
+    the size it leads to. One worked out exactly does not move."""
     slack = [collections.Counter() for _ in quotes]
+    quoted = [Fraction(x) for x in quotes]
+    tied = {(i, j) for i in range(len(quoted)) for j in range(i)}
     for which, result in shifts(lambda: run_python((tool, args))):
         found = FRACTION.findall(str(result.get("error"))) if result else []
         if len(found) != len(quotes):
             continue
-        for moves, x, y in zip(slack, quotes, found, strict=True):
-            moves[which] = max(moves[which], abs(Fraction(x) - Fraction(y)))
-    return [sum(moves.values()) for moves in slack]
+        shift = [Fraction(y) - x for x, y in zip(quoted, found, strict=True)]
+        for moves, by in zip(slack, shift, strict=True):
+            moves[which] = max(moves[which], abs(by))
+        tied = {(i, j) for i, j in tied if shift[i] == shift[j]}
+    return [sum(moves.values()) for moves in slack], tied
 
 
 def quoted_digits(tool, args, py, rs):
@@ -459,8 +469,11 @@ def quoted_digits(tool, args, py, rs):
     else:
         # An integer in a refusal is mostly a count or a size worked out exactly,
         # and may differ only as far as libm can move it, as in `1 << expm1(49)`.
-        slack = quote_slack(tool, args, quotes[0])
-        if any(abs(Fraction(x) - Fraction(y)) > most for x, y, most in zip(*quotes, slack, strict=True)):
+        slack, tied = quote_slack(tool, args, quotes[0])
+        shift = [Fraction(y) - Fraction(x) for x, y in zip(*quotes, strict=True)]
+        if any(abs(by) > most for by, most in zip(shift, slack, strict=True)):
+            return None
+        if any(shift[i] != shift[j] for i, j in tied):
             return None
     return max(size_in_ulps(x, y) for x, y in pairs)
 
@@ -681,7 +694,7 @@ EXPONENT_WORDS = "an exponent over the limit of 10000 is too large to write out"
 
 def long_exponent(text):
     """Whether `text` is a non-zero number times a power of ten past that limit."""
-    found = re.fullmatch(r"\s*[+-]?([\d_]*)\.?([\d_]*)[eE]([+-]?[\d_]+)\s*", text)
+    found = re.fullmatch(r"\s*[+-]?([\d_]*)\.?([\d_]*)[eE]([+-]?[\d_]+)\s*", text, re.ASCII)
     if found is None or not (found[1] + found[2]).strip("0_"):
         return False
     return abs(int(found[3]) - len(found[2].replace("_", ""))) > 10_000
@@ -908,9 +921,9 @@ def unfinished_lines(changed, unpinned, pins):
     """What to print for the two lists of `unfinished_problems`."""
     lines = []
     for case, rs in changed:
-        lines += [f"UNFINISHED answer changed: {show(case)}",
-                  f"  pinned  {show(pins[key(case)])}",
-                  f"  now     {show(rs)}"]  # fmt: skip
+        lines += [f"UNFINISHED answer changed: {show(case, None)}",
+                  f"  pinned  {show(pins[key(case)], None)}",
+                  f"  now     {show(rs, None)}"]  # fmt: skip
     for case, rs in unpinned:
         lines += [f"UNFINISHED not compared and not pinned: {show(case)}", f"  now     {show(rs)}"]
     if lines:
@@ -925,6 +938,12 @@ def unfinished_lines(changed, unpinned, pins):
 def number_(value, **more):
     return {"ok": True, "differs_from_decimal": False, "value": value,
             "approx": value, "exact": True, "type": "rational", **more}  # fmt: skip
+
+
+def shift_count(error):
+    """The shift count that the refusal of `1 << expm1(49)` quotes here: it comes
+    from this machine's libm."""
+    return int(FRACTION.findall(error)[1])
 
 
 def forgeries():
@@ -994,7 +1013,12 @@ def forgeries():
             shift, error=error.replace("1" + "0" * 30, "1" + "0" * 29 + "1", 1))
     shift = ("calc_exact", {"expr": "1 << expm1(49)"})
     error = run_python(shift)["error"]
-    yield "a shift count from libm, too far off", shift, changed(shift, error=error.replace("5724950", "5724960"))
+    count = shift_count(error)
+    far = str(count + 10**12)
+    yield "a shift count from libm, too far off", shift, changed(
+        shift, error=error.replace(str(count + 1), str(int(far) + 1)).replace(str(count), far))
+    yield "a size that does not follow from its shift count", shift, changed(
+        shift, error=error.replace(str(count + 1), str(count + 2)))
     mixed = ("calc_exact", {"expr": "expm1(49) + (1 << 10**30)"})
     error = run_python(mixed)["error"]
     yield "an exact shift count beside a large libm value", mixed, changed(
@@ -1009,7 +1033,7 @@ def forgeries():
         if right not in (None, answer["value"]):
             sys.exit(f"{expr} is no longer {right}: {answer}")
         yield f"a wrong remainder in {expr}", case, {**answer, "value": wrong, "approx": wrong}
-    for text in ("1e5000", "1.5e10001", "1/3"):
+    for text in ("1e5000", "1.5e10001", "1/3", "\u0661e10001"):
         short = ("percentage", {"part": text, "total": "1"})
         yield f"an exponent refusal of {text}", short, EXPONENT_REFUSAL
     sizes = ("data_sizes", {"n": 10**320})
@@ -1033,9 +1057,10 @@ def honest():
         case = ("calc_exact", {"expr": expr})
         return case, {**run_python(case), "value": value, "approx": value, "differs_from_decimal": False}
 
-    # One unit in the last place of expm1(49) further on.
-    count, bits = ("572495099500000", "572495099800000"), ("572495099500001", "572495099800001")
+    # Close to one unit in the last place of expm1(49) further on, wherever this runs.
     shift = ("calc_exact", {"expr": "1 << expm1(49)"})
+    here = shift_count(run_python(shift)["error"])
+    count, bits = (str(here), str(here + 300_000)), (str(here + 1), str(here + 300_001))
     yield "a shift count from libm", shift, moved(shift, count, bits)
     power = ("calc_exact", {"expr": "2**expm1(49)"})
     yield "an exponent from libm", power, moved(power, count)
@@ -1043,6 +1068,11 @@ def honest():
     yield "a shift count from libm on one side", sides, moved(sides, count, bits)
     yield "a remainder where two shifts cancel", *remainder("((atanh(0.5)-atanh(0.51))*10**30)%7", "5")
     yield "a remainder where a shift leaves a domain", *remainder("(expm1(49)+asin(sin(pi/2)))%7", "3")
+    nearly = "(sin(pi/6)-0.00000000000000001)%sin(pi/6)"
+    case = ("calc_exact", {"expr": nearly})
+    value = "49999999999999999/100000000000000000"
+    yield "a remainder just under a divisor from libm", case, {
+        **run_python(case), "value": value, "approx": approx_text(value), "differs_from_decimal": True}
     for text in ("1e10001", "-1.5e10002", "1e-10001"):
         for case in (("percentage", {"part": text, "total": "3"}), ("percentage", {"part": "3", "total": text})):
             yield f"the refusal of {case[1]}", case, EXPONENT_REFUSAL
@@ -1570,7 +1600,7 @@ def check_tables(command):
 
 def show(value, most=400):
     text = json.dumps(value, ensure_ascii=False, default=str)
-    return text if len(text) <= most else f"{text[:most]}… ({len(text)} chars)"
+    return text if most is None or len(text) <= most else f"{text[:most]}… ({len(text)} chars)"
 
 
 def main():
