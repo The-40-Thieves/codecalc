@@ -10,6 +10,7 @@ import collections
 import datetime as dt
 import decimal
 import functools
+import hashlib
 import pathlib
 import re
 import select
@@ -606,6 +607,18 @@ def schema(label: str, url: str) -> None:
     finally:
         migrations.all_migrations = real
 
+
+# Projects exist that were made with these. A change of one would never reach them.
+MERGED = {
+    "0001_project_record":
+        "4e95fe5e3770d6f8192cb31d14e59241074bf7e56892bb663d8ff6cb50e80dd1",
+    "0002_guests":
+        "e39e186d97105d5f4f1366cfd7c416b43ca390780af9455ad5ec30716e7542c4",
+    "0004_shown_inputs":
+        "ece9c68b810a4a6ac9cb573b145a2ce40fdcc03bd0756396015445ab07cf9868",
+}
+check("no merged migration was edited: write another one instead", {
+    ident: hashlib.sha256(sql.encode()).hexdigest() for ident, sql in real().items() if ident in MERGED} == MERGED)
 
 for label, pooled in HALVES:
     print(f"\n── {label}: schema " + "─" * 30)

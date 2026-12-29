@@ -37,7 +37,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from _project_db import cases_follow_source, has_pooler, new_database, query, require_postgres
 
-from codecalc.project import claims, keys, outbox, record
+from codecalc.project import claims, database, keys, migrations, outbox, record
 from codecalc.project.claims import Attempt, ClaimLost, IncompleteRun, Run
 from codecalc.project.database import Address, Database, Tx
 from codecalc.project.errors import (
@@ -414,18 +414,18 @@ check("... and none of them used a try", job(url, only)["tries_used"] == 0
 send(db, ann, got, "passed", "visible")
 waiting = db.run(lambda tx: claims.next_check(tx, ann))
 check("nor does an owner's check settle anything with a missed trap", blind(
-    lambda tx, run: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, run), trap_caught=False)
+    lambda tx, run: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, run, reopening=waiting.reopening), trap_caught=False)
     and job(url, only)["status"] == "checking")
 check("nor does an owner's check pass with 1 of 3", partly(
-    lambda tx, run: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, run), "full", 1))
+    lambda tx, run: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, run, reopening=waiting.reopening), "full", 1))
 query(url, "delete from codecalc.hidden_cases where origin = 'trap'")
 check("without a trap there is no full pass", partly(
-    lambda tx, run: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, run), "full", 3))
+    lambda tx, run: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, run, reopening=waiting.reopening), "full", 3))
 query(url, "delete from codecalc.hidden_cases")
 query(url, "delete from codecalc.cases")
 bare = dataclasses.replace(a_run(db, unit), cases_total=1, cases_matched=1, cases_mismatched=0)
 check("without cases there is none either", raises(IncompleteRun, lambda: db.run(
-    lambda tx: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, bare))) and job(url, only)["status"] == "checking")
+    lambda tx: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, bare, reopening=waiting.reopening))) and job(url, only)["status"] == "checking")
 
 
 # ---- what a run got wrong --------------------------------------------------
@@ -480,7 +480,7 @@ got = claims.claim_next(db, ann)
 send(db, ann, got, "passed", "visible")
 waiting = db.run(lambda tx: claims.next_check(tx, ann))
 checked = wrong_at("full", "checked")
-answer = stored(lambda tx: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, checked))
+answer = stored(lambda tx: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, checked, reopening=waiting.reopening))
 check("... and for an owner's check", getattr(answer, "outcome", "") == "settled"
       and kept(checked) == [(None, {"input": "checked"})], (answer, kept(checked)))
 
@@ -620,7 +620,7 @@ probe(verdict="passed")
 waiting = db.run(lambda tx: claims.next_check(tx, ann))
 check("a passed try still goes to an owner's check", waiting is not None and counted() == 3, counted())
 odd = dataclasses.replace(a_run(db, unit, "failed"), system=SECRET)
-answer = stored(lambda tx: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, odd))
+answer = stored(lambda tx: claims.submit_check(tx, ann, only, waiting.attempt_id, waiting.code_hash, odd, reopening=waiting.reopening))
 check("... which, failing, leaves the job to a person", getattr(answer, "job_status", "") == "needs_person"
       and said(odd.id)["system"] == "withheld" and counted() == 4, (answer, counted()))
 
@@ -760,9 +760,14 @@ def to_checking() -> uuid.UUID:
     return db.run(lambda tx: claims.next_check(tx, ann)).attempt_id
 
 
+def reopenings(ident: uuid.UUID) -> int:
+    """What `next_check` would say now."""
+    return query(url, f"select reopenings from codecalc.jobs where id = '{ident}'")[0][0]
+
+
 def settle(member: uuid.UUID, attempt_id: uuid.UUID, run: Run) -> claims.CheckResult:
     code = query(url, f"select code_hash from codecalc.attempts where id = '{attempt_id}'")[0][0]
-    return db.run(lambda tx: claims.submit_check(tx, member, only, attempt_id, code, run))
+    return db.run(lambda tx: claims.submit_check(tx, member, only, attempt_id, code, run, reopening=reopenings(only)))
 
 
 check("nothing to check yet", db.run(lambda tx: claims.next_check(tx, ann)) is None)
@@ -828,7 +833,7 @@ check("a check of older source leaves it waiting", settle(ann, tried, older).out
       and job(url, only)["status"] == "checking")
 check("... and its tries were those of the older source", job(url, only)["tries_used"] == 0, job(url, only))
 check("a check of other code than the attempt's is refused", raises(ValueError, lambda: db.run(
-    lambda tx: claims.submit_check(tx, ann, only, tried, "sha256:" + "0" * 64, a_run(db, unit))))
+    lambda tx: claims.submit_check(tx, ann, only, tried, "sha256:" + "0" * 64, a_run(db, unit), reopening=reopenings(only))))
     and job(url, only)["status"] == "checking")
 # Stored while it judged another source, so nobody looked whether it proves anything.
 ahead = "sha256:" + "d" * 64
@@ -1149,7 +1154,7 @@ passed = send(guest, gus, got, "passed", "visible")
 check("... and passes on to an owner's check", passed.job_status == "checking", passed)
 todo = owner.run(lambda tx: claims.next_check(tx, ann))
 full = a_run(owner, unit)
-settled = owner.run(lambda tx: claims.submit_check(tx, ann, todo.job_id, todo.attempt_id, todo.code_hash, full))
+settled = owner.run(lambda tx: claims.submit_check(tx, ann, todo.job_id, todo.attempt_id, todo.code_hash, full, reopening=todo.reopening))
 check("... which matches the job", settled.job_status == "matched", settled)
 
 real_guest_run, calls = guest.run, []
@@ -1273,7 +1278,7 @@ def full_check(name: str, verdict: str = "passed", member: uuid.UUID = ann) -> c
     made, code = query(url, f"select id, code_hash from codecalc.attempts where job_id = '{jobs[name]}' and try_number is "
                             "not null order by try_number desc limit 1")[0]
     ready = a_run(owner, units[name], verdict)
-    return owner.run(lambda tx: claims.submit_check(tx, member, jobs[name], made, code, ready))
+    return owner.run(lambda tx: claims.submit_check(tx, member, jobs[name], made, code, ready, reopening=reopenings(jobs[name])))
 
 
 order = climb(("base", "mid", "top"))
@@ -1573,7 +1578,8 @@ def checked(name: str, verdict: str = "passed") -> claims.CheckResult:
     todo = owner.run(lambda tx: claims.next_check(tx, ann))
     assert todo and todo.job_id == jobs[name], (name, todo)
     ready = a_run(owner, units[name], verdict)
-    return owner.run(lambda tx: claims.submit_check(tx, ann, todo.job_id, todo.attempt_id, todo.code_hash, ready))
+    return owner.run(lambda tx: claims.submit_check(tx, ann, todo.job_id, todo.attempt_id, todo.code_hash, ready,
+                                                    reopening=todo.reopening))
 
 
 put("low", "low 1")
@@ -1622,7 +1628,7 @@ check("an owner is not offered a check against old cases", owner.run(lambda tx: 
 made = query(url, f"select id, code_hash from codecalc.attempts where job_id = '{jobs['low']}' and try_number is not null "
                   "order by try_number desc limit 1")[0]
 told = dataclasses.replace(a_run(owner, units["low"]), source_hash=record.source_hash("low 4"))
-answer = owner.run(lambda tx: claims.submit_check(tx, ann, jobs["low"], *made, told))
+answer = owner.run(lambda tx: claims.submit_check(tx, ann, jobs["low"], *made, told, reopening=reopenings(jobs["low"])))
 check("... and cannot settle one", (answer.outcome, answer.job_status) == ("judge_again", "checking"), answer)
 answer = raised_by(lambda: owner.run(lambda tx: tx.execute(
     "update codecalc.jobs set status = 'matched', matched_run_id = %s where id = %s", told.id, jobs["low"])))
@@ -1699,7 +1705,7 @@ assert begun.job_id == jobs["high"], begun
 
 def finish_check(verdict: str, **more) -> claims.CheckResult:
     ready = dataclasses.replace(a_run(owner, units["high"], verdict), built_on=begun.built_on, **more)
-    return owner.run(lambda tx: claims.submit_check(tx, ann, begun.job_id, begun.attempt_id, begun.code_hash, ready))
+    return owner.run(lambda tx: claims.submit_check(tx, ann, begun.job_id, begun.attempt_id, begun.code_hash, ready, reopening=begun.reopening))
 
 
 replace_low(7)
@@ -1717,7 +1723,7 @@ check("a check with the present ones settles it, and what the old ones said cont
       (answer.outcome, answer.job_status) == ("settled", "matched"), answer)
 check("a full run that does not say what it ran against is refused", raises(ValueError, lambda: owner.run(
     lambda tx: claims.submit_check(tx, ann, begun.job_id, begun.attempt_id, begun.code_hash,
-                                   dataclasses.replace(a_run(owner, units["high"]), built_on=None)))))
+                                   dataclasses.replace(a_run(owner, units["high"]), built_on=None), reopening=begun.reopening))))
 
 # The same for an owner that ports it and judges it in one go.
 record_again("high", 2)
@@ -1786,12 +1792,13 @@ def port(name: str, code: str) -> claims.Submission:
     return guest.run(lambda tx: claims.submit(tx, gus, got.job_id, got.claim_number, attempt, run))
 
 
-def full(name: str, verdict: str = "passed", member: uuid.UUID | None = None) -> str:
+def full(name: str, verdict: str = "passed", member: uuid.UUID | None = None, reopening: int | None = None) -> str:
     """An owner's check of the latest try, with everything as it is now."""
     made = query(url, f"select id, code_hash from codecalc.attempts where job_id = '{jobs[name]}' and try_number is not null "
                       "order by try_number desc limit 1")[0]
     ready = a_run(owner, units[name], verdict)
-    answer = owner.run(lambda tx: claims.submit_check(tx, member or ann, jobs[name], *made, ready))
+    number = reopenings(jobs[name]) if reopening is None else reopening
+    answer = owner.run(lambda tx: claims.submit_check(tx, member or ann, jobs[name], *made, ready, reopening=number))
     return f"{answer.outcome} {answer.job_status}"
 
 
@@ -1931,6 +1938,84 @@ for verdict in ("failed", "passed"):
 check("... also when an owner ports and judges in one go", said == ["claimed", "differs"], said)
 guest.close()
 
+# A check that was handed out before a reopening, and comes back after it.
+def differs(name: str, code: str) -> None:
+    port(name, code)
+    full(name, "failed")
+    port(name, code)
+    full(name)
+    assert statuses()[name] == "differs", statuses()
+
+
+new_world("late")
+differs("late", "L")
+owner.run(lambda tx: claims.reopen(tx, ann, jobs["late"]))
+port("late", "L")
+check("a check carries the number of the reopening", owner.run(lambda tx: claims.next_check(tx, ann)).reopening == 1)
+said = [full("late", "passed", bob, 0), statuses()["late"]]
+check("a pass from before a reopening does not match the job", said == ["judge_again checking", "checking"], said)
+said = [full("late", "failed", bob, 0), full("late", "inconclusive", bob, 0), statuses()["late"]]
+check("... nor does a failure give it back", said == 2 * ["judge_again checking"] + ["checking"], said)
+said = [full("late"), full("late", "failed", bob, 0), statuses()["late"]]
+check("... or contradict a pass from after it, though it is stored later", said
+      == ["settled matched", "too_late matched", "matched"], said)
+check("... all of them are kept", query(url, "select count(*) from codecalc.runs where scope = 'full' and reopening = 0")
+      == [(6,)])
+check("a number that was never given out is refused", raises(ValueError, lambda: full("late", "passed", bob, 2)))
+said = full("late", "failed", bob)
+check("one of the present number still counts", said == "settled differs", said)
+
+# Reopened for another reason: that forgets no failure, wherever it comes in.
+new_world("late")
+port("late", "M")
+query(url, f"update codecalc.jobs set status = 'needs_person' where id = '{jobs['late']}'")
+owner.run(lambda tx: claims.reopen(tx, ann, jobs["late"]))
+port("late", "M")
+said = [full("late", "failed", bob, 0), full("late")]
+check("a late failure from before such a reopening does not settle the job, but a pass beside it still differs", said
+      == ["judge_again checking", "settled differs"], said)
+owner.run(lambda tx: claims.reopen(tx, ann, jobs["late"]))
+port("late", "N")
+query(url, f"update codecalc.jobs set status = 'needs_person' where id = '{jobs['late']}'")
+owner.run(lambda tx: claims.reopen(tx, ann, jobs["late"]))
+port("late", "N")
+said = [full("late"), full("late", "failed", bob, 2)]
+check("... also when the pass came first", said == ["settled matched", "settled differs"], said)
+guest.close()
+
+# A project that was made before runs had that number (migration 0005).
+now_known = migrations.all_migrations
+migrations.all_migrations = lambda: {ident: sql for ident, sql in now_known().items() if ident < "0005"}
+url = new_database(pooled=POOLED)
+owner = Database(Address.parse(url))
+with owner.transaction() as tx:
+    project = record.create_project(tx, name="old", source_language="python")
+    ann = record.join(tx, project, name="ann", kind="machine", languages={"node": "22"})
+    invited = keys.create_guest(tx, Address.parse(url), project, "gus", languages={"node": "22"})
+guest, gus = Database(invited.address), invited.member_id
+jobs, units = {}, {}
+for name, when in (("before", "- interval '1 hour'"), ("after", "")):
+    put(name, name)
+    record_again(name, 1)
+    tried = uuid.uuid4()
+    query(url, "insert into codecalc.attempts (id, job_id, member_id, claim_number, try_number, outcome, route, code_hash) "
+               f"values ('{tried}', '{jobs[name]}', '{gus}', 1, 1, 'counted', 'direct', '{record.source_hash('P')}')")
+    query(url, "insert into codecalc.runs (id, attempt_id, scope, verdict, system, language_version, codecalc_version, "
+               "source_hash, case_set_hash, float_rule, rules_version, built_on, cases_total, cases_matched, cases_mismatched, "
+               f"output_cut, trap_caught, created_at) select gen_random_uuid(), '{tried}', 'full', 'failed', 's', '1', '0', "
+               "source_hash, case_set_hash, float_rule, 1, codecalc.ports_below(id, 'node'), 3, 2, 1, false, true, "
+               f"clock_timestamp() {when} from codecalc.units where id = '{units[name]}'")
+    query(url, f"update codecalc.jobs set claim_number = 1, reopened_at = clock_timestamp() - interval '1 minute' where id = '{jobs[name]}'")
+migrations.all_migrations = now_known
+check("an older project says that it needs a migration", raises(SchemaTooOld, lambda: owner.run(lambda tx: tx.now())))
+check("... which runs", database.migrate(Address.parse(url)) == tuple(i for i in now_known() if i >= "0005"))
+said = [port(name, "P").job_status for name in jobs]
+check("... a guest from before it goes on with its key", said == 2 * ["checking"], said)
+said = {name: full(name) for name in jobs}
+check("... and runs without a number count as they did: by the time of the reopening", said
+      == {"before": "settled matched", "after": "settled differs"}, said)
+guest.close()
+
 # Nothing to judge a port by any more: nobody is offered the check, and somebody hears why.
 new_world("gone", "bare")
 for name in ("gone", "bare"):
@@ -1971,7 +2056,7 @@ def checks(db: Database, draw: random.Random) -> bool:
     if todo:
         ready = dataclasses.replace(a_run(db, todo.unit_id, draw.choice(("passed", "inconclusive"))),
                                     built_on=todo.built_on)
-        db.run(lambda tx: claims.submit_check(tx, ann, todo.job_id, todo.attempt_id, todo.code_hash, ready))
+        db.run(lambda tx: claims.submit_check(tx, ann, todo.job_id, todo.attempt_id, todo.code_hash, ready, reopening=todo.reopening))
     return bool(todo)
 
 
