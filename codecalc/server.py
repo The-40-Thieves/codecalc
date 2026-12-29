@@ -62,6 +62,7 @@ from . import (
     logic,
     ops,
     optimization,
+    optional,
     packages,
     providers,
     registry,
@@ -3385,6 +3386,8 @@ def _doctor(as_json: bool = False, deep: bool = False) -> int:
     for extra in rep["extras"]:
         if extra["installed"]:
             print(f"  extra: {extra['name']:9} installed")
+        elif extra["name"] in optional.OPT_IN_EXTRAS:
+            print(f"  extra: {extra['name']:9} not installed (opt-in) — {extra['remedy']}")
         else:
             print(f"  extra: {extra['name']:9} MISSING "
                   f"({', '.join(extra['missing'])}) — {extra['remedy']}")
@@ -3470,8 +3473,8 @@ def _doctor(as_json: bool = False, deep: bool = False) -> int:
     elif gc["cached"]:
         print(f"  grammars          {gc['grammars']} cached  {gc['path']}")
     else:
-        print(f"  grammars          NONE CACHED — first use per language "
-              f"DOWNLOADS  {gc['path']}")
+        print(f"  grammars          NONE CACHED — regex fallback until "
+              f"codecalc-prefetch-grammars runs  {gc['path']}")
 
     ws = rep["workspace"]
     print(f"  workspace         {ws['path']}"

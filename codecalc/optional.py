@@ -51,13 +51,23 @@ _EXTRAS = {
         "codecalc[parsing]",
         "analyze_complexity and the tree-sitter static analysis",
     ),
+    "projects": (
+        "codecalc[projects]",
+        "shared projects; every other tool works without it",
+    ),
 }
+
+#: Extras that `codecalc[full]` leaves out. `full` is what the README tells
+#: everybody to install, and a database driver is only for people who chose to
+#: share a project (docs/design/2026-12-28-network-rule.md).
+OPT_IN_EXTRAS = frozenset({"projects"})
 
 #: module -> extra that provides it.
 _PROVIDED_BY = {
     "sympy": "symbolic",
     "z3": "symbolic",
     "tree_sitter_language_pack": "parsing",
+    "pg8000": "projects",
 }
 
 
@@ -73,9 +83,10 @@ class MissingExtra(ImportError):
         target, unlocks = _EXTRAS[extra]
         self.module = module
         self.extra = extra
+        full = "" if extra in OPT_IN_EXTRAS else "  (or 'codecalc[full]' for everything)"
         super().__init__(
             f"{module} is not installed. It ships in the '{extra}' extra: "
-            f"pip install '{target}'  (or 'codecalc[full]' for everything). "
+            f"pip install '{target}'{full}. "
             f"This affects: {unlocks}."
         )
 

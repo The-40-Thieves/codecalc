@@ -1135,6 +1135,11 @@ check("missing extras: reported as missing with the exact pip command",
       all(not e["installed"] and e["remedy"].startswith("pip install")
           for e in noextras["extras"]),
       f"-> {[(e['name'], e['remedy']) for e in noextras['extras']]}")
+check("...and an opt-in one is reported but not listed as something to fix",
+      "pip install 'codecalc[symbolic]'" in noextras["remedies"]
+      and "projects" in [e["name"] for e in noextras["extras"]]
+      and not any("projects" in r for r in noextras["remedies"]),
+      f"-> {noextras['remedies']}")
 check("...and a missing extra does NOT make the install unhealthy",
       noextras["healthy"] is True,
       "-> an optional dependency is optional; exiting non-zero would make "

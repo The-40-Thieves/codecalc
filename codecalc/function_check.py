@@ -1477,7 +1477,8 @@ class _Result:
     this. On the target side that is a mismatch. Everything else is a measurement
     that did not happen. `alone` says the case ran in a program of its own after an
     earlier one stopped or hung. `gap` says why that program's output is not all
-    there, and `cut` that it was cut.
+    there, and `cut` that it was cut. `unenforced` holds the limits that program
+    was asked for and ran without.
     """
 
     text: str | None = None
@@ -1487,6 +1488,7 @@ class _Result:
     alone: bool = False
     gap: str = ""
     cut: bool = False
+    unenforced: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1523,9 +1525,9 @@ class _Run:
         return kept or self.raw.get("phase") == "compile" or self.raw.get("stdout_bytes") == 0
 
 
-def _run(function: _Function, calls: list[list[str]], timeout: int) -> _Run:
+def _run(function: _Function, calls: list[list[str]], timeout: int, no_net: bool = False) -> _Run:
     marker = f"codecalc-{secrets.token_hex(16)}"
-    raw = executor.execute(function.language, function.program(calls, marker), timeout=timeout)
+    raw = executor.execute(function.language, function.program(calls, marker), timeout=timeout, no_net=no_net)
     stdout = raw.get("stdout") or ""
     if raw.get("output_truncated"):
         # The executor ends a cut stream with "\n...[truncated]". That newline is
@@ -1646,7 +1648,9 @@ def _why_not_loaded(raw: dict, function: _Function) -> str:
     return "exited while loading, before any case ran" + ("" if code is None else f" (exit code {code})")
 
 
-def _run_side(function: _Function, calls: dict[int, list[str]], timeout: int) -> tuple[dict[int, _Result], str]:
+def _run_side(
+    function: _Function, calls: dict[int, list[str]], timeout: int, no_net: bool = False
+) -> tuple[dict[int, _Result], str]:
     """Every case's result on one side, and why some output is missing, or "".
 
     All cases run in one program. A case that program gave no result for runs
@@ -1659,10 +1663,10 @@ def _run_side(function: _Function, calls: dict[int, list[str]], timeout: int) ->
     """
     if not calls:
         return {}, ""
-    batch = _run(function, list(calls.values()), timeout)
+    batch = _run(function, list(calls.values()), timeout, no_net)
     if not batch.loaded and batch.raw.get("ok") and not batch.raw.get("stdout"):
         # Success with no output at all can be output that was lost (#42).
-        batch = _run(function, list(calls.values()), timeout)
+        batch = _run(function, list(calls.values()), timeout, no_net)
     again = not batch.never_loaded and not batch.gap and len(calls) > 1
     gap = batch.gap
     results = {}
@@ -1671,11 +1675,12 @@ def _run_side(function: _Function, calls: dict[int, list[str]], timeout: int) ->
         run = batch
         alone = not lines and again
         if alone:
-            run = _run(function, [call], timeout)
+            run = _run(function, [call], timeout, no_net)
             gap = gap or run.gap
             lines = run.lines.get(0)
         result = _read(lines, function) if lines else _why_missing(run, function)
-        results[index] = replace(result, alone=bool(alone), gap=run.gap, cut=run.cut)
+        unenforced = tuple(run.raw.get("unenforced") or ())
+        results[index] = replace(result, alone=bool(alone), gap=run.gap, cut=run.cut, unenforced=unenforced)
     return results, gap
 
 

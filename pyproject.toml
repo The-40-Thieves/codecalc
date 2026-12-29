@@ -77,6 +77,14 @@ symbolic = [
 parsing = [
     "tree-sitter-language-pack>=2.2,<3",
 ]
+# Shared projects only, and deliberately NOT part of `full`: `full` is what
+# everybody is told to install, and codecalc connects to a database only for
+# someone who asked it to (docs/design/2026-12-28-network-rule.md).
+# pg8000 is pure Python and BSD-licensed, so there is one wheel for every
+# platform, Windows on ARM included.
+projects = [
+    "pg8000>=1.31.8,<2",
+]
 full = [
     "codecalc[symbolic]",
     "codecalc[parsing]",

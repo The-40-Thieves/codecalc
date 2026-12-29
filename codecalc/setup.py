@@ -41,7 +41,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import doctor, executor, logic
+from . import doctor, executor, logic, optional
 
 #: Every client this command knows how to configure. Ordered to match the
 #: README's own client-config table, so `--client` help text and detection
@@ -620,6 +620,8 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
     for extra in rep["extras"]:
         if extra["installed"]:
             p(f"✓ extra: {extra['name']}")
+        elif extra["name"] in optional.OPT_IN_EXTRAS:
+            p(f"  extra: {extra['name']} not installed (opt-in) — {extra['remedy']}")
         else:
             p(f"⚠ extra: {extra['name']} MISSING — {extra['remedy']}")
     # Prefetching itself (the network call) is deliberately NOT triggered

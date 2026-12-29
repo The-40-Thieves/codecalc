@@ -37,8 +37,11 @@ behind it.
 
 - **The plain calculators as a Rust crate (`calculators/`):** exact arithmetic, percentages, statistics, bases, bits, dates and truth tables, with a WebAssembly build for the browser. The codecalc server does not use it yet, and it is not published or released. CI compares it with the Python calculators.
 
+- **Groundwork for shared projects (`codecalc/project/`, the new `projects` extra, THE-2148, THE-2149, THE-2152, THE-2153, THE-2156, THE-2159):** the record in a Postgres database, the keys to it, handing out work, recording cases and keeping results that could not be sent. No tool uses it yet. `codecalc[full]` leaves the extra out; `codecalc doctor` lists it as opt-in. Which key goes where: [`docs/project-keys.md`](docs/project-keys.md).
 
 ### Changed
+
+- **What codecalc connects to is written down (`SECURITY.md`):** it works offline and connects only when asked, and each part that can connect is named with what turns it on.
 
 - **Rust code is now compiled as edition 2021 (`codecalc/registry.py`, `executor/src/main.rs`, THE-2163):** codecalc called `rustc` without an edition, which means 2015, so ordinary current Rust such as `async fn`, `n.try_into()` or `["a".to_string()].into_iter()` by value did not compile. Both the native executor and the Python fallback now pass `--edition=2021`. Code that is valid only in edition 2015 no longer compiles: for example a trait method with an unnamed parameter, `async` or `dyn` used as a name, or a `use` path that relies on 2015 rules.
 

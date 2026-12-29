@@ -1,0 +1,939 @@
+"""Handing out jobs: claim, renew, release, expire, submit. And for owners:
+checking what passed under a guest key, and reopening what needs a person.
+
+A CLAIM is a job, a claim number and a lease. The number goes up by one each
+time the job is handed out, so work done under an older claim can be told apart
+for ever. The lease says until when the holder may save a result.
+
+WHO DECIDES THE TIME: the database, and with clock_timestamp(), not now(). now()
+stands still inside a transaction, so a worker that was paused after opening one
+would still look in time. This module never reads the machine's clock, and a
+caller must not compare `lease_until` with one either: renew by elapsed time
+(`time.monotonic`), every RENEW_EVERY_S.
+
+IF THE CONNECTION IS LOST WHILE COMMITTING, nobody knows whether it was saved:
+  - claim: `claim_next` looks. See there.
+  - renew, release, submit: do the same again. Each gives the same answer twice;
+    submit because the attempt's id is made on the machine.
+
+GUESTS. Every statement here runs with the caller's own rights, and a guest key
+may be allowed little. So nothing here reads cases, a row of `projects` or
+`units` is locked only by an owner who is about to mark a job as matched (a lock
+needs the right to update), and `matched_run_id` is written only then. A login
+that may not update that one column cannot mark anything as matched, because the
+schema wants it filled. What a guest may do is in migration 0002 and keys.py.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Literal
+from uuid import UUID
+
+from codecalc import errors as codes
+
+from . import record
+from .database import Database, Row, Tx, to_json
+from .errors import (
+    Conflict,
+    NotAllowed,
+    NotFound,
+    ProjectError,
+    SchemaTooNew,
+    SchemaTooOld,
+    TimedOut,
+    Unavailable,
+)
+
+#: How long a claim lasts without a renewal.
+LEASE_S = 600
+#: How often to renew while work continues: two renewals may fail.
+RENEW_EVERY_S = 180
+#: Claims in a row that bring no result in time before a person must look. Every
+#: one may have cost an agent's tokens, and none of them counts as a try.
+MAX_EMPTY_CLAIMS = 10
+#: Attempts and runs of one unit with a text that held a hidden case, before a
+#: person must look.
+MAX_WITHHELD = 3
+#: What is stored instead of such a text.
+WITHHELD = "withheld"
+#: Longest `model`, `system` and versions, and longest `file_path`. A text of any
+#: length could hold any number of guesses, and take longer when it is stored.
+MAX_TEXT, MAX_PATH = 500, 1000
+#: Guests can read it, and an agent will: it must not say what was found.
+_LOOK = "an owner has to look at this function before more work on it"
+
+
+class ClaimLost(ProjectError):
+    """The lease ended, or the job was handed to somebody else. Stop working on
+    it; `submit` still stores a finished attempt, as evidence that does not count."""
+
+    code = codes.VALIDATION
+
+
+class IncompleteRun(ProjectError):
+    """The run did not cover every recorded case, or proves nothing: its judge
+    missed the trap, or it says "failed" and shows no mismatch, or the unit has no
+    cases or no trap to judge by. Nothing was stored."""
+
+    code = codes.VALIDATION
+
+
+@dataclass(frozen=True)
+class Claim:
+    job_id: UUID
+    unit_id: UUID
+    language: str
+    claim_number: int
+    #: The database's clock. For showing, never for comparing with this machine's.
+    lease_until: datetime
+    tries_used: int
+    tries_per_job: int
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """A port that was tried. `id` is made on the machine (uuid4), once per
+    attempt, and stays the same when it is sent again."""
+
+    id: UUID
+    route: Literal["direct", "description", "middle_language", "team"]
+    code_hash: str
+    model: str | None = None
+    file_path: str | None = None
+    git_commit: str | None = None
+    tokens: int | None = None
+    #: None is unknown, not zero.
+    cost_usd: Decimal | None = None
+
+
+@dataclass(frozen=True)
+class Run:
+    """What the judge said about an attempt. The two hashes, the float rule and the
+    rules version are those of the record.case_set whose cases it ran."""
+
+    id: UUID
+    scope: Literal["visible", "full"]
+    verdict: Literal["passed", "failed", "inconclusive"]
+    system: str
+    language_version: str
+    codecalc_version: str
+    source_hash: str
+    case_set_hash: str
+    #: As in the unit: asdict(function_check.FloatRule()).
+    float_rule: dict[str, Any]
+    rules_version: int
+    cases_total: int
+    cases_matched: int
+    cases_mismatched: int
+    output_cut: bool
+    trap_caught: bool | None = None
+    #: That of a full run is stored where only owners can read it, not in the run.
+    first_mismatch: dict[str, Any] | None = None
+    #: This machine's clock, for display.
+    finished_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class Submission:
+    """
+    counted      it was a try, and the job moved on. `job_status` is `matched`,
+                 `checking`, `needs_person`, or `claimed`: not passed, tries
+                 left, same claim, lease renewed.
+    judge_again  the source, the cases or the rules changed since the run. Not
+                 a try, and the job was not touched: same claim, same lease.
+                 Read them again, run again, and send it with new ids.
+    claim_lost   the lease had ended or the job was handed out again. Stored as
+                 evidence; the job was not touched.
+    """
+
+    outcome: Literal["counted", "judge_again", "claim_lost"]
+    #: As it is now, which for an attempt sent twice may be later news.
+    job_status: str
+    #: None unless counted.
+    try_number: int | None
+    tries_used: int
+    tries_per_job: int
+    #: This attempt was already stored; nothing was changed.
+    already_saved: bool = False
+
+
+@dataclass(frozen=True)
+class Check:
+    """An attempt that passed the visible cases and waits for a full run. For the
+    machine that runs it, not for an agent: a `file_path` that is WITHHELD tells
+    that a guess was right. Its code cannot be found, so a person has to look."""
+
+    job_id: UUID
+    unit_id: UUID
+    language: str
+    attempt_id: UUID
+    file_path: str | None
+    git_commit: str | None
+    code_hash: str
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """
+    settled      the run decided the job: `matched`; `open`, or `needs_person`
+                 when it did not pass and no try is left; or `differs`, when it
+                 contradicts another full run of the same attempt.
+    waits        passed, but something this function calls is not matched yet. The
+                 job still waits for a check, which has to be made again then.
+    judge_again  the source, the cases or the rules changed since the run. The
+                 job still waits for a check.
+    too_late     another check was first and this one does not contradict it, or
+                 the job moved on. The run is stored; the job was not touched.
+    """
+
+    outcome: Literal["settled", "waits", "judge_again", "too_late"]
+    #: As it is now.
+    job_status: str
+    #: This run was already stored; nothing was changed. `too_late` then only says
+    #: that the job has moved on, perhaps because of this very run.
+    already_saved: bool = False
+
+
+# A job that can be handed out: free, or its holder's lease ended; tries left;
+# not claimed too often for nothing; recordable; in a language the member has; and
+# everything it calls has passed the visible cases, or matched, in the SAME
+# language, except for calls inside a loop, which `claim` looks up. (`checking` is
+# enough: no machine has the full key, so nothing would go on until an owner looks.) A stale job starts its tries again: it is different work now.
+#
+# `= (select ... limit 1)`, not `in`: Postgres may run an `in` subquery more than
+# once, and each time would lock another row. `for update of c` keeps the lock
+# off the joined tables, which a guest may not lock.
+_CLAIM = """
+update codecalc.jobs j
+   set status = 'claimed', holder = %s, claim_number = j.claim_number + 1,
+       tries_used = case when j.status = 'stale' then 0 else j.tries_used end,
+       empty_claims = j.empty_claims + 1,
+       lease_until = clock_timestamp() + make_interval(secs => %s), updated_at = now()
+ where j.id = (
+       select c.id
+         from codecalc.members m
+         join codecalc.projects p on p.id = m.project_id
+         join codecalc.jobs c on c.project_id = p.id
+         join codecalc.units u on u.id = c.unit_id
+        where m.id = %s
+          and m.languages ? c.language
+          and c.empty_claims < %s
+          and p.rules_version = %s
+          and u.not_recordable_reason is null
+          and (c.status = 'stale'
+               or (c.tries_used < p.tries_per_job
+                   and (c.status = 'open'
+                        or (c.status = 'claimed' and c.lease_until <= clock_timestamp()))))
+          and not exists (
+              select 1 from codecalc.unit_dependencies d
+               where d.unit_id = c.unit_id
+                 and (d.unit_id, d.depends_on) not in (select * from unnest(%s::uuid[], %s::uuid[]))
+                 and not exists (select 1 from codecalc.jobs needed
+                                  where needed.unit_id = d.depends_on and needed.language = c.language
+                                    and needed.status in ('checking', 'matched')))
+        order by u.position, c.created_at, c.id
+        limit 1
+          for update of c skip locked)
+returning j.id, j.unit_id, j.language, j.claim_number, j.lease_until, j.tries_used,
+          (select p.tries_per_job from codecalc.projects p where p.id = j.project_id) as tries_per_job
+"""
+
+
+def claim(tx: Tx, member_id: UUID) -> Claim | None:
+    """The next job for this member, or None: nothing it can do right now, though
+    a dependency that passes or a lease that ends may change that; `stuck` lists
+    what only a person can change. Functions that call each other in a loop are
+    handed out as if they did not, once nothing else is left.
+
+    SchemaTooNew or SchemaTooOld when the project compares results by other rules
+    than this codecalc: its judge must not work here.
+
+    Use `claim_next` unless the claim must share a transaction with other work."""
+    row = _take(tx, member_id, set())
+    if row is None:
+        member = _member(tx, member_id)
+        _same_rules(tx, member["project_id"])
+        # Only now, because it goes through every dependency of the project.
+        loops = _loops(tx, member["project_id"])
+        row = _take(tx, member_id, loops) if loops else None
+    if row is None:
+        if member["access"] == "owner":
+            # What was passed over for good must be shown to a person, and this
+            # is when nobody else may be looking. A guest's key is refused it.
+            expire(tx, member["project_id"])
+        return None
+    return Claim(job_id=row["id"], unit_id=row["unit_id"], language=row["language"],
+                 claim_number=row["claim_number"], lease_until=row["lease_until"],
+                 tries_used=row["tries_used"], tries_per_job=row["tries_per_job"])
+
+
+def claim_next(db: Database, member_id: UUID) -> Claim | None:
+    """`claim` in its own transaction.
+
+    If the connection is lost during the commit, the job may be ours without our
+    knowing. Claiming again blindly would take a second one and leave the first
+    idle until its lease ends. But the claim was read before the commit, so look
+    for exactly it. Job and number are not enough: had ours not been saved, another
+    thread of the same member could hold the job under that same number, and two
+    would work on it. The lease end, in microseconds, tells them apart.
+    """
+    seen: list[Claim] = []
+
+    def work(tx: Tx) -> Claim | None:
+        seen.clear()
+        got = claim(tx, member_id)
+        if got:
+            seen.append(got)
+        return got
+
+    try:
+        return db.run(work)
+    except Unavailable as exc:
+        if not exc.outcome_unknown:
+            raise
+    if not seen:
+        return None     # there was no job; `expire` runs again next time
+    ours = seen[0]
+
+    def look(tx: Tx) -> bool:
+        # `for update` waits for the lost transaction if the server is still busy
+        # with it; a plain read would miss a commit that lands a moment later. By
+        # id only: a row that does not fit yet would not be waited for.
+        row = tx.row("select claim_number, holder, lease_until from codecalc.jobs where id = %s for update",
+                     ours.job_id)
+        return row is not None and (row["claim_number"], row["holder"], row["lease_until"]) == (
+            ours.claim_number, member_id, ours.lease_until)
+
+    try:
+        if db.run(look):
+            return ours
+    except TimedOut:
+        pass        # still locked: leave that job, its lease ends by itself
+    # Not saved. Once more, and a second loss is the caller's to hear about.
+    return db.run(lambda tx: claim(tx, member_id))
+
+
+def renew(tx: Tx, member_id: UUID, job_id: UUID, claim_number: int) -> datetime:
+    """A new full lease; when it ends. ClaimLost if the old one has ended, even
+    when nobody else took the job: the holder may have missed anything since."""
+    row = tx.row(
+        "update codecalc.jobs set lease_until = clock_timestamp() + make_interval(secs => %s), updated_at = now() "
+        "where id = %s and claim_number = %s and holder = %s and lease_until > clock_timestamp() "
+        "returning lease_until", LEASE_S, job_id, claim_number, member_id)
+    if row is None:
+        raise ClaimLost(f"claim {claim_number} of job {job_id} has ended")
+    return row["lease_until"]
+
+
+def release(tx: Tx, member_id: UUID, job_id: UUID, claim_number: int) -> bool:
+    """Give the job back untried. False if this claim no longer held it, which is
+    fine: there was nothing to give back. A job that was claimed too often for
+    nothing goes to a person instead."""
+    return tx.execute(
+        "update codecalc.jobs set holder = null, lease_until = null, updated_at = now(), "
+        "       status = case when empty_claims >= %s then 'needs_person' else 'open' end, "
+        "       needs_person_reason = case when empty_claims >= %s "
+        "           then format('claimed %%s times in a row without a result', empty_claims) end "
+        "where id = %s and claim_number = %s and holder = %s",
+        MAX_EMPTY_CLAIMS, MAX_EMPTY_CLAIMS, job_id, claim_number, member_id) == 1
+
+
+def expire(tx: Tx, project_id: UUID) -> int:
+    """Put jobs whose lease ended back on the list, or before a person when they
+    have no tries left or were claimed too often for nothing; how many. For an
+    owner's key, since it touches other members' claims.
+
+    A guest's `claim` takes a job whose lease ended without this."""
+    return tx.execute(
+        "with due as ("
+        "  select j.id, j.empty_claims >= %s as empty, j.tries_used >= p.tries_per_job as used_up, p.tries_per_job"
+        "    from codecalc.jobs j join codecalc.projects p on p.id = j.project_id"
+        "   where p.id = %s and ((j.status = 'claimed' and j.lease_until <= clock_timestamp())"
+        # Open and yet never offered: the project's number of tries was lowered,
+        # or something other than this module let go of a claim.
+        "                        or (j.status = 'open' and (j.tries_used >= p.tries_per_job or j.empty_claims >= %s)))"
+        "   order by j.id for update of j skip locked) "
+        "update codecalc.jobs j set holder = null, lease_until = null, updated_at = now(), "
+        "       status = case when due.empty or due.used_up then 'needs_person' else 'open' end, "
+        "       needs_person_reason = case "
+        "           when due.used_up then format('used %%s of %%s tries', j.tries_used, due.tries_per_job) "
+        "           when due.empty then format('claimed %%s times in a row without a result', j.empty_claims) end "
+        "  from due where j.id = due.id", MAX_EMPTY_CLAIMS, project_id, MAX_EMPTY_CLAIMS)
+
+
+@dataclass(frozen=True)
+class Stuck:
+    """A job that no machine will be offered until a person changes something."""
+
+    job_id: UUID
+    unit: str
+    language: str
+    reason: str
+
+
+def stuck(tx: Tx, project_id: UUID) -> list[Stuck]:
+    """Every free job that waits for something which will not happen by itself,
+    once for each reason; a claimed one is free once its lease has ended. A job in `needs_person` or `differs` is not here, since
+    it says so itself, but what waits for it is."""
+    rows = tx.rows(
+        "select j.id, u.name, j.language, u.not_recordable_reason as why_not, null::uuid as unit_id, "
+        "       null::uuid as depends_on, null as needs, null as needs_why_not, null as needs_status "
+        "  from codecalc.jobs j join codecalc.units u on u.id = j.unit_id "
+        " where j.project_id = %s and j.status in ('open', 'stale') and u.not_recordable_reason is not null "
+        "union all "
+        "select j.id, u.name, j.language, null, d.unit_id, d.depends_on, n.name, n.not_recordable_reason, "
+        "       needed.status "
+        "  from codecalc.jobs j join codecalc.units u on u.id = j.unit_id "
+        "  join codecalc.unit_dependencies d on d.unit_id = u.id "
+        "  join codecalc.units n on n.id = d.depends_on "
+        "  left join codecalc.jobs needed on needed.unit_id = n.id and needed.language = j.language "
+        " where j.project_id = %s and j.status in ('open', 'stale') and (needed.id is null "
+        "       or (needed.status <> 'matched' and n.not_recordable_reason is not null) "
+        "       or needed.status in ('needs_person', 'differs')) "
+        "order by 2, 3, 7", project_id, project_id)
+    loops = _loops(tx, project_id) if rows else set()
+    found = []
+    for row in rows:
+        if (str(row["unit_id"]), str(row["depends_on"])) in loops:
+            continue
+        needs, language = row["needs"], row["language"]
+        if row["why_not"] is not None:
+            reason = (f"its results cannot be recorded ({row['why_not']}), so no port of it can be judged: "
+                      "change the original, or port it by hand")
+        elif row["needs_why_not"] is not None:
+            reason = (f"it calls {needs}, whose results cannot be recorded ({row['needs_why_not']}): change that "
+                      "original, or port it by hand and take it off this unit's dependencies")
+        elif row["needs_status"] is None:
+            reason = (f"it calls {needs}, which has no job in {language}: add one, or take it off this unit's "
+                      "dependencies")
+        else:
+            reason = f"it calls {needs}, whose {language} job waits for a person ({row['needs_status']})"
+        found.append(Stuck(row["id"], row["name"], language, reason))
+    # As `expire` finds them. That is for an owner to call, and no machine has
+    # the full key, so until then nobody else would say it.
+    for row in tx.rows(
+            "select j.id, u.name, j.language, j.tries_used, p.tries_per_job, j.empty_claims "
+            "  from codecalc.jobs j join codecalc.units u on u.id = j.unit_id "
+            "  join codecalc.projects p on p.id = j.project_id "
+            " where j.project_id = %s and (j.status in ('open', 'stale') "
+            "       or (j.status = 'claimed' and j.lease_until <= clock_timestamp())) "
+            "   and (j.empty_claims >= %s or (j.status <> 'stale' and j.tries_used >= p.tries_per_job)) "
+            " order by u.name, j.language", project_id, MAX_EMPTY_CLAIMS):
+        why = (f"used {row['tries_used']} of {row['tries_per_job']} tries" if row["tries_used"] >= row["tries_per_job"]
+               else f"claimed {row['empty_claims']} times in a row without a result")
+        found.append(Stuck(row["id"], row["name"], row["language"],
+                           f"{why}, so no machine is offered it: an owner has to look at it and reopen it"))
+    return found
+
+
+def submit(tx: Tx, member_id: UUID, job_id: UUID, claim_number: int, attempt: Attempt, run: Run) -> Submission:
+    """Store an attempt with its run, and move the job on if the claim still
+    holds. Safe to send again with the same ids.
+
+    Every attempt under a live claim is a try, inconclusive ones too: otherwise a
+    port that never ends could be tried for ever.
+
+    A full pass matches the job only when everything it calls is matched; until
+    then it is `checking`, and it goes back there when that ends (send_to_check in
+    migration 0001). If something it calls `differs`, this port was built on
+    results that do not stand: `claim_lost`, and the job is free again.
+
+    A TEXT THAT HOLDS A HIDDEN CASE is not stored: WITHHELD takes its place. What
+    a visible run got wrong may still hold a hidden case's ANSWER, because visible
+    cases often have the same one; its input, id and hash are withheld. The
+    answer does not tell, or an agent could ask here whether a guess is right. It
+    is counted, see `withheld`; from MAX_WITHHELD on, the next try that does not
+    pass sends the job to a person, with the unit's other free ones. Only a try,
+    because their number is limited: a result that uses none could be sent, and
+    the status looked at, for ever. ValueError for a text over MAX_TEXT or
+    MAX_PATH, whatever is in it.
+
+    NotAllowed for a full run by a guest, who cannot have seen every case.
+    IncompleteRun if it did not cover every case of its scope. SchemaTooNew or
+    SchemaTooOld if this codecalc judges by other rules than the project."""
+    _short(attempt, run)
+    full_pass = run.scope == "full" and run.verdict == "passed"
+    member = _member(tx, member_id)
+    if run.scope == "full" and member["access"] != "owner":
+        raise NotAllowed("a guest key cannot run every case; send a run of the visible ones")
+    project, unit, job = _lock(tx, member, job_id, hold_still=full_pass)
+    if not 1 <= claim_number <= job["claim_number"]:
+        raise NotFound(f"job {job_id} was never handed out under number {claim_number}")
+
+    # A statement of its own: only now, with the row locked, is the time right.
+    live = (job["claim_number"] == claim_number and job["holder"] == member_id
+            and tx.value("select %s::timestamptz > clock_timestamp()", job["lease_until"]))
+
+    before = _saved(tx, job_id, member_id, claim_number, attempt, run)
+    if before is not None:
+        outcome = "counted" if before["try_number"] else "judge_again" if live else "claim_lost"
+        return Submission(outcome, job["status"], before["try_number"], job["tries_used"],
+                          project["tries_per_job"], already_saved=True)
+
+    _same_rules(tx, member["project_id"])
+    if live and _on_sand(tx, job):
+        # The record gives such a job back by itself. Here for a claim that was
+        # made at the same moment.
+        release(tx, member_id, job_id, claim_number)
+        live, job = False, {**job, "status": tx.value("select status from codecalc.jobs where id = %s", job_id)}
+    current = _current(run, unit, project)
+    if current:
+        _whole(tx, job["unit_id"], run)
+    if not (live and current):
+        # Not a new lease, and not a result in time: a machine that keeps judging
+        # something old would otherwise hold the job for ever.
+        _save(tx, member, job, member_id, claim_number, attempt, run, None)
+        return Submission("judge_again" if live else "claim_lost", job["status"], None, job["tries_used"],
+                          project["tries_per_job"])
+
+    # Not tries_used + 1: a stale job counts from 0 again, attempts do not.
+    number = tx.value("select coalesce(max(try_number), 0) + 1 from codecalc.attempts where job_id = %s", job_id)
+    too_many = _save(tx, member, job, member_id, claim_number, attempt, run, number) >= MAX_WITHHELD
+    used, allowed = job["tries_used"] + 1, project["tries_per_job"]
+    if too_many:
+        _set_aside(tx, job["unit_id"])
+    if full_pass and tx.value("select codecalc.waits_for(%s)", job_id) is None:
+        status = "matched"
+        tx.execute("update codecalc.jobs set status = 'matched', matched_run_id = %s, holder = null, "
+                   "lease_until = null, tries_used = %s, empty_claims = 0, updated_at = now() where id = %s",
+                   run.id, used, job_id)
+    elif run.verdict != "passed" and used < allowed and not too_many:
+        status = "claimed"
+        # Not `renew`: a lease that ends between the check above and this must
+        # not fail the save.
+        tx.execute("update codecalc.jobs set tries_used = %s, empty_claims = 0, "
+                   "lease_until = clock_timestamp() + make_interval(secs => %s), updated_at = now() where id = %s",
+                   used, LEASE_S, job_id)
+    else:
+        status = "checking" if run.verdict == "passed" else "needs_person"
+        if full_pass:
+            _count_checks_from_now(tx, job_id)
+        reason = (None if status == "checking" else _LOOK if too_many
+                  else f"used {used} of {allowed} tries; the last run {run.verdict}")
+        try:
+            with tx.savepoint():
+                tx.execute("update codecalc.jobs set status = %s, needs_person_reason = %s, holder = null, "
+                           "lease_until = null, tries_used = %s, empty_claims = 0, updated_at = now() where id = %s",
+                           status, reason, used, job_id)
+        except NotAllowed:
+            # A guest cannot hold the unit still, so the source may have changed
+            # since it was compared, and the database refuses the pass. Again from
+            # the start, where the change is seen.
+            if unit_state(tx, job["unit_id"]) == unit:
+                raise
+            raise Conflict("the unit changed while this was being saved") from None
+    return Submission("counted", status, number, used, allowed)
+
+
+def next_check(tx: Tx, member_id: UUID) -> Check | None:
+    """A job that waits for an owner's full run, in a language this member has, and
+    whose calls are all matched, so from the bottom up. Functions that call each
+    other in a loop come once nothing else is left.
+
+    Nothing is reserved: two owners may get the same one, and `submit_check`
+    makes that harmless. Picked at random, so that they seldom do, and so that
+    one whose code cannot be fetched does not stand in front of the rest."""
+    project_id = _owner(tx, member_id)["project_id"]
+    row = _waiting(tx, member_id, set())
+    if row is None:
+        loops = _loops(tx, project_id)
+        row = _waiting(tx, member_id, loops) if loops else None
+    return None if row is None else Check(
+        job_id=row["id"], unit_id=row["unit_id"], language=row["language"], attempt_id=row["attempt_id"],
+        file_path=row["file_path"], git_commit=row["git_commit"], code_hash=row["code_hash"])
+
+
+def _waiting(tx: Tx, member_id: UUID, ignored: set[tuple[str, str]]) -> Row | None:
+    return tx.row(
+        "select j.id, j.unit_id, j.language, a.id as attempt_id, a.file_path, a.git_commit, a.code_hash "
+        "from codecalc.members m join codecalc.jobs j on j.project_id = m.project_id "
+        "join lateral (select * from codecalc.attempts where job_id = j.id and try_number is not null "
+        "              order by try_number desc limit 1) a on true "
+        "where m.id = %s and j.status = 'checking' and m.languages ? j.language and not exists ("
+        "  select 1 from codecalc.unit_dependencies d where d.unit_id = j.unit_id "
+        "     and (d.unit_id, d.depends_on) not in (select * from unnest(%s::uuid[], %s::uuid[])) "
+        "     and not exists (select 1 from codecalc.jobs needed where needed.unit_id = d.depends_on "
+        "                        and needed.language = j.language and needed.status = 'matched')) "
+        "order by random() limit 1", member_id, *_columns(ignored))
+
+
+def submit_check(tx: Tx, member_id: UUID, job_id: UUID, attempt_id: UUID, code_hash: str, run: Run) -> CheckResult:
+    """Store an owner's full run of an attempt that is already saved, and settle
+    the job. Not a new try: the attempt was one. Safe to send again. `code_hash`
+    is that of the code that was run, worked out from the file and not copied from
+    the Check: ValueError if it is not the attempt's. Texts as in `submit`.
+
+    An inconclusive run gives a waiting job back too, as in `submit`: the port did
+    not pass. But it contradicts nothing. A passed and a failed run of the job's
+    latest try do, whichever came first, as long as both judged what the record
+    holds now and nobody has claimed the job since: then it `differs`, and the
+    record takes back what was built on it (take_back_callers in migration 0001)."""
+    _short(None, run)
+    member = _owner(tx, member_id)
+    if run.scope != "full":
+        raise ValueError("a check runs every case")
+    # Held still for a failed run as well: it is compared with an earlier pass.
+    project, unit, job = _lock(tx, member, job_id, hold_still=True)
+    latest = tx.row("select id, claim_number from codecalc.attempts where job_id = %s and try_number is not null "
+                    "order by try_number desc limit 1", job_id)
+    waiting = job["status"] == "checking" and latest is not None and latest["id"] == attempt_id
+    saved = tx.row("select attempt_id, verdict from codecalc.runs where id = %s", run.id)
+    if saved is not None:
+        if saved["attempt_id"] != attempt_id:
+            raise ValueError(f"run id {run.id} is already used for something else")
+        settled = tx.value("select status = 'differs' or matched_run_id is not distinct from %s "
+                           "from codecalc.jobs where id = %s", run.id, job_id)
+        waits = waiting and saved["verdict"] == "passed" and tx.value("select codecalc.waits_for(%s)", job_id)
+        return CheckResult("settled" if settled else "waits" if waits else "judge_again" if waiting else "too_late",
+                           job["status"], already_saved=True)
+    checked = tx.row("select job_id, code_hash from codecalc.attempts where id = %s", attempt_id)
+    if checked is None or checked["job_id"] != job_id:
+        raise NotFound(f"no attempt {attempt_id} of job {job_id}")
+    if checked["code_hash"] != code_hash:
+        raise ValueError(f"the code that was run is not that of attempt {attempt_id}: its hash is another one")
+
+    _same_rules(tx, member["project_id"])
+    current = _current(run, unit, project)
+    if current:
+        _whole(tx, job["unit_id"], run)
+    _, run, times = _withhold(tx, member, job["unit_id"], None, run)
+    _save_run(tx, attempt_id, member_id, run)
+    if not current:
+        return CheckResult("judge_again" if waiting else "too_late", job["status"])
+    untouched = (latest is not None and latest["id"] == attempt_id and latest["claim_number"] == job["claim_number"]
+                 and job["status"] not in ("claimed", "stale"))
+    if untouched and run.verdict != "inconclusive":
+        said = {row["verdict"]: row["systems"] for row in tx.rows(
+            "select verdict, string_agg(distinct system, ', ') as systems from codecalc.runs "
+            "where attempt_id = %s and scope = 'full' and verdict in ('passed', 'failed') "
+            # Made with the ports that are below this one now. This run is, whenever it began.
+            "and (id = %s or created_at > coalesce((select checks_since from codecalc.jobs where id = %s), '-infinity')) "
+            "and source_hash = %s and case_set_hash = %s and float_rule = %s::jsonb and rules_version = %s "
+            # As in `_whole`, for one that was stored while it was not current.
+            "and trap_caught and (verdict = 'passed' or cases_mismatched > 0) group by verdict", attempt_id, run.id, job_id, run.source_hash, run.case_set_hash, to_json(run.float_rule),
+            run.rules_version)}
+        if len(said) == 2:
+            tx.execute("update codecalc.jobs set status = 'differs', matched_run_id = null, needs_person_reason = %s, "
+                       "updated_at = now() where id = %s",
+                       f"full runs of the same port disagree: passed on {said['passed']}, failed on {said['failed']}",
+                       job_id)
+            return CheckResult("settled", "differs")
+    if not waiting:
+        return CheckResult("too_late", job["status"])
+    if run.verdict == "passed" and tx.value("select codecalc.waits_for(%s)", job_id) is not None:
+        _count_checks_from_now(tx, job_id)
+        return CheckResult("waits", "checking")
+    if run.verdict == "passed":
+        tx.execute("update codecalc.jobs set status = 'matched', matched_run_id = %s, updated_at = now() "
+                   "where id = %s", run.id, job_id)
+        return CheckResult("settled", "matched")
+    used, allowed = job["tries_used"], project["tries_per_job"]
+    status, reason = "open", None
+    if times >= MAX_WITHHELD:
+        _set_aside(tx, job["unit_id"])
+        status, reason = "needs_person", _LOOK
+    elif used >= allowed:
+        status, reason = "needs_person", f"used {used} of {allowed} tries; an owner's full run {run.verdict}"
+    tx.execute("update codecalc.jobs set status = %s, needs_person_reason = %s, updated_at = now() where id = %s",
+               status, reason, job_id)
+    return CheckResult("settled", status)
+
+
+def reopen(tx: Tx, member_id: UUID, job_id: UUID, tries: int | None = None) -> bool:
+    """An owner gives a job in `needs_person` or `differs` that many more tries; None is as
+    many as the project gives a new job, which is also the most. False if it was
+    not waiting for a person, as when this is sent twice."""
+    member = _owner(tx, member_id)
+    project, _, job = _lock(tx, member, job_id, hold_still=False)
+    allowed = project["tries_per_job"]
+    tries = allowed if tries is None else tries
+    if not 1 <= tries <= allowed:
+        raise ValueError(f"tries must be 1 to {allowed}, the number this project gives a job")
+    if job["status"] not in ("needs_person", "differs"):
+        return False
+    tx.execute("update codecalc.jobs set status = 'open', tries_used = %s, empty_claims = 0, "
+               "needs_person_reason = null, updated_at = now() where id = %s", allowed - tries, job_id)
+    # A person has looked. Below the limit it goes on: that was not why.
+    tx.execute("update codecalc.withheld_texts set times = 0 where unit_id = %s and times >= %s",
+               job["unit_id"], MAX_WITHHELD)
+    return True
+
+
+def withheld(tx: Tx, member_id: UUID) -> list[tuple[str, int]]:
+    """Units and how many attempts and runs came with a text that held a hidden
+    case, since a person last reopened one of its jobs for that. For a person,
+    NEVER for an agent: it is the answer to "was my guess right". So is a stored
+    `model`, `file_path`, `system` or version that reads WITHHELD."""
+    member = _owner(tx, member_id)
+    return [(row["name"], row["times"]) for row in tx.rows(
+        "select u.name, w.times from codecalc.withheld_texts w join codecalc.units u on u.id = w.unit_id "
+        "where u.project_id = %s and w.times > 0 order by w.times desc, u.name", member["project_id"])]
+
+
+def unit_state(tx: Tx, unit_id: UUID) -> Row | None:
+    """What `submit` compares a run with. NOT for filling a `Run`: that takes all
+    its values from the record.case_set whose cases it ran."""
+    return tx.row("select source_hash, codecalc.case_set_version(id) as case_set_hash, float_rule "
+                  "from codecalc.units where id = %s", unit_id)
+
+
+def _lock(tx: Tx, member: Row, job_id: UUID, *, hold_still: bool) -> tuple[Row, Row, Row]:
+    """The job, locked, with its project and unit; those are held still as well
+    when the job may become matched or `differs`. In record.py's order: the trigger that checks a match
+    locks project and unit, and a change of source or rules holds one of them
+    while it waits for the job."""
+    place = tx.row("select project_id, unit_id from codecalc.jobs where id = %s", job_id)
+    if place is None or place["project_id"] != member["project_id"]:
+        raise NotFound(f"no job {job_id} in this member's project")
+    if hold_still:
+        tx.execute("select 1 from codecalc.projects where id = %s for share", place["project_id"])
+        tx.execute("select 1 from codecalc.units where id = %s for share", place["unit_id"])
+    job = tx.row("select id, unit_id, language, status, holder, claim_number, lease_until, tries_used from codecalc.jobs "
+                 "where id = %s for update", job_id)
+    # After the wait for the job, or a change during it would not be seen.
+    project = tx.row("select tries_per_job, rules_version from codecalc.projects where id = %s", place["project_id"])
+    unit = unit_state(tx, place["unit_id"])
+    if project is None or unit is None or job is None:
+        raise NotFound(f"job {job_id} was deleted")
+    return project, unit, job
+
+
+def _current(run: Run, unit: Row, project: Row) -> bool:
+    return (run.source_hash == unit["source_hash"] and run.case_set_hash == unit["case_set_hash"]
+            and run.float_rule == unit["float_rule"] and run.rules_version == project["rules_version"])
+
+
+def _whole(tx: Tx, unit_id: UUID, run: Run) -> None:
+    """IncompleteRun unless a passed or failed run covered every case that its
+    scope has now. Its hashes say which cases it was given, not that it ran them."""
+    if run.verdict == "inconclusive":
+        return
+    if run.verdict == "failed" and not run.cases_mismatched:
+        raise IncompleteRun("the run says that it failed and shows no mismatch; run the cases again")
+    if run.scope == "full" and not run.trap_caught:
+        raise IncompleteRun("the judge did not notice the trap, so what it says about the other cases proves nothing; "
+                            "run them all again")
+    given = record.case_set(tx, unit_id, scope=run.scope)
+    if given.case_set_hash != run.case_set_hash:
+        # Changed since `_current` looked, which a guest cannot prevent. From the
+        # start again: then it is `judge_again`, and not this run's fault.
+        raise Conflict("the cases changed while this was being saved")
+    origins = [case["origin"] for case in given.cases]
+    real = sum(origin != "trap" for origin in origins)
+    if not real:
+        raise IncompleteRun(f"this unit has no recorded cases that a {run.scope} run could judge by; record some first")
+    if run.cases_total != real:
+        # No number: an agent that reads this need not be told how many are held
+        # back. (A guest that asks the server's statistics can count them.)
+        raise IncompleteRun(f"the run did not cover all the cases that a {run.scope} run has to; run them all again")
+    if run.scope == "full" and run.verdict == "passed" and real == len(origins):
+        raise IncompleteRun("this unit has no trap case, so nothing shows that the judge can tell right from wrong; "
+                            "record one first")
+
+
+def _count_checks_from_now(tx: Tx, job_id: UUID) -> None:
+    """The run was made with ports below that may still be replaced. A later one
+    that says otherwise shows that, and not that two systems disagree."""
+    tx.execute("update codecalc.jobs set checks_since = clock_timestamp() where id = %s", job_id)
+
+
+def _on_sand(tx: Tx, job: Row) -> bool:
+    """Whether two systems disagree about something that this function calls."""
+    return tx.value("select exists (select 1 from codecalc.unit_dependencies d join codecalc.jobs needed "
+                    "on needed.unit_id = d.depends_on and needed.language = %s and needed.status = 'differs' "
+                    "where d.unit_id = %s)", job["language"], job["unit_id"])
+
+
+def _same_rules(tx: Tx, project_id: UUID) -> None:
+    have, mine = tx.value("select rules_version from codecalc.projects where id = %s", project_id), record.RULES_VERSION
+    if have is not None and have > mine:
+        raise SchemaTooNew(f"this project compares results by newer rules ({have}) than this codecalc has ({mine}). "
+                           "Update codecalc on this machine")
+    if have is not None and have < mine:
+        raise SchemaTooOld(f"this project still compares results by older rules ({have}) than this codecalc has "
+                           f"({mine}). An owner has to move it to the new ones first")
+
+
+def _take(tx: Tx, member_id: UUID, ignored: set[tuple[str, str]]) -> Row | None:
+    return tx.row(_CLAIM, member_id, LEASE_S, member_id, MAX_EMPTY_CLAIMS, record.RULES_VERSION, *_columns(ignored))
+
+
+def _columns(edges: set[tuple[str, str]]) -> tuple[str, str]:
+    """Callers, and what each of them calls, as two arrays."""
+    ordered = sorted(edges)
+    callers, called = ("{" + ",".join(edge[i] for edge in ordered) + "}" for i in (0, 1))
+    return callers, called
+
+
+def _loops(tx: Tx, project_id: UUID) -> set[tuple[str, str]]:
+    """The project's dependencies that are part of a loop, as text.
+
+    A project may have many thousands, and every machine without work asks, so
+    only those that can be part of one leave the database. Around a loop the
+    position cannot go down at every step, and the steps that do not go down
+    reach, laid end to end, over all of its positions. So only a dependency that
+    lies within such a stretch matters: none at all where each unit comes after
+    what it calls. It holds for any positions, but useless ones (all the same)
+    save nothing. Twice the position, because ranges that touch are joined."""
+    found = tx.value(
+        "with calls as (select d.unit_id, d.depends_on, 2 * u.position::bigint as caller, "
+        "                      2 * n.position::bigint as called "
+        "                 from codecalc.unit_dependencies d join codecalc.units u on u.id = d.unit_id "
+        "                 join codecalc.units n on n.id = d.depends_on where u.project_id = %s), "
+        "stretches as (select range_agg(int8range(caller, called, '[]')) as all_of_them from calls "
+        "               where called >= caller) "
+        # One text and not a row each: reading rows took most of the time.
+        "select string_agg(unit_id || ' ' || depends_on, ',') from calls, stretches "
+        " where all_of_them @> int8range(least(caller, called), greatest(caller, called), '[]')", project_id)
+    return edges_in_loops([tuple(edge.split(" ")) for edge in found.split(",")]) if found else set()
+
+
+def edges_in_loops(edges: list[tuple[Any, Any]]) -> set[tuple[Any, Any]]:
+    """Tarjan's algorithm: the edges whose two ends can reach each other. Without
+    recursion, since a chain of calls can be longer than Python's stack."""
+    after: dict[Any, list[Any]] = {}
+    for a, b in edges:
+        after.setdefault(a, []).append(b)
+        after.setdefault(b, [])
+    number: dict[Any, int] = {}
+    lowest: dict[Any, int] = {}
+    group: dict[Any, Any] = {}
+    waiting: list[Any] = []
+    for root in after:
+        path = [] if root in number else [(root, iter(after[root]))]
+        while path:
+            at, rest = path[-1]
+            if at not in number:
+                number[at] = lowest[at] = len(number)
+                waiting.append(at)
+            following = next(rest, None)
+            if following is None:
+                path.pop()
+                if path:
+                    lowest[path[-1][0]] = min(lowest[path[-1][0]], lowest[at])
+                if lowest[at] == number[at]:
+                    while at not in group:
+                        group[waiting.pop()] = at
+            elif following not in number:
+                path.append((following, iter(after[following])))
+            elif following not in group:
+                lowest[at] = min(lowest[at], number[following])
+    return {(a, b) for a, b in edges if group[a] == group[b]}
+
+
+def _owner(tx: Tx, member_id: UUID) -> Row:
+    """For a clear message. What stops a guest is what its key may do."""
+    member = _member(tx, member_id)
+    if member["access"] != "owner":
+        raise NotAllowed("only an owner's key can do this")
+    return member
+
+
+def _member(tx: Tx, member_id: UUID) -> Row:
+    row = tx.row("select project_id, access, has_table_privilege('codecalc.hidden_cases', 'select') as sees_hidden "
+                 "from codecalc.members where id = %s", member_id)
+    if row is None:
+        raise NotFound(f"no member {member_id}; join the project again")
+    return row
+
+
+def _saved(tx: Tx, job_id: UUID, member_id: UUID, claim_number: int, attempt: Attempt, run: Run) -> Row | None:
+    """This very submission, if it is stored already. An id used for anything else
+    is a mistake in the caller, and answering "already saved" would lose work."""
+    row = tx.row("select a.job_id, a.member_id, a.claim_number, a.code_hash, a.try_number, r.id as run_id "
+                 "from codecalc.attempts a left join codecalc.runs r on r.attempt_id = a.id and r.id = %s "
+                 "where a.id = %s", run.id, attempt.id)
+    if row is None:
+        return None
+    if (row["job_id"], row["member_id"], row["claim_number"], row["code_hash"], row["run_id"]) != (
+            job_id, member_id, claim_number, attempt.code_hash, run.id):
+        raise ValueError(f"attempt id {attempt.id} is already used for something else")
+    return row
+
+
+def _short(attempt: Attempt | None, run: Run) -> None:
+    for name, text, most in (("model", attempt and attempt.model, MAX_TEXT),
+                             ("file_path", attempt and attempt.file_path, MAX_PATH), ("system", run.system, MAX_TEXT),
+                             ("language_version", run.language_version, MAX_TEXT),
+                             ("codecalc_version", run.codecalc_version, MAX_TEXT)):
+        if text and len(text) > most:
+            raise ValueError(f"{name} is longer than {most} characters")
+
+
+def _withhold(tx: Tx, member: Row, unit_id: UUID, attempt: Attempt | None, run: Run) -> tuple[Attempt | None, Run, int]:
+    """The same without any text that holds a hidden case, and how often there was
+    one in this unit. The same statements run whether there is one or not.
+
+    Nothing at all with a guest's key: it cannot ask, and must not be told."""
+    if not member["sees_hidden"]:
+        return attempt, run, 0
+    texts = {} if attempt is None else {"model": attempt.model, "file_path": attempt.file_path}
+    asked = {**texts, **{name: getattr(run, name) for name in (
+        "system", "language_version", "codecalc_version", "source_hash", "case_set_hash")}}
+    # What a full run got wrong goes where only owners can read it.
+    detail = None if run.scope == "full" else run.first_mismatch
+    found = _look(tx, unit_id, asked, detail)
+    kept = {name: WITHHELD if found[name] else text for name, text in asked.items()}
+    kept_detail = {WITHHELD: True} if found["first_mismatch"] else detail
+    # The triggers look through what is stored, and are quicker with the short
+    # word than with what it replaced. So look here through the other of the two:
+    # together that takes as long for a right guess as for a wrong one.
+    _look(tx, unit_id, {name: text if found[name] else text and WITHHELD for name, text in asked.items()},
+          detail if found["first_mismatch"] else detail and {WITHHELD: True})
+    # Always written, so that every submit writes the same.
+    times = tx.value("insert into codecalc.withheld_texts as w (unit_id, times) values (%s, %s) "
+                     "on conflict (unit_id) do update set times = w.times + excluded.times returning times",
+                     unit_id, int(any(found.values())))
+    if attempt is not None:
+        attempt = replace(attempt, **{name: kept.pop(name) for name in texts})
+    if run.scope != "full":
+        run = replace(run, first_mismatch=kept_detail)
+    return attempt, replace(run, **kept), times
+
+
+def _look(tx: Tx, unit_id: UUID, texts: dict[str, str | None], detail: dict[str, Any] | None) -> Row:
+    """Which of these hold a hidden case of the unit."""
+    return tx.row("select " + ", ".join(f"codecalc.holds_hidden(%s, %s::text) as {name}" for name in texts)
+                  + ", codecalc.mismatch_holds_hidden(%s, %s::jsonb) as first_mismatch",
+                  *(value for text in texts.values() for value in (unit_id, text)), unit_id,
+                  None if detail is None else to_json(detail)) or {}
+
+
+def _set_aside(tx: Tx, unit_id: UUID) -> None:
+    """The unit's free jobs go to a person. One that is locked just now is being
+    worked on, and its next try finds the same count."""
+    tx.execute("update codecalc.jobs set status = 'needs_person', needs_person_reason = %s, updated_at = now() "
+               "where id in (select id from codecalc.jobs where unit_id = %s and status in ('open', 'stale') "
+               "order by id for update skip locked)", _LOOK, unit_id)
+
+
+def _save(tx: Tx, member: Row, job: Row, member_id: UUID, claim_number: int, attempt: Attempt, run: Run,
+          try_number: int | None) -> int:
+    """How often the unit had a text that was withheld."""
+    attempt, run, times = _withhold(tx, member, job["unit_id"], attempt, run)
+    tx.execute(
+        "insert into codecalc.attempts (id, job_id, member_id, claim_number, try_number, route, model, file_path, "
+        "git_commit, code_hash, tokens, cost_usd) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        attempt.id, job["id"], member_id, claim_number, try_number, attempt.route, attempt.model, attempt.file_path,
+        attempt.git_commit, attempt.code_hash, attempt.tokens, attempt.cost_usd)
+    _save_run(tx, attempt.id, member_id, run)
+    return times
+
+
+def _save_run(tx: Tx, attempt_id: UUID, member_id: UUID, run: Run) -> None:
+    # Guests may read `runs`, and a full run may have failed on a hidden case.
+    detail, full = run.first_mismatch, run.scope == "full"
+    tx.execute(
+        "insert into codecalc.runs (id, attempt_id, member_id, scope, verdict, system, language_version, "
+        "codecalc_version, source_hash, case_set_hash, float_rule, rules_version, cases_total, cases_matched, "
+        "cases_mismatched, output_cut, trap_caught, first_mismatch, finished_at) "
+        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)",
+        run.id, attempt_id, member_id, run.scope, run.verdict, run.system, run.language_version,
+        run.codecalc_version, run.source_hash, run.case_set_hash, to_json(run.float_rule), run.rules_version,
+        run.cases_total, run.cases_matched, run.cases_mismatched, run.output_cut, run.trap_caught,
+        None if detail is None or full else to_json(detail), run.finished_at)
+    if full and detail is not None:
+        record.put_full_mismatch(tx, run.id, detail)

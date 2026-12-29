@@ -530,6 +530,15 @@ jobs:
       # make an outbound request at all, so it cannot flake on connectivity.
       - name: offline guarantee (no network calls anywhere)
         run: uv run --no-sync --no-build python tests/test_offline.py
+      # On every OS, because each one keeps a key file from other users in its own
+      # way: Windows by an access list that is read back, the others by modes.
+      # Needs no database.
+      - name: project keys (which key may be where, and who can read the file)
+        run: uv run --no-sync --no-build python tests/test_project_keys.py
+      - name: project secrets (no key in a text, a log or an error)
+        run: uv run --no-sync --no-build python tests/test_project_secret.py
+      - name: a default install opens no socket
+        run: uv run --no-sync --no-build python tests/test_default_no_sockets.py
       # Pure Python and no toolchain needed, so it belongs on the matrix rather
       # than in the sandbox job.
       - name: absent-input regressions
@@ -775,6 +784,14 @@ jobs:
         env:
           CODECALC_REQUIRE_NATIVE: '1'
         run: uv run --no-sync --no-build python tests/test_function_check_languages.py
+      # What a shared project records about an original, in the same languages.
+      # Needs no database.
+      - name: recorded answers come from the inputs (Python, Node, Go, Rust, Elixir)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          CODECALC_REQUIRE_NATIVE: '1'
+        run: uv run --no-sync --no-build python tests/test_project_recording_truth.py
       # The MCP surface is how every consumer reaches this code. A tool that raises on import, or a
       # schema the SDK rejects, is invisible to every test above — they all call the functions
       # directly. This spawns the real server over stdio and round-trips it.
@@ -1010,3 +1027,71 @@ jobs:
             echo "::error::only $passed security assertions ran (expected >= 13). Assertions were removed or the suite aborted early."
             exit 1
           fi
+
+  projects:
+    # Shared projects against a real Postgres, directly and through PgBouncer in
+    # transaction mode, which is how hosted Postgres is usually reached.
+    #
+    # NOT a service container. tests/_project_db.py starts its own server from
+    # the packages below, because the suites stop and restart it, ask it for TLS
+    # and leave prepared transactions in it. Against a server they do not own
+    # they skip those parts, and this job allows no skip.
+    name: shared projects (Postgres + PgBouncer)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: ${{ github.workspace }}
+      # A missing server is a failure and not a skip.
+      CODECALC_TEST_POSTGRES: required
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.17'
+          python-version: '3.12'
+      - name: install (locked)
+        run: uv sync --locked --no-build --no-install-project --all-extras
+      # The runner image's own archive, signed by the distribution. faketime is
+      # for workers whose clock is wrong.
+      - name: Postgres, PgBouncer and faketime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql pgbouncer faketime
+      - name: floor — both a direct and a pooled connection reach a server
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync --no-build python - <<'PY'
+          import sys
+          sys.path.insert(0, "tests")
+          from _project_db import new_database, query, require_postgres
+          require_postgres(pooler=True)
+          for pooled in (False, True):
+              print("pooled" if pooled else "direct", query(new_database(pooled=pooled), "select version()")[0][0])
+          PY
+      # Each suite has to say itself that it ran: no part skipped but for a
+      # language that the runner does not carry, and not an empty pass.
+      - name: project suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          for suite in \
+            tests/test_project_database.py \
+            tests/test_project_record.py \
+            tests/test_project_guests.py \
+            tests/test_project_claims.py \
+            tests/test_project_recording.py \
+            tests/test_project_outbox.py \
+            tests/test_project_notes.py
+          do
+            echo "=== $suite ==="
+            uv run --no-sync --no-build python "$suite" | tee "$RUNNER_TEMP/suite.log"
+            if grep '^SKIP' "$RUNNER_TEMP/suite.log" | grep -vE '^SKIP (node|go|rust|elixir):'; then
+              echo "::error::$suite left something out"
+              exit 1
+            fi
+            passed=$(grep -c '^PASS' "$RUNNER_TEMP/suite.log" || true)
+            [ "$passed" -ge 50 ] || { echo "::error::$suite made only $passed checks"; exit 1; }
+          done

@@ -886,6 +886,18 @@ verdict("a result missing from such output is not a stopped program", r, ["incon
 verdict(
     "...a wrong answer there is still a mismatch", verify_function(PY, js("return a - b"), [[1.0, 2.0]]), ["mismatch"]
 )
+asked = []
+
+
+def limited(language, code, **kwargs):
+    asked.append(kwargs["no_net"])
+    return {**real_execute(language, code, **kwargs), "unenforced": ["no_net: reason"]}
+
+
+fc.executor.execute = limited
+sides = [fc._run_side(fc._checked(PY), {0: ["1.0", "2.0"]}, 15, *asks)[0][0] for asks in ((), (True,))]
+check("a run without a network is asked for only when wanted", asked == [False, True], str(asked))
+check("...and a result says which limits did not hold", sides[1].unenforced == ("no_net: reason",), str(sides))
 fc.executor.execute = real_execute
 
 check("encoded results decode", decode(verify_function(PY, JS, CASES)["cases"][0]["target"]) == 0.1 + 0.2)
