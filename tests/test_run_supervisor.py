@@ -993,6 +993,11 @@ def test_a_record_stays_readable_at_any_umask() -> None:
         mode = (Path(tmp) / "owner").stat().st_mode & 0o777
         check("... and so is its owner's lock file", lock is not None and mode == 0o600)
         run_supervisor._close_lock(lock)
+        (Path(tmp) / "owner").chmod(0o660)
+        lock = run_supervisor._lock_file(Path(tmp) / "owner", os.O_CREAT)
+        mode = (Path(tmp) / "owner").stat().st_mode & 0o777
+        check("a lock file that is there keeps its mode", lock is not None and mode == 0o660)
+        run_supervisor._close_lock(lock)
 
 
 def test_records_and_their_folders_belong_to_the_user_alone() -> None:
