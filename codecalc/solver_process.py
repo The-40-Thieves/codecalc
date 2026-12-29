@@ -209,7 +209,8 @@ def _start(seconds: float) -> tuple[subprocess.Popen, int | None]:
     job = None
     try:
         job = guarded._create_windows_job(0)
-        guarded._assign_windows_job(job, proc)
+        if not guarded._assign_windows_job(job, proc) and os.name == "nt":
+            raise OSError("Windows refused")  # these two report failure by their return value
     except Exception as exc:
         _stop(proc, job)
         _close((proc.stdin, proc.stdout, proc.stderr))

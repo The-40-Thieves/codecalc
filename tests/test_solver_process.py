@@ -248,6 +248,7 @@ def check_failed_start() -> None:
     logic.z3_check(GOOD)
     before = _descriptors()
     real_start, real_job = threading.Thread.start, guarded._create_windows_job
+    real_assign = guarded._assign_windows_job
 
     def no_job(*_args):
         raise AttributeError("no job objects here")
@@ -271,8 +272,17 @@ def check_failed_start() -> None:
         r = logic.z3_check(GOOD)
         check("no job object: a coded error", r.get("code") == "worker_failure" and "did not run" in r["error"],
               f"-> {r}")
+        for what, create, assign in (("made", lambda _mb: None, real_assign), ("joined", real_job, lambda *_: False)):
+            guarded._create_windows_job, guarded._assign_windows_job = create, assign
+            r = logic.z3_check(GOOD)
+            if os.name == "nt":
+                check(f"a job object that cannot be {what}: a coded error", r.get("code") == "worker_failure"
+                      and "did not run" in r["error"], f"-> {r}")
+            else:
+                check(f"a job object that cannot be {what} matters on Windows only", r.get("ok") is True, f"-> {r}")
     finally:
         threading.Thread.start, guarded._create_windows_job = real_start, real_job
+        guarded._assign_windows_job = real_assign
     check("a failed start leaves no process and no open descriptor",
           not solver_process._LIVE and _descriptors() == before, f"-> {before} {_descriptors()}")
 
