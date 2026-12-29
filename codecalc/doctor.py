@@ -18,7 +18,8 @@ Doctor is asked to distinguish `supported`, `installed`, `available` and
 
     supported   codecalc knows this language; nothing for it resolves here
     installed   its command resolves on the sandbox PATH and is executable
-    unhealthy   its command resolves and is NOT executable, or was run and failed
+    unhealthy   its command is there and cannot run: not executable, a link
+                that cannot be followed, or run and failed
     available   it was actually RUN here and answered
 
 `available` is the only one that requires executing the runtime, and there are
@@ -104,6 +105,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -175,14 +177,48 @@ def primary_command(entry: dict, name: str | None = None) -> str:
     return cmd
 
 
-def _runtime_status(cmd: str) -> tuple[str, str | None]:
-    """`(status, resolved_path)` from resolution alone — no execution."""
+#: How the `detail` of a PATH entry that cannot be followed starts. The
+#: remedies pick those rows out by it, to name each one with its reason.
+_UNFOLLOWABLE = "cannot follow the link"
+
+
+def _passed_over(candidate: Path) -> tuple[bool, str | None]:
+    """`(broken, detail)` for a PATH entry `shutil.which()` did not return.
+
+    lstat first, then stat, and never `Path.is_file()`: that raised on a link
+    into a folder this user cannot read (Bun under root's home, linked into
+    /usr/local/bin) and took the whole report down, and from Python 3.14 it
+    answers False there instead, which reads as "not installed" (THE-2135).
+
+    A link whose target is gone is not broken but absent, as it is to a shell:
+    an uninstalled runtime must not turn doctor's exit code to 1.
+
+    An entry that cannot be lstat'ed is not evidence of anything: it is absent,
+    or its PATH folder cannot be searched, and calling that broken would mark
+    every language unhealthy for one unsearchable folder.
+    """
+    try:
+        candidate.lstat()
+    except OSError:
+        return False, None
+    try:
+        mode = candidate.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False, None
+    except OSError as exc:
+        # Permission denied or a link loop.
+        return True, f"{_UNFOLLOWABLE} {candidate}: {exc.strerror}"
+    return stat.S_ISREG(mode), None
+
+
+def _runtime_status(cmd: str) -> tuple[str, str | None, str | None]:
+    """`(status, resolved_path, detail)` from resolution alone — no execution."""
     if not cmd:
-        return "supported", None
+        return "supported", None, None
     runtime_path = registry.runtime_path()
     path = shutil.which(cmd, path=runtime_path)
     if path is not None:
-        return "installed", path
+        return "installed", path, None
 
     # `shutil.which` already filters by the execute bit, so a present-but-not-
     # executable command comes back as None and would report `supported` —
@@ -202,9 +238,10 @@ def _runtime_status(cmd: str) -> tuple[str, str | None]:
         if not directory:
             continue
         candidate = Path(directory) / cmd
-        if candidate.is_file():
-            return "unhealthy", str(candidate)
-    return "supported", None
+        broken, detail = _passed_over(candidate)
+        if broken:
+            return "unhealthy", str(candidate), detail
+    return "supported", None, None
 
 
 def _windows_isolation() -> dict:
@@ -456,7 +493,7 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
                           "a project; unsupported on Windows",
             })
             continue
-        status, path = _runtime_status(cmd)
+        status, path, path_detail = _runtime_status(cmd)
         # A wrapped plan needs its shell AS WELL as its tool. The tool
         # resolving while bash is absent (minimal containers) is still a plan
         # that cannot run, and `installed` would overstate it.
@@ -492,6 +529,8 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
             else (None, None, False, False, None))
         row = {"name": name, "command": cmd, "status": status, "path": path,
                "tier": tier, "version": version}
+        if path_detail:
+            row["detail"] = path_detail
         if probe_error and _BUDGET_TAG in probe_error:
             budget_skipped += 1
         if missing_secondary:
@@ -1105,8 +1144,14 @@ def _runtime_remedies(runtimes: list) -> list[str]:
         if r["status"] == "installed" and r.get("probe_error"):
             out.append(f"{r['name']}: version probe failed; the runtime may "
                        f"still work ({r['probe_error'][:100]})")
+    unfollowable = [r for r in runtimes
+                    if r["status"] == "unhealthy"
+                    and (r.get("detail") or "").startswith(_UNFOLLOWABLE)]
+    for r in unfollowable:
+        out.append(f"{r['name']}: {r['detail']}")
+    named = probed_broken_names | {r["name"] for r in unfollowable}
     unhealthy = [r["name"] for r in runtimes
-                 if r["status"] == "unhealthy" and r["name"] not in probed_broken_names]
+                 if r["status"] == "unhealthy" and r["name"] not in named]
     if unhealthy:
         out.append(f"resolved but not runnable: {', '.join(unhealthy)} — "
                    f"check the file mode and the runtime PATH")

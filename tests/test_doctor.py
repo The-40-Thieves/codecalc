@@ -114,7 +114,7 @@ _probe = executor.probe()
 _mismatch = []
 for row in doctor.report()["runtimes"]:
     name = row["name"]
-    resolves = row["status"] != "supported"
+    resolves = row["status"] == "installed"  # `unhealthy` is not runnable
     if resolves != bool(_probe.get(name, True)):
         _mismatch.append((name, row["status"], _probe.get(name)))
 check("doctor and executor.probe agree on what resolves",
@@ -194,6 +194,108 @@ else:
           broken["healthy"] is False,
           "-> python3 is `tested`; an uninstalled BEST_EFFORT runtime must "
           "not do this, only a resolved-and-broken TESTED one")
+
+
+# ── A RUNTIME THAT CANNOT EVEN BE LOOKED AT (THE-2135) ─────────────────────
+# Bun installed under root's home and linked into /usr/local/bin: the link is
+# listable, following it is not. `Path.is_file()` raised there before Python
+# 3.14 and answered False from 3.14, so doctor crashed or said "missing".
+def _report_on(path_value: str) -> tuple[dict, str]:
+    registry.runtime_path = lambda: path_value
+    try:
+        return doctor.report(), ""
+    except OSError as exc:
+        return {"runtimes": [], "remedies": []}, f"{type(exc).__name__}: {exc}"
+    finally:
+        registry.runtime_path = _saved_path
+
+
+def _py_row(rep: dict) -> dict:
+    return next((r for r in rep["runtimes"] if r["name"] == "python3"), {})
+
+
+def _check_unfollowable(label: str, directory: pathlib.Path) -> None:
+    rep, crash = _report_on(str(directory))
+    row = _py_row(rep)
+    check(f"{label}: the report still comes back", not crash, f"-> {crash}")
+    check(f"{label}: that runtime is `unhealthy`",
+          row.get("status") == "unhealthy", f"-> {row.get('status')}")
+    check(f"{label}: ...and its row says why",
+          "cannot follow the link" in row.get("detail", ""),
+          f"-> {row.get('detail')}")
+    check(f"{label}: ...and it gets its own remedy line",
+          any(r.startswith("python3: cannot follow the link")
+              for r in rep["remedies"]), f"-> {rep['remedies'][-3:]}")
+    check(f"{label}: ...and the report validates",
+          bool(rep["runtimes"]) and not errors_for(rep))
+
+
+if os.name == "nt":
+    print("SKIP unfollowable runtime links — needs POSIX symlinks and modes")
+else:
+    _links = pathlib.Path(_d) / "links"
+    (_links / "a-file").parent.mkdir(parents=True)
+    (_links / "a-file").write_text("", encoding="utf-8")
+    for _name, _target in (("dangling", "/nonexistent/python3"),
+                           ("through-a-file", str(_links / "a-file" / "python3")),
+                           ("loop", "python3")):
+        (_links / _name).mkdir()
+        (_links / _name / "python3").symlink_to(_target)
+    _check_unfollowable("a link loop", _links / "loop")
+
+    # A link whose target is gone is an uninstalled runtime, as in a shell:
+    # it must not turn the exit code to 1.
+    for _name in ("dangling", "through-a-file"):
+        _rep, _crash = _report_on(str(_links / _name))
+        check(f"{_name}: a link whose target is gone reads `supported`",
+              _py_row(_rep).get("status") == "supported",
+              f"-> {_crash or _py_row(_rep).get('status')}")
+        check(f"{_name}: ...and the install stays healthy",
+              _rep.get("healthy") is True, f"-> {_rep.get('healthy')}")
+
+    # A working runtime later on PATH still wins over a broken link before it.
+    _good = _links / "good"
+    _good.mkdir()
+    (_good / "python3").symlink_to(sys.executable)
+    _rep, _ = _report_on(os.pathsep.join([str(_links / "loop"), str(_good)]))
+    check("a broken link does not hide a working runtime later on PATH",
+          _py_row(_rep).get("status") == "installed",
+          f"-> {_py_row(_rep).get('status')}")
+
+    _locked = _links / "locked"
+    _locked.mkdir()
+    (_locked / "python3").symlink_to(sys.executable)
+    (_links / "denied").mkdir()
+    (_links / "denied" / "python3").symlink_to(_locked / "python3")
+    _locked.chmod(0o000)
+    try:
+        if os.access(_locked, os.X_OK):
+            print("SKIP unreadable runtime — this user (root) reads everything")
+        else:
+            _check_unfollowable("a link into an unreadable folder", _links / "denied")
+
+            # A PATH folder this user cannot search says nothing about what is
+            # in it, so nothing there is "installed but broken".
+            _rep, _crash = _report_on(str(_locked))
+            check("an unsearchable PATH folder does not crash doctor",
+                  not _crash, f"-> {_crash}")
+            check("...and marks no runtime unhealthy",
+                  _rep.get("runtime_summary", {}).get("unhealthy") == 0,
+                  f"-> {_rep.get('runtime_summary')}")
+
+            _proc = subprocess.run(
+                [sys.executable, "-m", "codecalc", "doctor"],
+                capture_output=True, text=True, timeout=120, cwd=str(REPO_ROOT),
+                env={**os.environ, "PYTHONPATH": str(REPO_ROOT),
+                     "CODECALC_RUNTIME_PATH": str(_links / "denied")},
+            )
+            check("the CLI prints the rest of the report, not a traceback",
+                  "Traceback" not in _proc.stderr and "workspace" in _proc.stdout,
+                  f"-> {_proc.stderr[-200:]}")
+            check("...with a line of its own for the unreadable runtime",
+                  "- python3: cannot follow the link" in _proc.stdout)
+    finally:
+        _locked.chmod(0o755)
 
 
 import shutil as _shutil_fixtures

@@ -654,8 +654,12 @@ check("a resolution-based report never claims `available`",
 # doctor and list_languages are two views of one measurement. They disagreed
 # before only because they used different words for it.
 _doc = {r["name"]: r for r in doctor.report()["runtimes"]}
+# One difference is by design: list_languages only asks whether the command
+# resolves, so a runtime doctor finds present but not runnable is `supported`
+# (and `available: false`) there.
 _mismatch = [n for n, r in _doc.items()
-             if n in _langs and _langs[n]["status"] != r["status"]]
+             if n in _langs and _langs[n]["status"] != r["status"]
+             and (r["status"], _langs[n]["status"]) != ("unhealthy", "supported")]
 check("doctor and list_languages agree on every runtime's status",
       not _mismatch, f"-> {_mismatch[:5]}")
 
