@@ -205,6 +205,10 @@ _MESSAGE_HINTS = (
     ("negative", VALIDATION),
     (">=", VALIDATION),
     ("unknown", VALIDATION),
+    # SymPy's NotImplementedError for an equation it has no method for. The
+    # request is one to rephrase, not a defect here.
+    ("when the argument is not real", VALIDATION),
+    ("no algorithms are implemented", VALIDATION),
 )
 
 

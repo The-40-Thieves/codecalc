@@ -2715,6 +2715,22 @@ def reject_unsafe(expression: str) -> str | None:
     return result[1] if result else None
 
 
+def _folding_global_dict() -> dict:
+    """`safe_global_dict()` for the scan of the REAL functions, except that
+    those which can turn a number into a large number do so at once.
+
+    SymPy's `evaluate=False` holds these back, unlike `ceiling` or `Max`, so
+    a power of one reached the scan with a base or exponent it could not size.
+    Their arguments have already passed the first scan.
+    """
+    g = safe_global_dict()
+    for name in ("Abs", "re", "im", "conjugate", "log", "ln"):
+        def fold(*args, _real=g[name], evaluate=None):
+            return _real(*args)
+        g[name] = fold
+    return g
+
+
 def safe_global_dict() -> dict:
     """A `global_dict` for parse_expr with the builtins left out.
 
@@ -3463,10 +3479,11 @@ def _expression_touches_table_or_unprotected_operator(expression: str) -> bool:
 #                                 asks for an x that only occurs inside `xy`
 #   x3y (as in 2x3y)              refused: a name or a product, no way to tell
 #   abs(x), log10(x), ...         the SymPy function of that meaning, below
-#   x(x+1)                        a product, because x is also used on its own
-#                                 (or asked for); said in `note`
-#   foo(x), 1/x(x+1)              refused: a call of a function nobody defined,
+#   n(n+1), P(1+r), rate(rate+1)  a product, said in `note`: one letter before
+#                                 one argument, or a name also used on its own
+#   f(x), foo(x), 1/x(x+1)        refused: a call of a function nobody defined,
 #                                 or a product missing its `*`; the caller knows
+#   diff(ax, x)                   refused: x only occurs inside `ax`
 #   sin x, sin 2x, sin^2 x        the function of just that, when nothing after
 #                                 it could belong inside: `sin x cos x`,
 #                                 `sin x*y` and `sin x**2` are refused. SymPy
@@ -3501,6 +3518,31 @@ _FUNCTION_HINTS = {
 #: `x3y`, which is what is left of `2x3y` once the tokenizer has taken the 2:
 #: as one name it would hide a product, so it is refused.
 _LETTER_DIGIT_LETTER = re.compile(r"[^\W\d_](?:[0-9]+[^\W\d_])+[0-9]*")
+
+#: The same with longer runs, `x3yz` in `2x3yz`. Without the number touching it
+#: in front, such a name (`utf8x`, `mp3player`) is only a name.
+_LETTERS_DIGITS_LETTERS = re.compile(r"[^\W\d_]+(?:[0-9]+[^\W\d_]+)+[0-9]*")
+
+#: `at_1`: one name, or a*t_1?
+_LETTERS_WITH_INDEX = re.compile(r"[^\W\d_]{2,}_[0-9]+")
+
+#: Single letters that conventionally name functions. Any other single letter
+#: before one argument is a factor: `P(1+r)`, `n(n+1)`.
+_FUNCTION_LETTERS = frozenset("fghFGH")
+
+#: Functions that take a variable after their expression, and how many
+#: expressions come first. `diff(ax, x)` is 0 when `ax` is one name.
+_VARIABLE_AFTER = {
+    **dict.fromkeys((
+        "diff", "Derivative", "integrate", "Integral", "limit", "Limit", "series", "fps",
+        "summation", "Sum", "product", "Product", "residue", "solve", "solveset", "nsolve",
+        "roots", "degree", "LC", "LM", "LT", "Poly", "poly", "collect", "apart", "factor",
+        "discriminant", "minimum", "maximum", "stationary_points", "singularities",
+        "periodicity", "is_increasing", "is_decreasing", "is_monotonic", "idiff",
+        "laplace_transform", "inverse_laplace_transform", "fourier_transform",
+        "inverse_fourier_transform", "mellin_transform", "fourier_series"), 1),
+    **dict.fromkeys(("resultant", "div", "quo", "rem", "pdiv", "pquo", "prem"), 2),
+}
 
 
 #: What binds as tightly as `*` or tighter: `1/x(x+1)` and `2**x(x+1)` do not
@@ -3622,6 +3664,67 @@ def _bare_function_edits(tokens: list[_Token], i: int,
     return [(name.end, first.start, "("), (last.end, last.end, ")" + power)]
 
 
+def _spelled_from(name: str, pieces: set) -> list[str] | None:
+    """`name` as two or more of `pieces` in a row, or None: `ax_1` from a and x_1."""
+    ways: list = [[]] + [None] * len(name)
+    for end in range(1, len(name) + 1):
+        for start in range(end):
+            if ways[start] is not None and name[start:end] in pieces and end - start < len(name):
+                ways[end] = [*ways[start], name[start:end]]
+                break
+    return ways[-1]
+
+
+def _lost_variable(var: str, names: list[str]) -> str | None:
+    """Reason not to use `var` as the variable of an expression with these
+    names: it is not among them, but one of them contains it."""
+    if var in names:
+        return None
+    for name in names:
+        if var and var in name:
+            return (f"'{var}' does not appear on its own, only inside '{name}', which is read "
+                    f"as one name: write the product with * if that was meant, or ask for '{name}'")
+    return None
+
+
+def _calculus_violation(tokens: list[_Token], i: int, namespace: dict) -> str | None:
+    """`_lost_variable` for the call at `i` of a function in `_VARIABLE_AFTER`."""
+    end = _arguments_of(tokens, i + 1)[1]
+    arguments: list[list[_Token]] = [[]]
+    depth = 0
+    for tok in tokens[i + 2:end]:
+        depth += (tok.text == "(") - (tok.text == ")")
+        if tok.text == "," and depth == 0:
+            arguments.append([])
+        else:
+            arguments[-1].append(tok)
+    first = _VARIABLE_AFTER[tokens[i].text]
+    names = [t.text for arg in arguments[:first] for t in arg
+             if t.kind == tokenize.NAME and not _is_word(t.text)
+             and not _is_sympy_name(t.text, namespace)]
+    for arg in arguments[first:]:
+        if len(arg) > 1 and arg[0].text == "(":
+            # (x, 0, 1) is one variable and its bounds; solve's (x, y) is two.
+            several = tokens[i].text in ("solve", "solveset", "nsolve")
+            asked = arg[1:-1] if several else arg[1:2]
+        else:
+            asked = arg if len(arg) == 1 else []
+        for tok in asked:
+            if tok.kind == tokenize.NAME and not _is_sympy_name(tok.text, namespace):
+                lost = _lost_variable(tok.text, names)
+                if lost:
+                    return lost
+    return None
+
+
+def _unsupported_character(name: str) -> str:
+    """Reason for a token that Python's tokenizer passes on but no name has."""
+    bad = next((c for c in name if not ("a" + c).isidentifier()), name)
+    if unicodedata.normalize("NFKC", bad).isdigit():
+        return f"'{name}' is not a name; write a power as x**2"
+    return f"the character '{bad}' is not supported; use + - * / ** ( ) and names"
+
+
 def _is_word(name: str) -> bool:
     """True, and, or, not: syntax, not names."""
     return name in ("True", "False", "None") or keyword.iskeyword(name)
@@ -3639,6 +3742,8 @@ def _is_sympy_name(name: str, namespace: dict) -> bool:
 
 
 def _is_greek(name: str) -> bool:
+    if name != name.lower():
+        return False  # MU is a name, not the letter; the lookup ignores case
     try:
         return bool(unicodedata.lookup("GREEK SMALL LETTER " + name))
     except KeyError:
@@ -3659,26 +3764,41 @@ def _make_explicit(expression: str, local_dict: dict | None,
         if not name.isidentifier():
             # Python 3.12's tokenizer hands `x²` over as one NAME. It is no
             # name, and as a symbol it would hide the power the caller wrote.
-            return expression, f"'{name}' is not a name; write a power as x**2"
-        if _LETTER_DIGIT_LETTER.fullmatch(name) and name not in namespace:
+            return expression, _unsupported_character(name)
+        after_number = i and tokens[i - 1].kind == tokenize.NUMBER and tokens[i - 1].end == tok.start
+        if name not in namespace and (_LETTER_DIGIT_LETTER.fullmatch(name) or (
+                after_number and _LETTERS_DIGITS_LETTERS.fullmatch(name))):
             return expression, (
                 f"'{name}' could be a name or a product: write "
                 f"{'*'.join(re.findall('[0-9]+|[^0-9]', name))} for the product, or rename it")
         called = after.text == "("
         applied = after.kind == tokenize.NUMBER or (
             after.kind == tokenize.NAME and not _is_word(after.text))
+        if after.text in ("**", "^"):
+            # abs**2(x), log10^2 x: the function squared. min**2 is a variable.
+            beyond = i + 3
+            if tokens[i + 2].text == "(":
+                beyond = _arguments_of(tokens, i + 2)[1] + 1
+            applied = beyond < len(tokens) and (
+                tokens[beyond].text == "(" or tokens[beyond].kind == tokenize.NUMBER
+                or (tokens[beyond].kind == tokenize.NAME and not _is_word(tokens[beyond].text)))
         if name in _FUNCTION_HINTS and (called or applied):
             return expression, _FUNCTION_HINTS[name]
         if name in _FUNCTION_ALIASES or name in _LOG_BASES:
             if applied:
                 return expression, (
-                    f"'{name}' needs parentheses around its argument: {name}(...)")
+                    f"'{name}' needs parentheses around its argument: {name}(...)"
+                    + (", or (" + name + "(...))**2" if after.text in ("**", "^") else ""))
         elif _is_sympy_name(name, namespace):
             if _is_greek(name) and callable(namespace[name]) and not called:
                 return expression, (
                     f"'{name}' is a SymPy function here, not a variable: call it as "
                     f"{name}(...), or rename the variable, for example {name}_1")
             if called:
+                if name in _VARIABLE_AFTER:
+                    lost = _calculus_violation(tokens, i, namespace)
+                    if lost:
+                        return expression, lost
                 if (name == "N" and alone & {"n", "N"}
                         and _arguments_of(tokens, i + 1)[0] == 1):
                     return expression, (
@@ -3697,9 +3817,13 @@ def _make_explicit(expression: str, local_dict: dict | None,
                         f"here: write {name}(...) around exactly what it applies to")
                 edits += written_out
         elif called:
-            # After / or ** a product is still two readings: 1/x(x+1).
-            if (name in alone and _arguments_of(tokens, i + 1)[0] == 1
-                    and not (i and tokens[i - 1].text in _TIGHT_OPERATORS)):
+            # Touching after / or ** there are still two readings: 1/x(x+1),
+            # p^k(1-p). A space, as in p^k (1-p), settles it.
+            factor = name in alone or (
+                len(name) == 1 and name.isascii() and name not in _FUNCTION_LETTERS)
+            if (factor and _arguments_of(tokens, i + 1)[0] == 1
+                    and not (i and tokens[i - 1].text in _TIGHT_OPERATORS
+                             and after.start == tok.end)):
                 edits.append((tok.end, tok.end, "*"))
                 continue
             return expression, (
@@ -3723,40 +3847,41 @@ def read_names(parts: list[str], variables: list[str] | tuple = ()) -> tuple[str
     `xy` compared with `x*y` is a product that lost its `*`.
     """
     namespace = safe_global_dict()
-    used, unknown, products = set(variables), [], []
+    alone, unknown, products = set(variables), [], []
     for part in parts:
         for name, after in _names_in(part):
             if _is_word(name) or (after == "(" and (name in _FUNCTION_ALIASES
                                                     or name in _LOG_BASES)):
                 continue
-            used.add(name)
+            if after != "(" and not callable(namespace.get(name)):
+                alone.add(name)
             if not _is_sympy_name(name, namespace) and name not in unknown:
                 unknown.append(name)
             if after == "(" and not _is_sympy_name(name, namespace) and name not in products:
                 products.append(name)
-    # An underscore or a Greek letter's name was never split, and no one means
-    # a product by it.
-    whole = [n for n in unknown if len(n) > 1 and "_" not in n and not _is_greek(n)]
-    for name in whole:
-        if name.isalpha() and set(name) <= used:
-            return None, (f"'{name}' is read as one name, but {', '.join(sorted(set(name)))} "
-                          f"also appear on their own: write {'*'.join(name)} for the product, "
+    for name in unknown:
+        pieces = _spelled_from(name, alone)
+        if pieces:
+            return None, (f"'{name}' is read as one name, but {', '.join(dict.fromkeys(pieces))} "
+                          f"also appear on their own: write {'*'.join(pieces)} for the product, "
                           "or rename it")
     for var in variables:
         if _is_sympy_name(var, namespace):
             return None, (f"cannot use '{var}' as the variable: SymPy already defines it; "
                           f"rename it in the expression too, for example {var}_1")
-        if len(var) == 1 and var not in unknown:
-            for name in whole:
-                if var in name:
-                    return None, (f"'{var}' does not appear on its own: '{name}' is read as one "
-                                  f"name; write {'*'.join(name)} if a product was meant")
+        lost = _lost_variable(var, unknown)
+        if lost:
+            return None, lost
+    # A Greek letter's name is never a product. A name with an underscore was
+    # never split; only `at_1` still looks like a*t_1.
+    whole = [n for n in unknown if len(n) > 1 and not _is_greek(n)
+             and ("_" not in n or _LETTERS_WITH_INDEX.fullmatch(n))]
     notes = []
     if whole:
         notes.append("read as one name each, not as a product of letters: "
                      f"{', '.join(whole)} (write x*y for a product)")
     if products:
-        notes.append("read as a product, because the name is also used on its own: "
+        notes.append("read as a product, not as a function call: "
                      + ", ".join(f"{n}(...) as {n}*(...)" for n in products))
     return "; ".join(notes) or None, None
 
@@ -3767,11 +3892,13 @@ def _rename_functions(tokens: list, local_dict: dict, global_dict: dict) -> list
     Only a CALL is renamed, so `min*60` keeps a variable called min.
     """
     result: list = []
+    breaks = (tokenize.NL, tokenize.COMMENT)
     open_parens: list = []  # per open "(": the base to append, or None
     base = None
     for i, (kind, text) in enumerate(tokens):
         if (kind == tokenize.NAME and text not in local_dict
-                and tokens[i + 1:i + 2] == [(tokenize.OP, "(")]):
+                and next((t for t in tokens[i + 1:] if t[0] not in breaks), None)
+                == (tokenize.OP, "(")):
             base = _LOG_BASES.get(text)
             text = "log" if base else _FUNCTION_ALIASES.get(text, text)
         elif (kind, text) == (tokenize.OP, "("):
@@ -4060,7 +4187,7 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
     real_exc: Exception | None = None
     try:
         shape = parse_expr(expression, transformations=math_transforms(),
-                           local_dict=local_dict, global_dict=safe_global_dict(),
+                           local_dict=local_dict, global_dict=_folding_global_dict(),
                            evaluate=False)
     except Exception as exc:
         # Saved to a plain variable, not the `except ... as exc` binding

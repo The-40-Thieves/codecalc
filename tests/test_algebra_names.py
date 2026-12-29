@@ -15,7 +15,8 @@ The reading asserted here, for every tool that parses through
     `y`), or asks for a variable that only occurs inside a longer name, the
     call is refused instead of answered;
   * a call of an unknown function is refused, unless the request also uses the
-    name on its own: `x(x+1)` is `x*(x+1)`, and `note` says so.
+    name on its own, or the name is one letter other than f, g, h, F, G, H
+    before one argument: `x(x+1)` is `x*(x+1)`, and `note` says so.
 
 Standalone runner (check()/FAILS/sys.exit), no pytest.
 """
@@ -23,6 +24,7 @@ Standalone runner (check()/FAILS/sys.exit), no pytest.
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -180,6 +182,54 @@ for expr, want in (("N(pi)", "3.14159265358979"), ("N(pi, 20)", "3.1415926535897
     r = ev(expr)
     check(f"{expr} still evaluates", r.get("ok") is True and r["expression"] == want, f"-> {r}")
 
+# ═══ one letter before one argument is a product, except f g h F G H ═══════
+for expr, want in (("n(n+1)/2", "n**2/2 + n/2"), ("P(1+r)^2", "P*r**2 + 2*P*r + P"),
+                   ("p(1-p)", "-p**2 + p"), ("k(x-1)", "k*x - k"), ("2m(v+1)", "2*m*v + 2*m"),
+                   ("p^2 (1-p)", "-p**3 + p**2"), ("f(x) + f", "f*x + f")):
+    r = ev(expr)
+    check(f"{expr} is a product and says so", r.get("expanded") == want
+          and ("*(...)" in r.get("note", "")) is ("^2 (" not in expr), f"-> {r}")
+r = server.algebraic_equiv("p^k (1-p)^(n-k)", "p**k*(1-p)**(n-k)")
+check("a space after an exponent ends it: p^k (1-p)^(n-k)", r.get("identical") is True, f"-> {r}")
+
+# ═══ a variable that only occurs inside a longer name ═════════════════════
+for expr, name in (("diff(ax^2+bx+c, x)", "'ax'"), ("integrate(ax^2, (x, 0, 1))", "'ax'"),
+                   ("integrate(ax, x)", "'ax'"), ("limit(ax, x, 0)", "'ax'"),
+                   ("series(ax, x, 0, 3)", "'ax'"), ("solve(ax+b, x)", "'ax'"),
+                   ("solve((ax+b, y-1), (y, x))", "'ax'"), ("solveset(ax+b, x)", "'ax'"),
+                   ("summation(k2, (k, 1, 3))", "'k2'"), ("product(k2, (k, 1, 3))", "'k2'"),
+                   ("Sum(ak, (k, 1, 3))", "'ak'"), ("Derivative(ax, x)", "'ax'"),
+                   ("1 + 2*diff(sin(ax_1), x_1)", "'ax_1'"), ("degree(ax, x)", "'ax'")):
+    r = ev(expr)
+    check(f"{expr} is refused", refused(r, name), f"-> {r}")
+for expr, want in (("diff(a*x^2+b*x+c, x)", "2*a*x + b"), ("diff(rate*x, x)", "rate"),
+                   ("integrate(tax*x, (x, 0, 2))", "2*tax"), ("solve(rate*3 - 12, rate)", None),
+                   ("summation(k*c2, (k, 1, 3))", "6*c2"), ("diff(y**2, x)", "0")):
+    r = ev(expr)
+    check(f"{expr} still works", r.get("ok") is True and want in (None, r["expression"]), f"-> {r}")
+for expr, var, name in (("ax_1 = 4", "x_1", "'ax_1'"), ("v = v_0 + at_1", "t_1", "'at_1'"),
+                        ("MU = 6", "U", "'MU'"), ("alpha = 4", "a", "'alpha'"),
+                        ("rates = 4", "rate", "'rates'")):
+    for op, r in (("solve", server.symbolic(op="solve", expr=expr, var=var)),
+                  ("solve_linear", server.symbolic(op="solve_linear", system=expr, variables=var))):
+        check(f"{op} {expr} for {var} is refused", refused(r, name), f"-> {r}")
+for expr, name in (("MU + 1", "MU"), ("PI*2", "PI"), ("xI + 1", "xI"), ("at_1 + 1", "at_1")):
+    r = ev(expr)
+    check(f"{expr}: the name is disclosed", r.get("ok") is True and name in r.get("note", ""), f"-> {r}")
+r = ev("ax_1 + a + x_1")
+check("a name made of others in the request is refused", refused(r, "a*x_1"), f"-> {r}")
+
+# ═══ small ones ═══════════════════════════════════════════════════════════
+for expr in ("2×3", "x−1", "x ≤ 2", "√x"):
+    r = ev(expr)
+    check(f"{expr} is refused, and not as a power", r.get("code") == "validation"
+          and "write a power" not in r["error"], f"-> {r}")
+check("an alias before a line break is still the function",
+      ev("(log10\n(100))").get("simplified") == "2", f"-> {ev('(log10' + chr(10) + '(100))')}")
+r = server.symbolic(op="solve", expr="abs(x) = 3", var="x")
+check("an equation SymPy cannot solve is not a defect in codecalc",
+      r.get("ok") is False and r.get("code") == "validation", f"-> {r}")
+
 # ═══ every tool: disclosure, and unknown calls refused ════════════════════
 for label, r in (
     ("algebraic_equiv", server.algebraic_equiv("rate + 1", "tear + 1")),
@@ -207,7 +257,11 @@ for label, r in (
     ("matrix", server.matrix([["foo(x)"]], "det")),
 ):
     check(f"{label}: an unknown function call is refused by name", refused(r, "'foo'"), f"-> {r}")
-for expr, word in (("f(x)", "f*(...)"), ("rate (x+1)", "'rate'"), ("x(x, 1)", "'x'"),
+for expr, word in (("f(x)", "f*(...)"), ("G(x)", "'G'"), ("mu(x+1)", "'mu'"), ("π(1+r)", "'π'"),
+                   ("C(n, k)", "'C'"), ("k()", "'k'"), ("p^k(1-p)", "'k'"),
+                   ("log10^2(x)", "log10(...)"), ("abs**2(x)", "abs(...)"),
+                   ("abs**2 x", "abs(...)"), ("round^2(x)", "round"),
+                   ("2x3yz", "'x3yz'"), ("2ab3c", "'ab3c'"), ("rate (x+1)", "'rate'"), ("x(x, 1)", "'x'"),
                    ("x + x()", "'x'"), ("1/x(x+1)", "'x'"), ("2**x(x+1)", "'x'"), ("input()", "'input'"),
                    ("pow(2, 3)", "a**b"), ("log10 1000", "log10(...)"), ("abs x", "abs(...)"),
                    ("round 2.5", "round"), ("gamma*2", "'gamma'"), ("gamma t", "'gamma'"),
@@ -227,10 +281,15 @@ for alias, target in safe_expr._FUNCTION_ALIASES.items():
     check(f"alias {alias} -> {target} bypasses no per-name cap",
           target not in safe_expr._FUNCTION_ARG_CAPS
           and target not in safe_expr._EXTRA_BOUNDED_POSITIONS)
-for expr in ("abs(factorial(100000))", "log10(factorial(100000))", "min(9**9**9**9, 1)",
+for expr in ("abs(23)**3628800", "2**abs(10**9)", "2**(1 + abs(-10**9))", "abs(factorial(100000))", "log10(factorial(100000))", "min(9**9**9**9, 1)",
              "ceil(10**100000)", "abs(9**9**9)"):
+    started = time.monotonic()
     r = ev(expr)
-    check(f"{expr} still hits the ceiling", r.get("code") == "resource_exhausted", f"-> {r}")
+    took = time.monotonic() - started
+    check(f"{expr} still hits the ceiling, promptly", r.get("code") == "resource_exhausted"
+          and took < 2.0, f"-> {took:.2f}s {r}")
+for expr, want in (("2**abs(-3)", "8"), ("abs(3+4*I)", "5"), ("abs(x)**2", "Abs(x)**2")):
+    check(f"{expr} still evaluates", ev(expr).get("expression") == want, f"-> {ev(expr)}")
 for expr in ("abs(__import__)", "abs(x).real", "foo('x')"):
     r = ev(expr)
     check(f"{expr} is still a security refusal", r.get("code") == "permission_denied", f"-> {r}")
