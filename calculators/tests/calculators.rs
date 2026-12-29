@@ -277,6 +277,25 @@ fn a_table_that_fits_is_not_refused() {
 }
 
 #[test]
+fn the_text_around_a_table_counts_toward_its_limit() {
+    // The rows alone just fit in 32 MiB. The rest of the answer does not.
+    let mut names: Vec<String> = (0..15).map(|i| format!("v{i:020}")).collect();
+    names.push("w".repeat(44));
+    let out = codecalc_calculators::truth_table(&names.join(" and "));
+    assert_eq!(text(&out, "code"), "resource_exhausted");
+}
+
+#[test]
+fn a_variable_called_result_is_counted_once() {
+    let mut names: Vec<String> = (0..14).map(|i| format!("v{i:020}")).collect();
+    names.extend(["w".repeat(72), "result".into()]);
+    let out = codecalc_calculators::truth_table(&names.join(" and "));
+    assert!(out.is_ok(), "{}", text(&out, "error"));
+    let length = out.to_json().len();
+    assert!((31 << 20..=32 << 20).contains(&length), "{length}");
+}
+
+#[test]
 fn a_cap_is_not_slipped_past_with_a_line_break() {
     // Python's screen misses a call whose `(` is on the next line. Kept strict.
     for expr in ["(factorial\n(1464))", "(factorial # one\n(1464))"] {
