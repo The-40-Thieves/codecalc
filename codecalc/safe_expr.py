@@ -3467,6 +3467,12 @@ def _expression_touches_table_or_unprotected_operator(expression: str) -> bool:
 #                                 (or asked for); said in `note`
 #   foo(x), 1/x(x+1)              refused: a call of a function nobody defined,
 #                                 or a product missing its `*`; the caller knows
+#   sin x, sin 2x, sin^2 x        the function of just that, when nothing after
+#                                 it could belong inside: `sin x cos x`,
+#                                 `sin x*y` and `sin x**2` are refused. SymPy
+#                                 read all of it as the argument
+#   N(n-1)/2                      refused: N() evaluates numerically, but n
+#                                 beside it says N is a count
 #   beta, gamma, zeta             SymPy functions. They need their parentheses,
 #                                 and are refused as variables
 #   pi, E, I, oo, S, N, ...       SymPy's own meaning, as before
@@ -3547,20 +3553,73 @@ def names_alone(parts: list[str], variables: list[str] | tuple = ()) -> frozense
     return frozenset(alone)
 
 
-def _single_argument_end(tokens: list[_Token], i: int) -> int | None:
-    """Index of the ")" closing the "(" at `i`, when exactly one argument is
-    between them; None for no argument, several, or no closing parenthesis."""
-    depth = 0
+def _arguments_of(tokens: list[_Token], i: int) -> tuple[int, int]:
+    """(how many arguments the "(" at `i` holds, index of its ")"); (0, 0)
+    when nothing closes it."""
+    depth, count = 0, 1
     for j in range(i, len(tokens)):
         if tokens[j].text == "(":
             depth += 1
         elif tokens[j].text == ")":
             depth -= 1
             if depth == 0:
-                return j if j > i + 1 else None
+                return (count if j > i + 1 else 0), j
         elif tokens[j].text == "," and depth == 1:
-            return None
-    return None
+            count += 1
+    return 0, 0
+
+
+#: The functions people write without parentheses. Any other SymPy function
+#: needs them: `degree x` or `N x` is more likely a product of two names.
+_BARE_FUNCTIONS = frozenset({
+    "sin", "cos", "tan", "cot", "sec", "csc", "asin", "acos", "atan", "acot", "asec", "acsc",
+    "sinh", "cosh", "tanh", "coth", "sech", "csch", "asinh", "acosh", "atanh", "acoth",
+    "asech", "acsch", "exp", "ln", "log", "sqrt", "cbrt", "Abs",
+})
+
+#: `sqrt 2x` is sqrt(2)*x to some and sqrt(2*x) to others; `log 2x` may be base 2.
+_NO_COEFFICIENT = frozenset({"sqrt", "cbrt", "log"})
+
+#: What may follow the argument of a function without parentheses. Anything
+#: else (`*`, `/`, `**`, `!`, another name) could belong inside it.
+_ENDS_BARE_ARGUMENT = frozenset({")", ",", "+", "-", "==", "!=", "<", ">", "<=", ">=", "&", "|"})
+
+
+def _bare_function_edits(tokens: list[_Token], i: int,
+                         namespace: dict) -> list[tuple[int, int, str]] | None:
+    """The edits that write out the function at `i`, which has no "(" after
+    it: `sin 2x` as `sin(2x)`, `sin^2 x` and `sin^2(x)` as `sin(x)**2`. None
+    when it can be read in more than one way."""
+    name, j, power = tokens[i], i + 1, ""
+    if tokens[j].text in ("**", "^"):
+        exponent = tokens[j + 1]
+        if not exponent.text.isdecimal():
+            return None  # sin^-1 x: the inverse, or the reciprocal?
+        power = f"**{exponent.text} "
+        j += 2
+        if tokens[j].text == "(":
+            count, end = _arguments_of(tokens, j)
+            if not count or tokens[end + 1].text in ("**", "^", "!"):
+                return None
+            return [(name.end, tokens[j].start, ""), (tokens[end].end, tokens[end].end, power)]
+        if tokens[j].start == exponent.end:
+            return None  # sin^2x
+    first = tokens[j]
+    if first.kind == tokenize.NUMBER and tokens[j + 1].kind == tokenize.NAME:
+        if tokens[j + 1].start == first.end:
+            if name.text in _NO_COEFFICIENT:
+                return None
+            j += 1
+    elif first.kind not in (tokenize.NAME, tokenize.NUMBER):
+        return None
+    last, after = tokens[j], tokens[j + 1]
+    if last.kind == tokenize.NAME and (
+            _is_word(last.text) or callable(namespace.get(last.text))):
+        return None
+    if not (after.kind == tokenize.ENDMARKER or after.text in _ENDS_BARE_ARGUMENT
+            or _is_word(after.text)):
+        return None
+    return [(name.end, first.start, "("), (last.end, last.end, ")" + power)]
 
 
 def _is_word(name: str) -> bool:
@@ -3588,11 +3647,11 @@ def _is_greek(name: str) -> bool:
 
 def _make_explicit(expression: str, local_dict: dict | None,
                    alone: frozenset) -> tuple[str, str | None]:
-    """`(expression with implied products written out, None)`, or
-    `(expression, reason)` when a name in it has no safe reading."""
+    """`(expression with implied products and function calls written out,
+    None)`, or `(expression, reason)` when a name in it has no safe reading."""
     namespace = safe_global_dict()
     tokens = _significant_tokens(expression)
-    inserts: list[tuple[int, str]] = []
+    edits: list[tuple[int, int, str]] = []
     for i, tok in enumerate(tokens[:-1]):
         name, after = tok.text, tokens[i + 1]
         if tok.kind != tokenize.NAME or _is_word(name) or name in (local_dict or {}):
@@ -3619,21 +3678,39 @@ def _make_explicit(expression: str, local_dict: dict | None,
                 return expression, (
                     f"'{name}' is a SymPy function here, not a variable: call it as "
                     f"{name}(...), or rename the variable, for example {name}_1")
+            if called:
+                if (name == "N" and alone & {"n", "N"}
+                        and _arguments_of(tokens, i + 1)[0] == 1):
+                    return expression, (
+                        "'N' is SymPy's numeric evaluation here, not a variable: if a "
+                        "product was meant, rename it and write N_1*(...); to evaluate, "
+                        "give the digits too, as in N(..., 15)")
+            elif callable(namespace[name]) and (applied or after.text in ("**", "^")):
+                if name not in _BARE_FUNCTIONS:
+                    return expression, (
+                        f"'{name}' is a SymPy function here, not a variable: call it as "
+                        f"{name}(...), or rename the variable, for example {name}_1")
+                written_out = _bare_function_edits(tokens, i, namespace)
+                if written_out is None:
+                    return expression, (
+                        f"'{name}' without parentheses can be read in more than one way "
+                        f"here: write {name}(...) around exactly what it applies to")
+                edits += written_out
         elif called:
             # After / or ** a product is still two readings: 1/x(x+1).
-            if (name in alone and _single_argument_end(tokens, i + 1)
+            if (name in alone and _arguments_of(tokens, i + 1)[0] == 1
                     and not (i and tokens[i - 1].text in _TIGHT_OPERATORS)):
-                inserts.append((tok.end, "*"))
+                edits.append((tok.end, tok.end, "*"))
                 continue
             return expression, (
                 f"unknown function '{name}': if a product was meant, write "
                 f"{name}*(...); otherwise use a function SymPy defines")
-    if inserts and any(expression[t.start:t.end] != t.text for t in tokens[:-1]):
+    if edits and any(expression[t.start:t.end] != t.text for t in tokens[:-1]):
         # Tokenizers disagree on what ends a line (a lone \r). An edit at a
         # wrong offset would change the expression, so there is none.
         return expression, "write the expression on one line"
-    for at, text in reversed(inserts):
-        expression = expression[:at] + text + expression[at:]
+    for start, end, text in sorted(edits, reverse=True):
+        expression = expression[:start] + text + expression[end:]
     return expression, None
 
 
@@ -3711,9 +3788,11 @@ def _rename_functions(tokens: list, local_dict: dict, global_dict: dict) -> list
 #: The `parse_expr` transformations every safe-parse call site enables:
 #: implicit multiplication (`2x`) and `^` as power. A single cached tuple
 #: rather than logic.py/linalg.py/exact.py each keeping their own
-#: copy — three copies is how one of them drifts unnoticed. The three
-#: implicit steps are `implicit_multiplication_application` without its
-#: `split_symbols`; see "how a name is read" above.
+#: copy — three copies is how one of them drifts unnoticed. Of the four
+#: steps in `implicit_multiplication_application` only the multiplication is
+#: here: `split_symbols` broke names, and `implicit_application` and
+#: `function_exponentiation` guessed where an argument ends, which
+#: `_make_explicit` now settles before SymPy sees the text.
 _MATH_TRANSFORMS = None
 
 
@@ -3722,14 +3801,11 @@ def math_transforms():
     if _MATH_TRANSFORMS is None:
         from sympy.parsing.sympy_parser import (
             convert_xor,
-            function_exponentiation,
-            implicit_application,
             implicit_multiplication,
             standard_transformations,
         )
         _MATH_TRANSFORMS = (_rename_functions, *standard_transformations,
-                            implicit_multiplication, implicit_application,
-                            function_exponentiation, convert_xor)
+                            implicit_multiplication, convert_xor)
     return _MATH_TRANSFORMS
 
 
@@ -3902,6 +3978,10 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
     expression, unreadable = _make_explicit(expression, local_dict, alone)
     if unreadable:
         return None, (CATEGORY_VALIDATION, unreadable)
+    # Screen the text SymPy will see, not only the text the caller sent.
+    cls = classify_unsafe(expression)
+    if cls:
+        return None, cls
     from sympy.parsing.sympy_parser import parse_expr
 
     # THE-1095 round 2: this MUST be the only parse that runs before a

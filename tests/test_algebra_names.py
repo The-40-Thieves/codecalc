@@ -130,6 +130,56 @@ r = ev("(1 +\r x(x+1))")
 check("a lone carriage return never moves it: right answer or refusal",
       r.get("ok") is False or r.get("expanded") == "x**2 + x + 1", f"-> {r}")
 
+# ═══ a function without parentheses: only where there is one reading ══════
+# SymPy lets the function swallow all that follows: `2 sin x cos x` was
+# `2*sin(x*cos(x))` and `sin x*y` was `sin(x*y)`, both with ok: true.
+for expr, want in (("sin x", "sin(x)"), ("sin 2x", "sin(2*x)"), ("sin x + 1", "sin(x) + 1"),
+                   ("2 sin x - y", "-y + 2*sin(x)"), ("sin^2 x", "sin(x)**2"),
+                   ("sin**2 x", "sin(x)**2"), ("sin^2(x)", "sin(x)**2"),
+                   ("x sin^2 2x + 1", "x*sin(2*x)**2 + 1"), ("sin^2(x)cos(x)", "sin(x)**2*cos(x)"),
+                   ("y**sin x", "y**sin(x)"), ("(sin x)(cos x)", "sin(x)*cos(x)"),
+                   ("exp(sin x)", "exp(sin(x))"), ("sqrt 2", "sqrt(2)"), ("ln x + ln y", "log(x) + log(y)"),
+                   ("max(sin x, 2)", "Max(2, sin(x))"), ("sin pi", "0")):
+    r = ev(expr)
+    check(f"{expr} reads as {want}", r.get("ok") is True and r["expression"] == want, f"-> {r}")
+for expr in ("2 sin x cos x", "sin x*y", "sin x y", "sin x/2", "sin x**2", "sin x^2", "sin 2 x",
+             "sin x(x+1)", "sin x!", "sin cos x", "sqrt 2x", "log 2x", "log 10 x", "sin 2**x",
+             "sin^-1 x", "sin**-1(x)", "sin**y(x)", "sin**2", "sin^2(x)^3", "sin^2(x)!",
+             "sin**2 x y", "sin(x) + cos x tan x"):
+    r = ev(expr)
+    check(f"{expr} is refused and asks for parentheses", refused(r, "(...)"), f"-> {r}")
+for expr, name in (("degree x", "'degree'"), ("N x", "'N'"), ("factorial 5", "'factorial'"),
+                   ("degree**2", "'degree'")):
+    r = ev(expr)
+    check(f"{expr}: another SymPy function needs its parentheses", refused(r, name, "(...)"),
+          f"-> {r}")
+for label, r in (
+    ("algebraic_equiv", server.algebraic_equiv("2 sin x cos x", "sin(2x)")),
+    ("solve", server.symbolic(op="solve", expr="sin x*y = 1", var="x")),
+    ("solve_linear", server.symbolic(op="solve_linear", system="sin x*y = 1", variables="x")),
+    ("simplify", server.symbolic(op="simplify", expr="sin x cos x")),
+    ("limit", server.symbolic(op="limit", expr="sin x/x", var="x", point="0")),
+    ("matrix", server.matrix([["sin x*y"]], "det")),
+):
+    check(f"{label}: the swallowing form is refused", refused(r, "'sin'"), f"-> {r}")
+r = server.algebraic_equiv("2 sin(x) cos(x)", "sin 2x")
+check("with parentheses the identity is found", r.get("identical") is True, f"-> {r}")
+r = ev("sqrt " + "7" * 1500)
+check("sqrt 777... and sqrt(777...) get the same answer",
+      r.get("code") == ev("sqrt(" + "7" * 1500 + ")").get("code") == "resource_exhausted", f"-> {r}")
+
+r = server.symbolic(op="solve_linear", system="gamma*2 = 4", variables="gamma")
+check("solve_linear gives every refusal over a name its code", refused(r, "'gamma'"), f"-> {r}")
+
+# ═══ N is SymPy's numeric evaluation, unless the request is about a count ═
+for label, r in (("N(n-1)/2", ev("N(n-1)/2")), ("N(N-1)/2", ev("N(N-1)/2")),
+                 ("N(x+1) beside n", server.algebraic_equiv("N(x+1)", "n*x + n"))):
+    check(f"{label} is refused with a hint", refused(r, "'N'", "N_1*(...)"), f"-> {r}")
+for expr, want in (("N(pi)", "3.14159265358979"), ("N(pi, 20)", "3.1415926535897932385"),
+                   ("N(x/2)", "0.5*x"), ("N(n/3, 5)", "0.33333*n")):
+    r = ev(expr)
+    check(f"{expr} still evaluates", r.get("ok") is True and r["expression"] == want, f"-> {r}")
+
 # ═══ every tool: disclosure, and unknown calls refused ════════════════════
 for label, r in (
     ("algebraic_equiv", server.algebraic_equiv("rate + 1", "tear + 1")),

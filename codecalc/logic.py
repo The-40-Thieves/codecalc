@@ -484,6 +484,10 @@ def _parse_solve_piece(piece: str, evaluate: bool, alone: frozenset):
         return None, errors.error_result(errors.PERMISSION_DENIED, message)
     # A parse error (category "validation"): the pre-889 shape for this path
     # carried no explicit code, left for ensure_code's message-match fallback.
+    # That fallback only knows SymPy's own errors; a refusal over how a name
+    # reads (safe_expr._make_explicit) would come out as `internal`.
+    if not message.startswith("parse error"):
+        return None, errors.error_result(errors.VALIDATION, message)
     return None, {"ok": False, "error": message}
 
 
