@@ -93,4 +93,4 @@ jobs:
           WHEELS: ${{ !inputs.from_pypi && 'dl' || '' }}
         run: |
           set -euo pipefail
-          uv run --no-project python scripts/start_mcpb.py dl/*.mcpb ${WHEELS:+"$WHEELS"} --machine ARM64
+          uv run --no-project python scripts/start_mcpb.py dl/*.mcpb ${WHEELS:+"$WHEELS"} --platform win-arm64

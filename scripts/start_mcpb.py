@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Start a packed .mcpb the way Claude Desktop does, and talk to it.
 
-    python3 scripts/start_mcpb.py <bundle.mcpb> [wheel dir] [--machine ARM64]
+    python3 scripts/start_mcpb.py <bundle.mcpb> [wheel dir] [--platform win-arm64]
 
 Unpacks the bundle, runs the command its own manifest.json names, and speaks
 MCP to the process over stdio: initialize, tools/list, and one call each into
@@ -19,8 +19,9 @@ exactly as packed, with codecalc from PyPI: what a user gets.
 Every other dependency comes from PyPI, as wheels only, so one that has none for
 this platform fails here by name instead of starting a compiler.
 
---machine asserts what the bundle's interpreter reports. A Windows ARM64 runner
-runs x86-64 Python too, and a pass under emulation would prove nothing.
+--platform asserts what the bundle's interpreter was built for. A Windows ARM64
+runner runs x86-64 Python too, and a pass under emulation would prove nothing;
+`platform.machine()` cannot tell, because it names the host's processor there.
 
 STDLIB ONLY.
 """
@@ -51,13 +52,13 @@ CALLS = (
 
 #: Run in the environment the server is about to run in.
 PROBE = """
-import importlib.metadata, json, pathlib, platform
+import importlib.metadata, json, pathlib, platform, sysconfig
 import sympy, tree_sitter_language_pack, z3
 import codecalc
 from codecalc import executor
 dist = importlib.metadata.distribution("codecalc")
 print(json.dumps({
-    "machine": platform.machine(),
+    "platform": sysconfig.get_platform(),
     "python": platform.python_version(),
     "version": dist.version,
     "tags": [l[5:] for l in dist.read_text("WHEEL").splitlines() if l.startswith("Tag: ")],
@@ -139,7 +140,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Start a packed .mcpb and talk to it.")
     parser.add_argument("bundle", type=pathlib.Path)
     parser.add_argument("wheels", type=pathlib.Path, nargs="?")
-    parser.add_argument("--machine")
+    parser.add_argument("--platform")
     args = parser.parse_args()
     wheel = None
     if args.wheels:
@@ -166,9 +167,9 @@ def main() -> int:
         if probe.returncode != 0:
             raise SystemExit("::error::the bundle's environment did not install or import")
         ran = json.loads(probe.stdout)
-        print(f"interpreter: {ran['machine']} {ran['python']}")
-        if args.machine and ran["machine"] != args.machine:
-            raise SystemExit(f"::error::expected a native {args.machine} interpreter")
+        print(f"interpreter: {ran['platform']} {ran['python']}")
+        if args.platform and ran["platform"] != args.platform:
+            raise SystemExit(f"::error::expected a native {args.platform} interpreter")
         print(f"codecalc: {ran['version']} {ran['tags']}, {ran['backend']} backend, from {ran['package']}")
         # The path source bypasses the bundle's own pin, so check it here.
         pinned = re.search(r'"codecalc\[full\]==([^"]+)"', (bundle / "pyproject.toml").read_text(encoding="utf-8"))
