@@ -2410,15 +2410,18 @@ async def execute_stream(spec, on_progress=None) -> dict:
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
                 # Confirms that it is gone before the workdir it was writing
-                # into is removed. Bounded and best-effort. An anyio cancel
-                # scope ends this wait at once; the signal has been sent then.
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=3)
-                except TimeoutError:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(proc.wait(), timeout=5)
+                # into is removed. Bounded and best-effort. Shielded, because an
+                # anyio cancel scope, which is how a client's cancel arrives,
+                # ends every further await at once.
+                import anyio
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=3)
+                    except TimeoutError:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(proc.wait(), timeout=5)
         finally:
             if stdin_path:
                 Path(stdin_path).unlink(missing_ok=True)

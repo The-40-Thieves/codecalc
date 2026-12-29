@@ -940,7 +940,11 @@ if _ex._rust and os.name != "nt":
         # temporary folder's file system has no O_DIRECT, /var/tmp may.
         if hasattr(os, "O_DIRECT"):
             for _place in (_w, "/var/tmp"):  # noqa: S108
-                _own = tempfile.mkdtemp(dir=_place)
+                try:
+                    _own = tempfile.mkdtemp(dir=_place)
+                except OSError as _exc:
+                    print(f"SKIP rust: output set to O_DIRECT in {_place}: {_exc}")
+                    continue
                 try:
                     _proc = _sp.run(
                         [_ex._rust, "--lang", "python3", "--timeout", "10", "--workdir", _own],

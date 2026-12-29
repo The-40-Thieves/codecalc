@@ -995,6 +995,8 @@ def test_a_cancelled_stream_ends_what_the_program_started() -> None:
             return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
         return True
 
+    waited: list[bool] = []
+
     async def scenario(folder: str, by_scope: bool) -> bool:
         spec = providers.ComputationSpec("python3", code, timeout=90, workdir=folder)
         ready = Path(folder, "pid")
@@ -1005,17 +1007,39 @@ def test_a_cancelled_stream_ends_what_the_program_started() -> None:
                     return
                 await asyncio.sleep(0.1)
 
-        if by_scope:
-            async with anyio.create_task_group() as group:
-                group.start_soon(executor.execute_stream, spec)
+        # Whether the executor was gone when the stream ended, which is when the
+        # folder it works in is removed.
+        gone: list[bool] = []
+        started_procs = []
+        real = asyncio.create_subprocess_exec
+
+        async def spawn(*args, **kwargs):
+            proc = await real(*args, **kwargs)
+            started_procs.append(proc)
+            return proc
+
+        async def stream() -> None:
+            try:
+                await executor.execute_stream(spec)
+            finally:
+                gone.append(started_procs[0].returncode is not None)
+
+        asyncio.create_subprocess_exec = spawn
+        try:
+            if by_scope:
+                async with anyio.create_task_group() as group:
+                    group.start_soon(stream)
+                    await started()
+                    group.cancel_scope.cancel()
+            else:
+                task = asyncio.create_task(stream())
                 await started()
-                group.cancel_scope.cancel()
-        else:
-            task = asyncio.create_task(executor.execute_stream(spec))
-            await started()
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        finally:
+            asyncio.create_subprocess_exec = real
+        waited.append(gone == [True])
         pid = int(ready.read_text())
         for _ in range(30):
             if not _alive(pid):
@@ -1029,6 +1053,7 @@ def test_a_cancelled_stream_ends_what_the_program_started() -> None:
             ended = asyncio.run(scenario(folder, by_scope))
         check("rust: a stream cancelled by " + ("an anyio scope" if by_scope else "its task")
               + " ends what the program started", ended)
+        check("... and waits for the executor to end", waited.pop())
 
 
 def test_session_service_reads_bounded_files_and_runs_workspace_entries() -> None:

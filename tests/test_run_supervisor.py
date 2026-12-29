@@ -1009,6 +1009,22 @@ def test_a_record_stays_readable_at_any_umask() -> None:
         run_supervisor._close_lock(lock)
 
 
+def test_a_server_keeps_the_rights_of_its_own_user() -> None:
+    from codecalc import server
+    if os.name == "nt":
+        print("SKIP the server's umask: POSIX modes")
+        return
+    before = os.umask(0o777)
+    try:
+        server._keep_owner_rights()
+        strict = os.umask(0o022)
+        server._keep_owner_rights()
+        usual = os.umask(0o022)
+    finally:
+        os.umask(before)
+    check("a server takes nothing from its own user", (strict, usual) == (0o077, 0o022))
+
+
 def test_records_and_their_folders_belong_to_the_user_alone() -> None:
     if os.name == "nt":
         print("SKIP private run records: POSIX modes")
@@ -1036,6 +1052,7 @@ def test_records_and_their_folders_belong_to_the_user_alone() -> None:
 
 if __name__ == "__main__":
     test_a_record_stays_readable_at_any_umask()
+    test_a_server_keeps_the_rights_of_its_own_user()
     test_records_and_their_folders_belong_to_the_user_alone()
     test_lifecycle_is_provider_bound_and_cleanup_is_idempotent()
     test_journal_is_bounded_and_orphans_are_reconciled()
