@@ -463,17 +463,28 @@ jobs:
         run: cargo machete
 
   coverage:
-    # Line/region coverage of the Rust unit tests, uploaded as lcov + a summary. REPORT ONLY: there is
-    # no threshold, and none should be added from this number alone. Measured 2026-10-19 with
-    # cargo-llvm-cov 0.9.1 on Cave: 28.75% lines, 29.64% regions overall; platform/unix.rs (where the
-    # `unsafe` rlimit/seccomp/spawn code lives) 22.90% lines; main.rs 14.15%. That is low because most
-    # executor behaviour is exercised from OUTSIDE, by the contract job and the Python suite driving the
-    # built binary, and this job instruments neither. What it is for: seeing which `unsafe` paths no
-    # unit test reaches, and whether a change moves that. Taking the binary-level suites into account
-    # needs `cargo llvm-cov show-env` around them, which is a separate change.
+    # Line/region coverage of the executor, uploaded as lcov + two summaries. REPORT ONLY: there is no
+    # threshold, and none should be added from these numbers alone. What it is for: seeing which
+    # `unsafe` paths nothing reaches, and whether a change moves that.
+    #
+    # Two numbers, because they answer different questions. The first is the Rust unit tests alone.
+    # The second adds what drives the BUILT binary from outside, where most executor behaviour is
+    # exercised: the contract check and three Python suites. A suite that fails here is a warning; it
+    # gates in ci-python.yml, on an uninstrumented binary.
+    #
+    # `%c` plus runtime-counter-relocation keeps the counters in a file mapping instead of writing them
+    # at exit. The code between fork and exec (rlimits, the seccomp install) and an executor that is
+    # killed never reach an exit, so without it they read as never run. With the binary-level suites
+    # alone, platform/unix.rs read 75% of lines without it and 90% with it.
+    #
+    # Measured 2026-12-29 by this job on ubuntu-latest, lines:
+    #   unit tests alone      42% overall, main.rs 23%, platform/unix.rs 39%
+    #   with the built binary 73% overall, main.rs 78%, platform/unix.rs 91%
+    # A file's own #[test] code counts as lines too. platform/ is listed twice because src/bin/jobprobe.rs
+    # compiles it as well, and jobprobe itself (a Windows diagnostic) always reads 0%.
     name: coverage (cargo-llvm-cov, report only)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
@@ -482,17 +493,62 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-llvm-cov@0.9.4
-      - name: cargo llvm-cov
-        working-directory: executor
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.17'
+          python-version: '3.12'
+      - name: install the Python side
+        run: uv sync --locked --no-build --no-install-project --all-extras
+      - name: cargo llvm-cov, unit tests then the built binary
         shell: bash
         run: |
           set -euo pipefail
-          cargo llvm-cov --lcov --output-path lcov.info
+          cd executor
+          eval "$(cargo llvm-cov show-env --sh)"
+          export LLVM_PROFILE_FILE="${LLVM_PROFILE_FILE%.profraw}%c.profraw"
+          export RUSTFLAGS="${RUSTFLAGS:-} -Cllvm-args=-runtime-counter-relocation"
+          cargo llvm-cov clean --workspace
+
+          cargo test --locked
+          cargo llvm-cov report --summary-only | tee coverage-unit.txt
+
+          cargo build --locked
+          export CODECALC_EXEC_BIN="$PWD/target/debug/codecalc-exec"
+          # Without this a binary that went missing would leave the suites on the
+          # Python fallback, passing, with nothing measured.
+          export CODECALC_REQUIRE_NATIVE=1
+          cd ..
+          failed=()
+          drive() {
+            local name="$1"; shift
+            uv run --no-sync --no-build python "$@" > "$name.log" 2>&1 || {
+              echo "::warning::$name failed on the instrumented binary; coverage is still reported"
+              grep -a '^FAIL' "$name.log" || tail -n 20 "$name.log"
+              failed+=("$name")
+            }
+          }
+          drive contract_check scripts/contract_check.py "$CODECALC_EXEC_BIN"
+          # test_security last: its process-limit probes can leave processes draining.
+          for suite in test_platform_contract test_executor_sweep test_security; do
+            drive "$suite" "tests/$suite.py"
+          done
+          cd executor
+          cargo llvm-cov report --lcov --output-path lcov.info
           cargo llvm-cov report --summary-only | tee coverage-summary.txt
-          { echo '```'; cat coverage-summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # A suite that failed may have stopped early: the figures then miss
+          # what it had still to run, and whoever reads them should know.
+          if ((${#failed[@]})); then
+            echo "Failed, so counted only as far as they ran: ${failed[*]}" | tee -a coverage-summary.txt
+          fi
+
+          {
+            echo '### Rust unit tests'; echo '```'; cat coverage-unit.txt; echo '```'
+            echo '### Unit tests, contract check and Python suites'; echo '```'; cat coverage-summary.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: executor-coverage
           path: |
             executor/lcov.info
+            executor/coverage-unit.txt
             executor/coverage-summary.txt
