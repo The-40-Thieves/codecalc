@@ -42,6 +42,10 @@ behind it.
 
 - **Rust code is now compiled as edition 2021 (`codecalc/registry.py`, `executor/src/main.rs`, THE-2163):** codecalc called `rustc` without an edition, which means 2015, so ordinary current Rust such as `async fn`, `n.try_into()` or `["a".to_string()].into_iter()` by value did not compile. Both the native executor and the Python fallback now pass `--edition=2021`. Code that is valid only in edition 2015 no longer compiles: for example a trait method with an unnamed parameter, `async` or `dyn` used as a name, or a `use` path that relies on 2015 rules.
 
+- **`convert_units` reads capitals (`codecalc/units.py`, `codecalc/server.py`, THE-2131):** it lowercased both names, so 1 mW converted to 1,000,000 W, 1 mPa to 1,000,000 Pa, 1 Mb to 1 MB, and MHz was mHz. An exact spelling now wins, and another spelling is accepted only when it has one meaning. **Some spellings that used to convert are now refused or mean something else:** `b`, `kb`, `mb`, `gb`, `tb`, `kib`, `mib`, `gib`, `mw`, `mpa`, `mhz`, `M`, `C`, `G`, `S`, `H`, `Cal`, `Nm`, `ML` and `MM` are refused with the candidates named; `Kb`, `Mb`, `Gb`, `Tb`, `Kib`, `Mib` and `Gib` are now bits, not bytes. Write `GB`, `MiB`, `MW`, `m`, `°C`. Added mW, mPa, mHz, the bit units, and the written-out data and hertz names; `list_units` returns the capitalised spellings, and unit name completion ignores case.
+
+- **Listed units that did not convert, or converted wrongly (`codecalc/units.py`, THE-2131):** `acre`, `ounce`, `oz`, `parsec` and `week` now convert. `au` (and the `astronomical_unit` constant) was 9 m short, `torr` returned the mmHg value, and 1 kWh to kWh or 1 psi to psi gave 0.9999999999999999.
+
 - **`z3-solver` 5.3 or newer is required** (was 4.13): the script screen reads scripts the way these versions do.
 - **New `z3_check` limits:** at most 1,000 scopes in one `push` or `pop`, and parentheses nested at most 2,000 deep (`resource_exhausted`).
 
