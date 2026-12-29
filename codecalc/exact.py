@@ -1554,8 +1554,11 @@ def limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
     result = guarded_call(_limit_expression, expr, var, point)
     if not result["ok"] or result["point"] in ("oo", "-oo"):
         return result  # there is one way to approach infinity
-    outcome = run_guarded(_left_limit, expr, var, point, result["limit"],
-                          cpu_seconds=_LEFT_LIMIT_SECONDS, wall_seconds=_LEFT_LIMIT_SECONDS)
+    try:
+        outcome = run_guarded(_left_limit, expr, var, point, result["limit"],
+                              cpu_seconds=_LEFT_LIMIT_SECONDS, wall_seconds=_LEFT_LIMIT_SECONDS)
+    except OSError as exc:  # no process to spare
+        outcome = {"ok": False, "error": f"it could not be computed ({exc.strerror or exc})"}
     sides = outcome["value"] if outcome["ok"] else {
         "direction": "right",
         "note": f"limit from the right; the left side is not confirmed: {outcome['error']}"}

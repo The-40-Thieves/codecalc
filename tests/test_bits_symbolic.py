@@ -240,6 +240,17 @@ r = server.symbolic(op="limit", expr="besseli(0, 1/x)", var="x", point="0")
 check("a left side that does not finish leaves the right-hand answer standing",
       r.get("limit") == "oo" and r.get("direction") == "right" and "left" in r.get("note", "")
       and time.monotonic() - started < 9, f"-> {time.monotonic() - started:.1f}s {r}")
+_run_guarded = exact.run_guarded
+def _no_process(*args, **kwargs):
+    raise BlockingIOError(11, "Resource temporarily unavailable")
+exact.run_guarded = _no_process
+try:
+    r = exact.limit_expression("1/x", "x", "0")
+finally:
+    exact.run_guarded = _run_guarded
+check("no process for the left side leaves the right-hand answer standing",
+      r.get("limit") == "oo" and r.get("direction") == "right"
+      and "not confirmed" in r.get("note", ""), f"-> {r}")
 for point in ("oo", "-oo"):
     r = server.symbolic(op="limit", expr="1/x", var="x", point=point)
     check(f"limit at {point} has only one side, so no direction",
