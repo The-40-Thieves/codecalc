@@ -484,11 +484,11 @@ def around_difference(a: dict, b: dict) -> tuple[dict, dict, str]:
 
 def how_it_ended(run: dict) -> str:
     """How a run ended, if not well; else empty."""
-    code = _exit_code(run, run.get("language"))
     if run.get("ok"):
         return ""
     if run.get("timed_out"):
         return "was stopped at the time limit"
+    code = _exit_code(run, run.get("language"))
     if run.get("language") == "go" and re.search(r"(?:^|\n)signal: [^\n]*\s*$", run.get("stderr") or ""):
         return "was killed by a signal"     # `go run` itself exits with 1
     if code:
@@ -524,7 +524,8 @@ def _exit_code(run: dict, language: str | None) -> int | None:
     """The program's own exit code. `go run` exits with 1 for any other than 0,
     and says on the last line of stderr which one it was."""
     if language == "go":
-        told = re.search(r"(?:^|\n)exit status (\d+)\s*$", run.get("stderr") or "")
+        # No longer than Windows' largest: a program can print any number itself.
+        told = re.search(r"(?:^|\n)exit status (\d{1,10})\s*$", run.get("stderr") or "", re.ASCII)
         if told:
             return int(told[1])
     return run.get("exit_code")

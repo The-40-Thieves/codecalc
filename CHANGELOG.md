@@ -150,6 +150,7 @@ behind it.
 ### Fixed
 
 - **`verify_optimization` shows the run that differed (THE-2222):** where the original does not repeat its own output at a timed size, the case shows its first run and the one that differed, with that run's own status. It showed the candidate's run, which can look the same. Both sides show the part around the first difference, and the reason says where that is and how the run ended. Verdicts do not change. `min_inputs` is described as counting different inputs.
+- **`verify_translation` with Go:** a Go program that ends its stderr with `exit status` and thousands of digits no longer makes the call fail.
 - **Shared projects on macOS, access lists on key files (THE-2220):** a key file, or its folder, that a list (`chmod +a`) opens to another account is refused, and the error names the command that takes the list away. No key is written to a new file that got such a list from its folder.
 - **`verify_optimization` no longer accepts identical code because the machine got faster (`codecalc/optimization.py`, THE-2219):** it timed all runs of the original first and then all runs of the candidate, so a change of the machine's speed in between looked like a speedup at every size. Before it accepts, it now times both again in turns, and only those times count. An accepted call takes about twice as long to measure; if the time runs out, the result is not accepted, the reason says so, and it has no `speedup` or `inference`.
 

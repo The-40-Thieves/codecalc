@@ -4053,11 +4053,17 @@ for _run, _said in ((rte(stdout="9", exit_code=3), "exited with code 3"), (rte(s
                     (tle(stdout="9"), "was stopped at the time limit"), (rte(stdout="9", exit_code=None), "did not finish"),
                     ({**rte(stdout="9", exit_code=1, stderr="exit status 3\n"), "language": "go"}, "exited with code 3"),
                     ({**rte(stdout="9", exit_code=1, stderr="signal: killed\n"), "language": "go"}, "was killed by a signal"),
+                    ({**rte(stdout="9", exit_code=1, stderr="exit status " + "9" * 5000), "language": "go"}, "exited with code 1"),
                     (ok("9"), None)):
     _case = _varying("2000", _run)
     _ends = [text for text in ("exited with", "was killed", "was stopped", "did not finish") if text in _case["reason"]]
     check(f"the reason says how the run that differed ended: {_said}",
           _said in _case["reason"] and len(_ends) == 1 if _said else not _ends, f"-> {_case['reason']!r}")
+
+
+_endless = {**rte(exit_code=1, stderr="exit status " + "9" * 5000), "language": "go"}
+check("a Go program that prints a number too long for an exit code gets a verdict, not an error",
+      translation._exit_code(_endless, "go") == 1 and not translation._crashed(_endless, "go", "os.Exit(1)"))
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else
