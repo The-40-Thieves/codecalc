@@ -986,7 +986,7 @@ def execute_trace(language: str, code: str, stdin: str = "", timeout: int = 30,
     # Here too: the target file below is written before executor.execute is reached.
     refusal = executor.refuse_unencodable(code, stdin)
     if refusal is not None:
-        return refusal
+        return contract.stamp(refusal)
 
     max_events = max(1, min(int(max_events), 200_000))
 

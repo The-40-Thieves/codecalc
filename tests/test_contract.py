@@ -854,6 +854,8 @@ for _tlabel in ("rust", "python"):
         check(f"{_tlabel}: the refused result carries no verdict",
               "verdict" not in _refused, f"-> {_refused.get('verdict')}")
         check_stamped(f"{_tlabel} refused trace_execution", _refused)
+        check_stamped(f"{_tlabel} trace_execution of text with a lone surrogate",
+                      tracing.execute_trace("python3", "print(1)", stdin="\ud800"))
 
         _compile_err = tracing.execute_trace("python3", "def broken(\n    pass\n")
         check(f"{_tlabel}: a compile-error trace_execution result still "

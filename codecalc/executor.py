@@ -1832,8 +1832,8 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                 with _tf.NamedTemporaryFile(mode="w", encoding="utf-8",
                                             prefix="codecalc-stdin-",
                                             suffix=".txt", delete=False) as f:
+                    stdin_path = f.name  # first: a write that fails leaves a file to remove
                     f.write(stdin)
-                    stdin_path = f.name
                 stdin_args = ["--stdin-file", stdin_path]
             else:
                 stdin_args = []
@@ -2071,8 +2071,8 @@ async def execute_stream(spec, on_progress=None) -> dict:
                 mode="w", encoding="utf-8",  # as the binary reads it
                 prefix="cc-stdin-", suffix=".txt", delete=False
             ) as stdin_file:
-                stdin_file.write(spec.stdin)
                 stdin_path = stdin_file.name
+                stdin_file.write(spec.stdin)
             args += ["--stdin-file", stdin_path]
 
         proc = await asyncio.create_subprocess_exec(
