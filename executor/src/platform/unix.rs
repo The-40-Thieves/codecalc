@@ -24,15 +24,53 @@ static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
 /// here even though `killpg(pgid, ...)` reads better.
 extern "C" fn terminate_child_group(sig: libc::c_int) {
     let pgid = CHILD_PGID.load(Ordering::SeqCst);
+    kill_run(pgid);
+    unsafe { libc::_exit(128 + sig) };
+}
+
+/// Kill the run's process group and its first process, which share one id.
+/// Best-effort, so the return values are not checked. Async-signal-safe.
+///
+/// Only for a child that has not been reaped: until then the id is its own.
+fn kill_run(pgid: libc::pid_t) {
     // > 1, not > 0. kill(-1, SIGKILL) is not "kill process group 1" — POSIX
     // defines it as every process the caller may signal, which in a container
     // or a fresh PID namespace is the whole world including this executor.
     // A pgid of 1 should never happen; the cost of being wrong about that is
     // total, and the guard is one character.
     if pgid > 1 {
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+            libc::kill(pgid, libc::SIGKILL);
+        }
     }
-    unsafe { libc::_exit(128 + sig) };
+}
+
+/// How long a killed child may take to be reaped. It is normally immediate;
+/// this keeps the executor from waiting on one that is stuck in the kernel.
+const REAP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Reap `pid`, waiting at most `limit`. False if it could not be reaped.
+fn reap_within(
+    pid: libc::pid_t,
+    limit: Duration,
+    status: &mut libc::c_int,
+    rusage: &mut libc::rusage,
+) -> bool {
+    let start = Instant::now();
+    loop {
+        let r = unsafe { libc::wait4(pid, status, libc::WNOHANG, rusage) };
+        if r == pid {
+            return true;
+        }
+        if r == -1 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return false;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// The three signals the handler above covers.
@@ -584,7 +622,7 @@ pub fn spawn_and_wait(
     install_termination_handler();
     let saved_mask = block_term_signals();
     let spawned = cmd.spawn();
-    let mut child: Child = match spawned {
+    let child: Child = match spawned {
         Ok(c) => c,
         Err(e) => {
             restore_signal_mask(&saved_mask);
@@ -601,52 +639,39 @@ pub fn spawn_and_wait(
     let mut timed_out = false;
     let pid = child.id() as libc::pid_t;
 
+    // Looks without reaping: the pid, and with it the group's id, stays the
+    // child's until everything below that uses it is done.
     loop {
-        let r = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut rusage) };
-        if r == pid {
-            break;
-        } else if r == -1 {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } != 0 {
             let e = io::Error::last_os_error();
             if e.raw_os_error() != Some(libc::EINTR) {
-                // Same reasoning as terminate_child_group above: a pid of 1
-                // would make this kill(-1, ...) and take the host with it.
-                if pid > 1 {
-                    unsafe { libc::kill(-pid, libc::SIGKILL) };
-                }
-                let _ = child.wait();
-                // Clear before returning: a stale pgid here means a later
+                kill_run(pid);
+                // Cleared before the child is reaped: a stale pgid means a later
                 // SIGTERM kills whatever process group has since taken that id.
                 CHILD_PGID.store(0, Ordering::SeqCst);
+                reap_within(pid, REAP_LIMIT, &mut status, &mut rusage);
                 return Err(e);
             }
-        } else {
-            if start.elapsed() >= Duration::from_secs(limits.timeout_secs) {
-                // Kill the whole group: the child may have spawned its own tree,
-                // and killing only the direct child orphans the rest.
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
-                let _ = unsafe { libc::wait4(pid, &mut status, 0, &mut rusage) };
-                timed_out = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        } else if unsafe { info.si_pid() } == pid {
+            break;
+        } else if start.elapsed() >= Duration::from_secs(limits.timeout_secs) {
+            timed_out = true;
+            break;
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
 
-    // #207: reap the whole group on a NORMAL exit too, not just a timeout.
-    // The loop above only killpg'd on the timeout branch — a payload that
-    // backgrounds a child (e.g. `subprocess.Popen(['sleep', '1000'])`) and
-    // returns 0 hits neither branch, `wait4` reaps only the direct child, and
-    // the grandchild — still in this same process group, since it never
-    // called setsid itself — outlives the run with no wall clock on it at
-    // all. Unconditional and best-effort: on the timeout path the group is
-    // already empty, so this second killpg just returns ESRCH, which the
-    // kernel does not even report back to a fire-and-forget call like this
-    // one — same as every other kill in this file, the return value is not
-    // checked. `pid > 1` guard for the same reason as terminate_child_group
-    // above: a pid of 1 would turn this into `kill(-1, ...)`, which is not
-    // "this group" but "every process the caller may signal".
-    if pid > 1 {
-        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    // On a timeout and (#207) on a NORMAL exit too: a payload that backgrounds
+    // a child (e.g. `subprocess.Popen(['sleep', '1000'])`) and returns 0 leaves
+    // a grandchild in this same process group, which would outlive the run with
+    // no wall clock on it at all.
+    kill_run(pid);
+    CHILD_PGID.store(0, Ordering::SeqCst);
+    if !reap_within(pid, REAP_LIMIT, &mut status, &mut rusage) {
+        // Not reaped in time, so there is no status. SIGKILL is what it was sent.
+        status = libc::SIGKILL;
     }
 
     let (exit_code, signal) = if libc::WIFEXITED(status) {
@@ -663,7 +688,6 @@ pub fn spawn_and_wait(
     let secs = rusage.ru_utime.tv_sec as i64 + rusage.ru_stime.tv_sec as i64;
     let usecs = rusage.ru_utime.tv_usec as i64 + rusage.ru_stime.tv_usec as i64;
     let cpu_ms = (secs * 1000 + usecs / 1000).max(0) as u64;
-    CHILD_PGID.store(0, Ordering::SeqCst);
 
     Ok(Wait {
         exit_code,
@@ -763,4 +787,26 @@ fn measure_uid_tasks() -> Option<u64> {
         }
     }
     if seen_any { Some(total) } else { None }
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::zombie_processes)] // reaped by reap_within, not by wait()
+    fn reaping_stops_at_its_limit_and_works_once_the_child_is_killed() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut status: libc::c_int = 0;
+        let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+        let start = Instant::now();
+        let limit = Duration::from_millis(50);
+        assert!(!reap_within(pid, limit, &mut status, &mut rusage));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // It leads no group of its own here, so this reaches it by pid.
+        kill_run(pid);
+        assert!(reap_within(pid, REAP_LIMIT, &mut status, &mut rusage));
+        assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL);
+    }
 }

@@ -146,6 +146,8 @@ behind it.
 
 - **A timeout on the Python fallback now reports output that was over the limit (`codecalc/executor.py`):** a program that printed more than the output cap and then ran out of time came back with `output_truncated: false`. It is now true, as on the native executor.
 
+- **A timeout ends the run's first process directly as well as its group (`executor/src/platform/unix.rs`, `codecalc/executor.py`, `codecalc/sessions.py`):** the same holds for the compile step, a stop request and the Python fallback. The executor waits at most 2 seconds for an ended process, and a timed-out call on the fallback or in a session no longer waits long for its output streams to close.
+
 - **Kotlin is no longer listed as available without its compiler (`codecalc/executor.py`, `executor/src/main.rs`, THE-2162):** `list_languages` and `--probe` now need `kotlinc` as well as `java`.
 
 - **`verify_optimization` compares the output at every size it times (`codecalc/optimization.py`, THE-2128):** it compared outputs only on the small test inputs, so a candidate that was wrong only at larger sizes was accepted as "verified faster". It is now rejected, and `reason` names the sizes. Output that was cut, or empty on both sides, at a timed size is not accepted either. An accepted result says up to which size the outputs were compared (`outputs_compared`), and a candidate too fast to time is judged on its runs at the original's sizes. Sizes that end up equal after scaling, such as 1000 and 10000 for a fast program, count as one, and the answer then suggests other steps. Result contract 1.23.0.

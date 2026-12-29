@@ -402,11 +402,15 @@ def _kill_group(proc: subprocess.Popen) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
-        try:
-            proc.kill()
-        except Exception:
-            # Process already terminated.
-            pass
+        # Nothing in the group to signal; the process itself is signalled below.
+        pass
+    try:
+        # By its own pid as well. `kill()` polls first, so it never signals a
+        # pid that has already been reaped.
+        proc.kill()
+    except OSError:
+        # Process already terminated.
+        pass
 
 
 def _reap_group(proc: subprocess.Popen) -> None:
@@ -734,7 +738,11 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
             if time.monotonic() >= deadline:
                 timed_out = True
                 _kill_group(proc)
-                proc.wait()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    # Killed but not gone yet; the caller is not kept waiting.
+                    pass
                 break
             time.sleep(0.02)
 
@@ -756,12 +764,15 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         # returned it was still blocked when the 5s cap gave up on it.
         _reap_group(proc)
 
+        # After a timeout the output is dropped and only its size is reported,
+        # so the caller waits less for it: 2 seconds in all.
+        join_deadline = time.monotonic() + 2
         for t in threads:
-            t.join(timeout=5)
+            t.join(timeout=max(0.0, join_deadline - time.monotonic()) if timed_out else 5)
         # A drain thread that did not finish is still reading, so its running
         # total is a sample of a moving number rather than a measurement. The
-        # join has always had this five-second bound; what is new is checking
-        # it, because the byte counts are the first thing to be REPORTED from
+        # join has always had a bound; what is new is checking it, because the
+        # byte counts are the first thing to be REPORTED from
         # these threads rather than merely collected. `_seen` would look like an
         # exact figure and be a snapshot of an unfinished read.
         _out_thread, _err_thread = threads[1], threads[2]
@@ -1862,7 +1873,10 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                 out, err = proc.communicate(input=code.encode(), timeout=timeout + 30)
             except subprocess.TimeoutExpired:
                 _kill_group(proc)
-                out, err = proc.communicate()
+                try:
+                    out, err = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    out, err = b"", b""
                 return {"ok": False, "error": "executor timed out",
                         "timed_out": True, "exit_code": None,
                         "stderr": (err or b"").decode(errors="replace")[:400]}
