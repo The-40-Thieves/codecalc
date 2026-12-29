@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -39,13 +40,15 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from _helpers import resolve_native_executor
 
-from codecalc import errors, executor, registry
+from codecalc import doctor, errors, executor, registry
 
 #: Resolved the SAME way codecalc/executor.py resolves it at import time
 #: (CODECALC_EXEC_BIN first, then bin/) — see _helpers.resolve_native_executor.
 #: `None` when no usable binary was found; every "rust:" branch below is
 #: gated on `EXE` being truthy, never on a hardcoded path's `.exists()`.
 EXE = resolve_native_executor()
+if EXE:
+    EXE = pathlib.Path(EXE).absolute()  # some checks below change the current folder
 
 FAILS: list[str] = []
 SKIPS: list[str] = []
@@ -665,6 +668,160 @@ check("python fallback: ...classifies runtime_unavailable via ensure_code",
 
 shutil.rmtree(_kotlin_fixture_dir, ignore_errors=True)
 
+# ═══ availability is asked of the PATH the sandbox runs on ════════════════
+# doctor and every real run resolve runtimes on registry.runtime_path(), which
+# honours CODECALC_RUNTIME_PATH. Both availability probes looked on the server's
+# own PATH instead, so the language list offered what a run could not find and
+# hid what it could. Three tools exist ONLY in the named folder (kotlinc and
+# java together, because kotlin needs a second lookup); python3 exists only
+# outside it.
+_only_here = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-runtime-path-"))
+for _tool in ("lua", "kotlinc", "java"):
+    _f = _only_here / (f"{_tool}.bat" if os.name == "nt" else _tool)
+    _f.write_text("@echo off\r\necho only here\r\n" if os.name == "nt"
+                  else "#!/bin/sh\necho only here\n", encoding="utf-8")
+    _f.chmod(0o755)
+_saved_rust_bin = executor._rust
+_saved_runtime_path_env = os.environ.get("CODECALC_RUNTIME_PATH")
+os.environ["CODECALC_RUNTIME_PATH"] = str(_only_here)
+try:
+    _doctor = {r["name"]: r["status"] == "installed" for r in doctor.report()["runtimes"]}
+    check("runtime path: CONTROL — doctor sees exactly the tools in the folder",
+          (_doctor["lua"], _doctor["kotlin"], _doctor["python3"]) == (True, True, False),
+          f"-> {[n for n, ok in _doctor.items() if ok]}")
+    for _label, _bin in (("rust", EXE), ("python fallback", None)):
+        if _label == "rust" and not EXE:
+            skip("rust: availability on CODECALC_RUNTIME_PATH", "codecalc-exec not built")
+            continue
+        executor._rust = str(_bin) if _bin else None
+        # doctor lists each language once; the catalog also carries `c++`.
+        _listed = {e["name"]: e["available"] for e in executor.catalog() if e["name"] in _doctor}
+        check(f"{_label}: the language list agrees with doctor on every language",
+              _listed == _doctor,
+              f"-> differ: {sorted(n for n in _doctor if _listed.get(n) != _doctor[n])}")
+        if os.name == "nt":
+            skip(f"{_label}: a real run agrees with the list", "the fixture is a batch file")
+            continue
+        _ran = executor.execute("lua", "print(1)", timeout=10)
+        _missing = executor.execute("python3", "print(1)", timeout=10)
+        check(f"{_label}: a real run agrees with the list",
+              _ran.get("ok") is True and _ran.get("stdout") == "only here\n"
+              and errors.ensure_code(dict(_missing)).get("code") == errors.RUNTIME_UNAVAILABLE,
+              f"-> lua={_ran.get('stdout')!r}/{_ran.get('error')!r} python3={_missing.get('error')!r}")
+    # A run starts in its own folder, so a relative entry names a different place
+    # there than it does here. The list must not count what only this side sees.
+    _saved_cwd = pathlib.Path.cwd()
+    os.chdir(_only_here.parent)
+    os.environ["CODECALC_RUNTIME_PATH"] = _only_here.name
+    try:
+        for _label, _bin in (("rust", EXE), ("python fallback", None)):
+            if _label == "rust" and not EXE:
+                continue
+            executor._rust = str(_bin) if _bin else None
+            _listed = [e["name"] for e in executor.catalog() if e["available"]]
+            check(f"{_label}: a relative CODECALC_RUNTIME_PATH entry offers nothing",
+                  not _listed, f"-> {_listed}")
+            _ran = errors.ensure_code(executor.execute("lua", "print(1)", timeout=10))
+            check(f"{_label}: ...because a run cannot start from it",
+                  _ran.get("code") == errors.RUNTIME_UNAVAILABLE, f"-> {_ran.get('stdout')!r}")
+        check("runtime path: doctor does not count a relative entry either",
+              not [r for r in doctor.report()["runtimes"] if r["status"] != "supported"],
+              f"-> {[r['name'] for r in doctor.report()['runtimes'] if r['status'] != 'supported']}")
+        check("python fallback: ...nor does a run look there",
+              executor._resolve_argv0("lua") is None, f"-> {executor._resolve_argv0('lua')!r}")
+        # The other way round: the entry names nothing here and a runtime in the
+        # program's own folder, which the list does not know about.
+        os.chdir(_saved_cwd)
+        _own = _only_here.parent / (_only_here.name + "-own")
+        shutil.copytree(_only_here, _own / _only_here.name)
+        for _label, _bin in (("rust", EXE), ("python fallback", None)):
+            if _label == "rust" and not EXE:
+                continue
+            executor._rust = str(_bin) if _bin else None
+            _ran = errors.ensure_code(
+                executor.execute("lua", "print(1)", timeout=10, workdir=str(_own)))
+            check(f"{_label}: ...nor from the program's own folder",
+                  _ran.get("code") == errors.RUNTIME_UNAVAILABLE, f"-> {_ran.get('stdout')!r}")
+        shutil.rmtree(_own, ignore_errors=True)
+    finally:
+        os.chdir(_saved_cwd)
+    # shutil.which looks in the current folder first on Windows, whatever path it
+    # is given.
+    _empty = _only_here / "empty"
+    _empty.mkdir()
+    os.environ["CODECALC_RUNTIME_PATH"] = str(_empty)
+    os.chdir(_only_here)
+    try:
+        check("runtime path: a tool in the current folder does not count",
+              registry.which("lua") is None, f"-> {registry.which('lua')!r}")
+    finally:
+        os.chdir(_saved_cwd)
+    # A program just compiled is named by its whole path: nothing to search for,
+    # and PATHEXT has no say in it.
+    _built = next(p for p in _only_here.iterdir() if p.stem == "lua")
+    _pathext = os.environ.get("PATHEXT")
+    os.environ["PATHEXT"] = ".XYZ"
+    try:
+        check("runtime path: a whole path is taken as it stands",
+              registry.which(str(_built)) == str(_built)
+              and registry.which(str(_built) + "-gone") is None)
+    finally:
+        if _pathext is None:
+            del os.environ["PATHEXT"]
+        else:
+            os.environ["PATHEXT"] = _pathext
+    # A folder that this user may not look into is passed over.
+    _real_stat = pathlib.Path.stat
+
+    def _closed(self, **kw):
+        if self.parent == _empty:
+            raise PermissionError(13, "Permission denied", str(self))
+        return _real_stat(self, **kw)
+
+    os.environ["CODECALC_RUNTIME_PATH"] = os.pathsep.join([str(_empty), str(_only_here)])
+    pathlib.Path.stat = _closed
+    try:
+        check("runtime path: a closed folder does not hide the ones after it",
+              registry._is_file(str(_empty / "lua")) is False
+              and (registry.which("lua") or "").startswith(str(_only_here / "lua")),
+              f"-> {registry.which('lua')!r}")
+    finally:
+        pathlib.Path.stat = _real_stat
+    if sys.platform == "linux":
+        # One folder name that is not UTF-8 made the binary drop the whole value.
+        _raw = _only_here / os.fsdecode(b"dir\xe9")
+        _raw.mkdir()
+        os.environ["CODECALC_RUNTIME_PATH"] = os.pathsep.join([str(_raw), str(_only_here)])
+        for _label, _bin in (("rust", EXE), ("python fallback", None)):
+            if _label == "rust" and not EXE:
+                continue
+            executor._rust = str(_bin) if _bin else None
+            _listed = {e["name"] for e in executor.catalog() if e["available"]}
+            _ran = executor.execute("lua", "print(1)", timeout=10)
+            check(f"{_label}: a folder name that is not UTF-8 does not hide the others",
+                  "lua" in _listed and "python3" not in _listed
+                  and _ran.get("stdout") == "only here\n", f"-> {_listed} {_ran.get('error')!r}")
+    if os.name == "nt":
+        os.environ["CODECALC_RUNTIME_PATH"] = f'"{_only_here}"'
+        for _label, _bin in (("rust", EXE), ("python fallback", None)):
+            if _label == "rust" and not EXE:
+                continue
+            executor._rust = str(_bin) if _bin else None
+            _listed = {e["name"] for e in executor.catalog() if e["available"]}
+            check(f"{_label}: a folder written in quotes is searched",
+                  "lua" in _listed, f"-> {_listed}")
+    check("runtime path: quotes on Windows are read as the binary reads them",
+          registry._split_path('"C:\\a;b\\bin";C:\\c;;"C:\\d', windows=True)
+          == ["C:\\a;b\\bin", "C:\\c", "", "C:\\d"])
+finally:
+    executor._rust = _saved_rust_bin
+    if _saved_runtime_path_env is None:
+        os.environ.pop("CODECALC_RUNTIME_PATH", None)
+    else:
+        os.environ["CODECALC_RUNTIME_PATH"] = _saved_runtime_path_env
+    shutil.rmtree(_only_here, ignore_errors=True)
+
+
 
 # ═══ 8. max_output_kb is ONE combined stdout+stderr cap (GH #354) ═════════
 # The contract says output past the cap is truncated, and the cap is the
@@ -1046,6 +1203,132 @@ check("python fallback: non-code-page Unicode stdout (U+2028) succeeds cleanly",
       _utf8_py.get("ok") is True
       and (_utf8_py.get("stdout") or "").replace("\r\n", "\n") == "A\u2028B\n",
       f"-> {_utf8_py}")
+
+
+# ═══ run times must not move in polling steps ═════════════════════════════
+# Both backends used to look at the child on a fixed tick (10 ms in Rust, 20 ms
+# here), so a short run was reported at the next tick. A tick shows as lateness
+# that DEPENDS on the length: programs a quarter of a tick apart end at the same
+# tick. Starting a process costs every length the same, so the spread leaves the
+# speed of the machine out of it, where an absolute bound would test the runner.
+def lateness_spread(lengths_ms: tuple[float, ...], timed_ms) -> tuple[float, dict]:
+    """Spread, in ms, of how late each length was reported. The fastest run of
+    each length counts, interleaved, over ten rounds of ten at most: noise only
+    ever adds time, and more runs get past it, while a tick is in every run."""
+    fastest = dict.fromkeys(lengths_ms, float("inf"))
+    for _ in range(10):
+        for _ in range(10):
+            for ms in lengths_ms:
+                fastest[ms] = min(fastest[ms], timed_ms(ms))
+        late = {ms: round(t - ms, 1) for ms, t in fastest.items()}
+        spread = max(late.values()) - min(late.values())
+        if spread < 4:
+            break
+    return spread, late
+
+
+def _fallback_ms(ms: float) -> float:
+    t = time.monotonic()
+    step = executor._run_step([_sleep, str(ms / 1000)], tempfile.gettempdir(), 10, "")
+    return (time.monotonic() - t) * 1000 if step[0] == 0 else float("inf")
+
+
+def _rust_ms(ms: float) -> float:
+    r = run_exec(f"sleep {ms / 1000}", lang="bash")
+    return r["duration_ms"] if r.get("ok") else float("inf")
+
+
+_sleep = shutil.which("sleep")
+if os.name == "nt" or not _sleep:
+    skip("a short run is timed to its end", "needs a POSIX sleep")
+else:
+    # A poll sleeps between two looks, so no sleep means no tick. This says it
+    # without a clock: a busy shared Mac adds more noise than a tick is long.
+    _real_sleep, _naps = time.sleep, []
+    time.sleep = lambda s: (_naps.append(s), _real_sleep(s))[1]
+    try:
+        _fallback_ms(60)
+    finally:
+        time.sleep = _real_sleep
+    check("python fallback: waits for the program's end without polling",
+          not _naps, f"-> slept {len(_naps)} times")
+    if sys.platform == "darwin":
+        skip("python fallback: short programs are timed to their end", "covered by the check above")
+    else:
+        _spread, _late = lateness_spread((22, 27, 32, 37), _fallback_ms)
+        check("python fallback: short programs are timed to their end, not to the next tick",
+              _spread < 8, f"-> ms late, by program length: {_late}")
+
+    _t = time.monotonic()
+    _step = executor._run_step([_sleep, "30"], tempfile.gettempdir(), 1, "")
+    _took = time.monotonic() - _t
+    check("python fallback: the wall clock still ends a run on time",
+          _step[3] is True and 1.0 <= _took < 3.0, f"-> timed_out={_step[3]} after {_took:.2f}s")
+
+    def _is_running(pid: int) -> bool:
+        # A dead process that nobody has reaped is still listed, and in a container
+        # whose first process does not reap orphans it stays so.
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                               capture_output=True, text=True, check=False).stdout.strip()
+        return bool(state) and not state.startswith("Z")
+
+    # A host out of threads refuses `Thread.start` AFTER the program is running.
+    # Nothing would then hold the clock, so the program and its children have to
+    # go before the error does. Every one of the four threads can be the refused one.
+    for _nth in range(1, 5):
+        _pids = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-nothread-")) / "pids"
+        _started, _real_start = [], threading.Thread.start
+
+        def _refusing_start(self, _nth=_nth, _pids=_pids, _started=_started, _real=_real_start):
+            _started.append(self)
+            if len(_started) < _nth:
+                return _real(self)
+            _until = time.monotonic() + 10
+            while not (_pids.exists() and _pids.read_text().endswith("up\n")) \
+                    and time.monotonic() < _until:
+                time.sleep(0.01)
+            raise RuntimeError("can't start new thread")
+
+        threading.Thread.start = _refusing_start
+        try:
+            executor._run_step(
+                ["/bin/sh", "-c", f"sleep 30 & echo $! $$ up > '{_pids}'; wait"],
+                tempfile.gettempdir(), 20, "")
+            _raised = None
+        except RuntimeError as exc:
+            _raised = str(exc)
+        finally:
+            threading.Thread.start = _real_start
+        _alive = [int(p) for p in _pids.read_text().split()[:2]]
+        for _ in range(200):
+            _alive = [p for p in _alive if _is_running(p)]
+            if not _alive:
+                break
+            time.sleep(0.01)
+        check(f"python fallback: thread {_nth} of 4 refused — nothing is left running, and it raises",
+              _raised == "can't start new thread" and not _alive,
+              f"-> raised={_raised!r} still alive={_alive}")
+        for _p in _alive:
+            os.kill(_p, 9)
+        shutil.rmtree(_pids.parent, ignore_errors=True)
+
+    _watched = True
+    if hasattr(os, "pidfd_open"):
+        try:
+            os.close(os.pidfd_open(os.getpid()))
+        except OSError:  # an old kernel, or a filter: the binary then ticks every 10 ms
+            _watched = False
+    if sys.platform == "darwin":
+        skip("rust: short programs are reported at their own length",
+             "the unit test of the exit watch covers it without a clock")
+    elif EXE and not _watched:
+        skip("rust: short programs are reported at their own length", "pidfd_open is refused")
+    elif EXE:
+        _spread, _late = lateness_spread((12, 14.5, 17, 19.5), _rust_ms)
+        check("rust: short programs are reported at their own length, not at the next tick",
+              _spread < 5, f"-> ms late, by program length: {_late}")
+    else:
+        skip("rust: short programs are reported at their own length", "no native executor")
 
 
 print(f"\n=== {len(FAILS)} FAILURE(S), {len(SKIPS)} skipped ===" if FAILS else

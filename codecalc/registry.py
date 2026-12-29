@@ -29,6 +29,9 @@ from __future__ import annotations
 import ntpath
 import os
 import shlex
+import shutil
+import stat
+from pathlib import Path
 
 #: Env var an operator sets to pin the PATH executed code resolves runtimes on.
 #: Mirrored in executor/src/main.rs; scripts/check_parity.py gates that they match.
@@ -57,6 +60,84 @@ def runtime_path() -> str:
     return (os.environ.get(RUNTIME_PATH_ENV)
             or os.environ.get("PATH")
             or DEFAULT_RUNTIME_PATH)
+
+
+def _split_path(value: str, windows: bool = os.name == "nt") -> list[str]:
+    """`value`'s folders, as main.rs's `env::split_paths` reads them. On Windows
+    a folder may be written in quotes, and a `;` inside them does not separate."""
+    if not windows:
+        return value.split(os.pathsep)
+    parts, quoted = [""], False
+    for char in value:
+        if char == '"':
+            quoted = not quoted
+        elif char == ";" and not quoted:
+            parts.append("")
+        else:
+            parts[-1] += char
+    return parts
+
+
+def search_folders() -> list[str]:
+    """The folders of runtime_path() a runtime can be found in: the absolute ones.
+
+    A run starts in its own folder, where a relative entry names somewhere else
+    than it does here. main.rs's `search_path` applies the same rule.
+    """
+    return [d for d in _split_path(runtime_path()) if Path(d).is_absolute()]
+
+
+def search_path() -> str:
+    """The PATH executed code gets: search_folders(), so that a run cannot find
+    a runtime the language list says is absent.
+
+    With no folder left it names one that holds nothing: an EMPTY PATH means the
+    current folder, which is the program's own.
+    """
+    return os.pathsep.join(
+        f'"{d}"' if os.name == "nt" and ";" in d else d for d in search_folders()
+    ) or os.devnull
+
+
+def _windows_names(cmd: str) -> list[str]:
+    """The file names `cmd` stands for on Windows, by PATHEXT."""
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+    if any(cmd.lower().endswith(e.lower()) for e in exts):
+        return [cmd]
+    return [cmd + e.lower() for e in exts]
+
+
+def _is_file(path: str) -> bool:
+    """False too where the system will not say: a folder closed to this user must
+    not hide the ones after it. `Path.is_file()` raises there before Python 3.14."""
+    try:
+        return stat.S_ISREG(Path(path).stat().st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def which(cmd: str) -> str | None:
+    """`cmd` as a run finds it: the first executable FILE in search_folders().
+
+    One folder at a time, because `shutil.which` also accepts an executable
+    named pipe, and a runtime in a later folder still counts then. Not at all on
+    Windows, where it looks in the current folder first whatever `path` says.
+    main.rs's `on_path` applies the same rule.
+
+    A `cmd` that names its folder, as a program just compiled does, is taken as
+    it stands: it needs no search, and no extension from PATHEXT.
+    """
+    if Path(cmd).name != cmd:
+        return cmd if _is_file(cmd) and os.access(cmd, os.X_OK) else None
+    for directory in search_folders():
+        if os.name == "nt":
+            found = [str(Path(directory) / name) for name in _windows_names(cmd)]
+        else:
+            found = [shutil.which(cmd, path=directory)]
+        for path in found:
+            if path is not None and _is_file(path):
+                return path
+    return None
 
 
 #: The three RELIABILITY tiers, orthogonal to RUNTIME_STATES below.

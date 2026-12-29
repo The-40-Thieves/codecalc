@@ -19,7 +19,7 @@ Doctor is asked to distinguish `supported`, `installed`, `available` and
     supported   codecalc knows this language; nothing for it resolves here
     installed   its command resolves on the sandbox PATH and is executable
     unhealthy   its command is there and cannot run: not executable, a link
-                that cannot be followed, or run and failed
+                that cannot be followed, a named pipe, or run and failed
     available   it was actually RUN here and answered
 
 `available` is the only one that requires executing the runtime, and there are
@@ -180,10 +180,18 @@ def primary_command(entry: dict, name: str | None = None) -> str:
 #: How the `detail` of a PATH entry that cannot be followed starts. The
 #: remedies pick those rows out by it, to name each one with its reason.
 _UNFOLLOWABLE = "cannot follow the link"
+_NOT_A_FILE = "cannot run"
+
+
+def _shown(path: Path) -> str:
+    """`path` for a message. A folder name that is not UTF-8 arrives as
+    surrogates, which a strict stdout cannot encode: the text report would die
+    printing this line."""
+    return str(path).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _passed_over(candidate: Path) -> tuple[bool, str | None]:
-    """`(broken, detail)` for a PATH entry `shutil.which()` did not return.
+    """`(broken, detail)` for a PATH entry `registry.which()` did not return.
 
     lstat first, then stat, and never `Path.is_file()`: that raised on a link
     into a folder this user cannot read (Bun under root's home, linked into
@@ -207,19 +215,21 @@ def _passed_over(candidate: Path) -> tuple[bool, str | None]:
         return False, None
     except OSError as exc:
         # Permission denied or a link loop.
-        # A folder name that is not UTF-8 arrives as surrogates, which a strict
-        # stdout cannot encode: the text report would die printing this line.
-        shown = str(candidate).encode("utf-8", "backslashreplace").decode("utf-8")
-        return True, f"{_UNFOLLOWABLE} {shown}: {exc.strerror}"
-    return stat.S_ISREG(mode), None
+        return True, f"{_UNFOLLOWABLE} {_shown(candidate)}: {exc.strerror}"
+    if stat.S_ISREG(mode):
+        return True, None
+    # A folder that shares the runtime's name is not the runtime, as in a shell.
+    if stat.S_ISDIR(mode):
+        return False, None
+    kind = "a named pipe" if stat.S_ISFIFO(mode) else "not a regular file"
+    return True, f"{_NOT_A_FILE}: {_shown(candidate)} is {kind}"
 
 
 def _runtime_status(cmd: str) -> tuple[str, str | None, str | None]:
     """`(status, resolved_path, detail)` from resolution alone — no execution."""
     if not cmd:
         return "supported", None, None
-    runtime_path = registry.runtime_path()
-    path = shutil.which(cmd, path=runtime_path)
+    path = registry.which(cmd)
     if path is not None:
         return "installed", path, None
 
@@ -237,9 +247,7 @@ def _runtime_status(cmd: str) -> tuple[str, str | None, str | None]:
     # So the fallback scan is a SECOND pass, deliberately after which(): which()
     # handles PATHEXT on Windows and this does not, and getting that wrong would
     # trade a rare state for a common platform.
-    for directory in runtime_path.split(os.pathsep):
-        if not directory:
-            continue
+    for directory in registry.search_folders():
         candidate = Path(directory) / cmd
         broken, detail = _passed_over(candidate)
         if broken:
@@ -496,12 +504,6 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
             })
             continue
         status, path, path_detail = _runtime_status(cmd)
-        # A wrapped plan needs its shell AS WELL as its tool. The tool
-        # resolving while bash is absent (minimal containers) is still a plan
-        # that cannot run, and `installed` would overstate it.
-        if (name in registry.SHELL_WRAPPED and status == "installed"
-                and shutil.which("bash", path=registry.runtime_path()) is None):
-            status, path = "supported", None
         # A plan whose `run` step needs a SECOND, different tool is not truly
         # installed until THAT resolves too — kotlin's `run` launches
         # `java -jar ...`, and `kotlinc` resolving says nothing about whether
@@ -509,12 +511,22 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
         # is exactly the bug: `command` read `"java"` before this file's fix,
         # so kotlin advertised installed from a JRE with no Kotlin toolchain
         # anywhere on the host. See registry.secondary_command's docstring.
-        missing_secondary = None
-        secondary = registry.secondary_command(registry.LANGUAGES[name])
-        if (status == "installed" and secondary is not None
-                and shutil.which(secondary, path=registry.runtime_path()) is None):
-            missing_secondary = secondary
-            status, path = "supported", None
+        # A wrapped plan needs its shell the same way: its tool resolving while
+        # bash is absent (minimal containers) is still a plan that cannot run.
+        second_detail = None
+        second = ("bash" if name in registry.SHELL_WRAPPED
+                  else registry.secondary_command(registry.LANGUAGES[name]))
+        if status == "installed" and second is not None:
+            second_status, second_path, why = _runtime_status(second)
+            if second_status != "installed":
+                status, path = "supported", None
+                second_detail = f"{cmd!r} resolves, but {name}'s run step also needs {second!r}"
+                if second_path is None:
+                    second_detail += (f", which was not found on PATH — "
+                                      f"install it to run {name}")
+                else:  # there, and it cannot run
+                    why = why or f"{_shown(Path(second_path))} is not executable"
+                    second_detail += f", which cannot run here ({why})"
         # `version` is present on every row so a caller never has to branch on
         # the key's existence, and is None unless it was actually read. Under
         # --deep only, for the same reason `available` is: asking 31 runtimes
@@ -535,10 +547,8 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
             row["detail"] = path_detail
         if probe_error and _BUDGET_TAG in probe_error:
             budget_skipped += 1
-        if missing_secondary:
-            row["detail"] = (f"{cmd!r} resolves, but {name}'s run step also "
-                             f"needs {missing_secondary!r}, which was not "
-                             f"found on PATH — install it to run {name}")
+        if second_detail:
+            row["detail"] = second_detail
         if deep and status == "installed":
             # How long the version probe took, total across every attempt
             # (including a timed-out one that got retried) — a runner-speed
@@ -1146,12 +1156,12 @@ def _runtime_remedies(runtimes: list) -> list[str]:
         if r["status"] == "installed" and r.get("probe_error"):
             out.append(f"{r['name']}: version probe failed; the runtime may "
                        f"still work ({r['probe_error'][:100]})")
-    unfollowable = [r for r in runtimes
-                    if r["status"] == "unhealthy"
-                    and (r.get("detail") or "").startswith(_UNFOLLOWABLE)]
-    for r in unfollowable:
+    explained = [r for r in runtimes
+                 if r["status"] == "unhealthy"
+                 and (r.get("detail") or "").startswith((_UNFOLLOWABLE, _NOT_A_FILE))]
+    for r in explained:
         out.append(f"{r['name']}: {r['detail']}")
-    named = probed_broken_names | {r["name"] for r in unfollowable}
+    named = probed_broken_names | {r["name"] for r in explained}
     unhealthy = [r["name"] for r in runtimes
                  if r["status"] == "unhealthy" and r["name"] not in named]
     if unhealthy:

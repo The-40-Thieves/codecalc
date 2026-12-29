@@ -21,6 +21,7 @@ enforced.
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -102,14 +103,18 @@ def _binary_candidates() -> list[str]:
     return [str(root / n) for root in roots for n in names]
 
 
+def _usable_binary(path: str) -> bool:
+    """`os.access` FIRST: it answers False for a path inside a folder this user
+    may not read, where `Path.is_file` RAISES before Python 3.14. This runs at
+    import, so that took doctor down with it."""
+    return os.access(path, os.X_OK) and Path(path).is_file()
+
+
 def _rust_binary() -> str | None:
     env = os.environ.get("CODECALC_EXEC_BIN")
-    if env and Path(env).is_file() and os.access(env, os.X_OK):
+    if env and _usable_binary(env):
         return env
-    for cand in _binary_candidates():
-        if Path(cand).is_file() and os.access(cand, os.X_OK):
-            return cand
-    return None
+    return next(filter(_usable_binary, _binary_candidates()), None)
 
 
 # ── Python fallback (used only when the Rust binary is absent) ─────────────
@@ -203,7 +208,7 @@ def _env(pythonpath: str | None = None, extra: dict[str, str] | None = None) -> 
         env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_ALLOWLIST_NT}
     else:
         env = {k: v for k, v in os.environ.items() if k in _ENV_ALLOWLIST}
-    env["PATH"] = registry.runtime_path()
+    env["PATH"] = registry.search_path()
     env["PYTHONUNBUFFERED"] = "1"
     # Force UTF-8 stdio on Python subprocesses (Windows console code pages
     # otherwise crash on non-ASCII writes via UnicodeEncodeError; THE-1012).
@@ -439,7 +444,7 @@ def _reap_group(proc: subprocess.Popen) -> None:
     `proc.pid` IS the process group id: `start_new_session=True` at spawn (or
     `CREATE_NEW_PROCESS_GROUP` on Windows) makes this child a new session/job
     leader, so pgid == pid by construction. That is what makes this safe to
-    call after `proc.poll()` has already reaped the leader on the normal-exit
+    call after `proc.wait()` has already reaped the leader on the normal-exit
     path — `os.getpgid(proc.pid)` would raise ProcessLookupError on an
     already-reaped pid before the signal was ever sent; the numeric id needs
     no live process to look up.
@@ -742,29 +747,37 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
             threading.Thread(target=out_reader.drain, daemon=True),
             threading.Thread(target=err_reader.drain, daemon=True),
         ]
-        for t in threads:
-            t.start()
-
-        # Polled, so the wall clock is checked on a fixed tick. The only kill
-        # left in this loop is the wall-clock timeout.
-        deadline = time.monotonic() + timeout
-        timed_out = False
-        while proc.poll() is None:
-            if time.monotonic() >= deadline:
-                timed_out = True
-                _kill_group(proc)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    # Killed but not gone yet; the caller is not kept waiting.
-                    pass
-                break
-            time.sleep(0.02)
+        # A thread blocks on the child and this one waits for the thread, so the
+        # end of the run is noticed when it happens. This was a 20 ms polling
+        # loop, which rounded every short run up to the next tick, and
+        # `proc.wait(timeout=...)` is itself a polling loop on POSIX before
+        # Python 3.15. The only kill here is still the wall-clock timeout.
+        waiter = threading.Thread(target=proc.wait, daemon=True)
+        try:
+            for t in (*threads, waiter):
+                t.start()
+        except BaseException:
+            # "can't start new thread": the program is already running, and with
+            # this frame gone nothing would hold its clock or drain its pipes.
+            _kill_group(proc)
+            _reap_group(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                # Killed but not gone yet; the caller is not kept waiting.
+                pass
+            raise
+        waiter.join(min(timeout, threading.TIMEOUT_MAX))
+        timed_out = waiter.is_alive()
+        if timed_out:
+            _kill_group(proc)
+            # Bounded: if it is killed but not gone yet, the caller is not kept
+            # waiting.
+            waiter.join(timeout=5)
 
         # #207: reap the whole group here, unconditionally, covering the
-        # NORMAL-exit case the loop above never touches — `proc.poll()` turns
-        # non-None almost immediately for a payload that just backgrounds a
-        # child and returns 0, so neither branch above ever runs.
+        # NORMAL-exit case the timeout above never touches: a payload that
+        # just backgrounds a child and returns 0 ends the wait at once.
         #
         # Placed BEFORE the thread joins below, not after: a descendant that
         # does not redirect its own stdout/stderr inherits proc's pipe fds
@@ -1106,6 +1119,14 @@ def _fallback_budget_exhausted(name: str, *, compile_ms: int, total_ms: int,
             "backend": "python"}
 
 
+#: `error` when codecalc fails to set up a run's own input and output. Kept equal
+#: to main.rs's `runner_error`, and worded to match none of errors.py's message
+#: hints, so it classifies as `internal`. The reason is in `stderr`: "Too many
+#: open files" would match one and tell the caller to raise a ceiling.
+_RUNNER_IO_ERROR = ("codecalc could not set up its own I/O for the {phase} phase; "
+                    "stderr has the reason")
+
+
 def _runtime_unavailable_result(name: str, phase: str, argv: list[str], exc: OSError,
                                 workdir: str, started: float, no_net: bool) -> dict:
     """The documented result shape for a runtime/compiler that failed to spawn.
@@ -1123,6 +1144,29 @@ def _runtime_unavailable_result(name: str, phase: str, argv: list[str], exc: OSE
     """
     missing = argv[0] if argv else "?"
     detail = f"runtime unavailable for the {phase} phase of {name!r}: {missing!r} ({exc})"
+    error = detail
+    if exc.errno in (errno.EMFILE, errno.ENFILE):
+        # Popen could not open its pipes, so the runtime was never looked at.
+        detail = f"cannot create I/O pipes: {exc}"
+        error = _RUNNER_IO_ERROR.format(phase=phase)
+    return _not_started_result(name, phase, detail, error, workdir, started, no_net)
+
+
+def _stdin_not_stored_result(language: str, exc: OSError, workdir: str | None,
+                             started: float) -> dict:
+    """The native backend reads stdin from a file, and that file could not be
+    written: a full disk, no free descriptor. Nothing was started."""
+    name = registry.canonical(language) or language
+    result = _not_started_result(
+        name, "run", f"cannot store stdin: {exc}", _RUNNER_IO_ERROR.format(phase="run"),
+        workdir or "", started, no_net=False)
+    result["backend"] = "rust"
+    return result
+
+
+def _not_started_result(name: str, phase: str, detail: str, error: str,
+                        workdir: str, started: float, no_net: bool) -> dict:
+    """The full result shape for a run in which no program was started."""
     elapsed_ms = int((time.monotonic() - started) * 1000)
     return {
         "ok": False, "language": name, "phase": phase,
@@ -1155,7 +1199,7 @@ def _runtime_unavailable_result(name: str, phase: str, argv: list[str], exc: OSE
         "stdout_bytes": None,
         "stderr_bytes": None,
         "backend": "python",
-        "error": detail,
+        "error": error,
     }
 
 
@@ -1352,7 +1396,7 @@ def _reset_run_scratch_dir(workdir: str) -> Path:
 
 def _resolve_argv0(cmd: str) -> str | None:
     """Resolve `cmd` against the SANDBOX's own PATH convention
-    (`registry.runtime_path()`) rather than leaving it to the OS loader.
+    (`registry.search_path()`) rather than leaving it to the OS loader.
 
     `subprocess.Popen` raising `FileNotFoundError` when `cmd` is not on
     `env["PATH"]` gives the same answer for free on POSIX — but not on
@@ -1362,7 +1406,7 @@ def _resolve_argv0(cmd: str) -> str | None:
     path avoids all of these variations." (docs.python.org/3/library/
     subprocess.html, Popen constructor; verified against the current
     documentation before writing this, not from memory.) `env["PATH"]` —
-    set from `registry.runtime_path()` in `_env()` below — is therefore
+    set from `registry.search_path()` in `_env()` below — is therefore
     INERT for RESOLUTION purposes on Windows, even though it correctly
     becomes the child's own PATH once the process has actually started.
 
@@ -1390,7 +1434,7 @@ def _resolve_argv0(cmd: str) -> str | None:
     anyway (a fast compile failure where a timeout was expected). With
     the absolute path in `argv[0]`, the loader has nothing left to search.
     """
-    return shutil.which(cmd, path=registry.runtime_path())
+    return registry.which(cmd)
 
 
 def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10,
@@ -1644,7 +1688,8 @@ def _require_native_or_die() -> None:
         return
     raise RuntimeError(
         f"{REQUIRE_NATIVE_ENV} is set, but no usable codecalc-exec binary was "
-        f"found (checked $CODECALC_EXEC_BIN and {_binary_candidates()}). "
+        f"found (checked $CODECALC_EXEC_BIN ({os.environ.get('CODECALC_EXEC_BIN') or 'not set'}) "
+        f"and {_binary_candidates()}). "
         "The Python fallback cannot enforce no_net and is not the sandbox this "
         "variable asks for, so codecalc refuses to start rather than downgrade "
         "silently. Build the Rust executor (README: 'Build the Rust core'), "
@@ -1815,6 +1860,114 @@ def no_net_kernel_enforcement_available() -> bool:
         return _NO_NET_KERNEL_ENFORCEMENT
 
 
+def _name_the_failure(result: dict) -> None:
+    """Give a native result that says nothing was started its `error`, for a
+    binary older than this package. Both native paths use it.
+    """
+    # A spawn failure (a missing/uninstalled runtime or compiler)
+    # populated `stderr` on this backend and never an `error`
+    # key, so `errors.ensure_code` — which classifies a failing
+    # result by matching TEXT IN `error`, never `stderr` — had
+    # nothing to match and the result came back `internal`
+    # instead of `runtime_unavailable`. The pure-Python fallback
+    # never had this gap: `_runtime_unavailable_result` always
+    # set `error` for the identical failure.
+    #
+    # A binary built after this fix sets `error` itself (see
+    # `spawn_error` on `executor/src/main.rs`'s `StepResult`), so
+    # this is a FALLBACK for one built before it — reached only
+    # when the binary answered but left `error` unset.
+    #
+    # GATED ON `exit_code == -2` AND `"spawn_error" not in
+    # result` — NOT on stderr text, and, since `exit_code_json`
+    # in main.rs started emitting `-N` (the POSIX signal number)
+    # for a process killed by a signal, NOT on `exit_code == -2`
+    # alone either: SIGINT is signal 2, so a program killed by
+    # SIGINT (`raise(SIGINT)` in C, `os.kill(os.getpid(),
+    # signal.SIGINT)` under the default handler in python) now
+    # legitimately reports `exit_code: -2` too — reproduced by
+    # cross-vendor review, which is exactly the "no process that
+    # actually ran and exited can produce it" invariant this
+    # comment used to state, now false. `-2` is no longer a safe
+    # sentinel on its own.
+    #
+    # `spawn_error` (a THIRD, always-present JSON key on every
+    # binary built after this fix — `null` when nothing spawned
+    # wrong, the message otherwise; see `exit_code_json`'s
+    # sibling in main.rs) is what restores an unambiguous
+    # signal: its ABSENCE is what proves the answering binary
+    # predates this fix and never emits it at all, which is the
+    # only case `exit_code == -2` was ever a safe sentinel for.
+    # A binary built after this fix carries the key on EVERY
+    # result (`null` far more often than not), so this branch
+    # can never fire against one, regardless of what `exit_code`
+    # says — a SIGINT-killed run on a new binary has `exit_code:
+    # -2` AND `spawn_error: null` (verified by test), so the key
+    # being PRESENT at all is what disqualifies it here, not its
+    # value.
+    #
+    # A first draft (before this) matched any `stderr` starting
+    # with "runtime unavailable", and a program that RAN,
+    # printed "Runtime unavailable: my custom database is down"
+    # to its OWN stderr and exited 7 came back classified
+    # `runtime_unavailable` with the install remedy — the
+    # program's own message overwriting `error` and a genuine
+    # exit status silently reclassified as a Rust internal
+    # detail. `error`/`phase` unset is the same "answered but
+    # pre-fix" shape check as before, now secondary to the two
+    # gates above rather than load-bearing on their own.
+    #
+    # `spawn_error` is popped below regardless of which branch
+    # fires: it is a wire-level marker between this function and
+    # the Rust binary, never part of the published envelope —
+    # the fallback backend has no such key, so leaving it in
+    # would break `scripts/check_parity.py`'s "both backends
+    # return the same keys" gate and would need a schema entry
+    # it does not deserve.
+    #
+    # One failure needs a second test: a binary from between the two fixes does
+    # carry the key, as null, when it could not create its own I/O files. The
+    # byte counts are what a program killed by SIGINT always has and a run that
+    # never started never does.
+    stderr_text = str(result.get("stderr") or "")
+    io_failed = (stderr_text.startswith("cannot create I/O files")
+                 and result.get("stdout_bytes") is None
+                 and result.get("stderr_bytes") is None)
+    if (result.get("ok") is False and not result.get("error")
+            and "phase" in result
+            and result.get("exit_code") == -2
+            and ("spawn_error" not in result or io_failed)):
+        # `exit_code == -2` ALONE already proved this is a spawn
+        # failure — see the block comment above — so `error` is
+        # set from `stderr` unconditionally whenever it has
+        # content (the binary's own worded explanation; every
+        # binary since #280 has one) and a synthesized fallback
+        # only for a binary old enough to have neither (pre-#280,
+        # a bare, wordless spawn failure). The `"runtime
+        # unavailable"`/`"spawn failed"` wording this docstring
+        # used to GATE on is a fact about which binary answered,
+        # not a condition this branch still needs: it holds for
+        # every binary built after main.rs first reported a
+        # spawn failure at all, and stopped being load-bearing
+        # the moment `exit_code == -2` became the real gate.
+        if io_failed:
+            result["error"] = _RUNNER_IO_ERROR.format(phase=result["phase"])
+        else:
+            result["error"] = stderr_text or (
+                f"runtime unavailable for the {result['phase']} phase")
+        # The Rust-internal spawn sentinel carries no meaning to
+        # a caller, who has no way to know it is not a real exit
+        # status. This backend's own payload no longer uses it
+        # (see `spawn_error`'s comment), but a binary built
+        # before that fix still does; normalize it here too, so
+        # the documented convention (`null` — see
+        # docs/contract/README.md) holds regardless of which
+        # binary answered.
+        result["exit_code"] = None
+    # Never part of the published envelope: see above.
+    result.pop("spawn_error", None)
+
+
 def refuse_unencodable(code: str, stdin: str) -> dict | None:
     """The refusal for text that no program can be given, or None.
 
@@ -1856,11 +2009,16 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                 import tempfile as _tf
                 # utf-8 by name: the binary reads this file as UTF-8, and the
                 # default here is the locale's encoding (cp1252 on Windows).
-                with _tf.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                            prefix="codecalc-stdin-",
-                                            suffix=".txt", delete=False) as f:
-                    stdin_path = f.name  # first: a write that fails leaves a file to remove
-                    f.write(stdin)
+                started = time.monotonic()
+                try:
+                    with _tf.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                                prefix="codecalc-stdin-",
+                                                suffix=".txt", delete=False) as f:
+                        stdin_path = f.name  # first: a write that fails leaves a file to remove
+                        f.write(stdin)
+                except OSError as exc:
+                    return _ensure_strict_profile_disclosure(
+                        _stdin_not_stored_result(language, exc, workdir, started))
                 stdin_args = ["--stdin-file", stdin_path]
             else:
                 stdin_args = []
@@ -1909,95 +2067,7 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                 # older build that never reported the field at all — a caller
                 # could not tell "rust, unreported" from "rust, not present".
                 result["backend"] = "rust"
-                # A spawn failure (a missing/uninstalled runtime or compiler)
-                # populated `stderr` on this backend and never an `error`
-                # key, so `errors.ensure_code` — which classifies a failing
-                # result by matching TEXT IN `error`, never `stderr` — had
-                # nothing to match and the result came back `internal`
-                # instead of `runtime_unavailable`. The pure-Python fallback
-                # never had this gap: `_runtime_unavailable_result` always
-                # set `error` for the identical failure.
-                #
-                # A binary built after this fix sets `error` itself (see
-                # `spawn_error` on `executor/src/main.rs`'s `StepResult`), so
-                # this is a FALLBACK for one built before it — reached only
-                # when the binary answered but left `error` unset.
-                #
-                # GATED ON `exit_code == -2` AND `"spawn_error" not in
-                # result` — NOT on stderr text, and, since `exit_code_json`
-                # in main.rs started emitting `-N` (the POSIX signal number)
-                # for a process killed by a signal, NOT on `exit_code == -2`
-                # alone either: SIGINT is signal 2, so a program killed by
-                # SIGINT (`raise(SIGINT)` in C, `os.kill(os.getpid(),
-                # signal.SIGINT)` under the default handler in python) now
-                # legitimately reports `exit_code: -2` too — reproduced by
-                # cross-vendor review, which is exactly the "no process that
-                # actually ran and exited can produce it" invariant this
-                # comment used to state, now false. `-2` is no longer a safe
-                # sentinel on its own.
-                #
-                # `spawn_error` (a THIRD, always-present JSON key on every
-                # binary built after this fix — `null` when nothing spawned
-                # wrong, the message otherwise; see `exit_code_json`'s
-                # sibling in main.rs) is what restores an unambiguous
-                # signal: its ABSENCE is what proves the answering binary
-                # predates this fix and never emits it at all, which is the
-                # only case `exit_code == -2` was ever a safe sentinel for.
-                # A binary built after this fix carries the key on EVERY
-                # result (`null` far more often than not), so this branch
-                # can never fire against one, regardless of what `exit_code`
-                # says — a SIGINT-killed run on a new binary has `exit_code:
-                # -2` AND `spawn_error: null` (verified by test), so the key
-                # being PRESENT at all is what disqualifies it here, not its
-                # value.
-                #
-                # A first draft (before this) matched any `stderr` starting
-                # with "runtime unavailable", and a program that RAN,
-                # printed "Runtime unavailable: my custom database is down"
-                # to its OWN stderr and exited 7 came back classified
-                # `runtime_unavailable` with the install remedy — the
-                # program's own message overwriting `error` and a genuine
-                # exit status silently reclassified as a Rust internal
-                # detail. `error`/`phase` unset is the same "answered but
-                # pre-fix" shape check as before, now secondary to the two
-                # gates above rather than load-bearing on their own.
-                #
-                # `spawn_error` is popped below regardless of which branch
-                # fires: it is a wire-level marker between this function and
-                # the Rust binary, never part of the published envelope —
-                # the fallback backend has no such key, so leaving it in
-                # would break `scripts/check_parity.py`'s "both backends
-                # return the same keys" gate and would need a schema entry
-                # it does not deserve.
-                if (result.get("ok") is False and not result.get("error")
-                        and "phase" in result
-                        and result.get("exit_code") == -2
-                        and "spawn_error" not in result):
-                    # `exit_code == -2` ALONE already proved this is a spawn
-                    # failure — see the block comment above — so `error` is
-                    # set from `stderr` unconditionally whenever it has
-                    # content (the binary's own worded explanation; every
-                    # binary since #280 has one) and a synthesized fallback
-                    # only for a binary old enough to have neither (pre-#280,
-                    # a bare, wordless spawn failure). The `"runtime
-                    # unavailable"`/`"spawn failed"` wording this docstring
-                    # used to GATE on is a fact about which binary answered,
-                    # not a condition this branch still needs: it holds for
-                    # every binary built after main.rs first reported a
-                    # spawn failure at all, and stopped being load-bearing
-                    # the moment `exit_code == -2` became the real gate.
-                    stderr_text = str(result.get("stderr") or "")
-                    result["error"] = stderr_text or (
-                        f"runtime unavailable for the {result['phase']} phase")
-                    # The Rust-internal spawn sentinel carries no meaning to
-                    # a caller, who has no way to know it is not a real exit
-                    # status. This backend's own payload no longer uses it
-                    # (see `spawn_error`'s comment), but a binary built
-                    # before that fix still does; normalize it here too, so
-                    # the documented convention (`null` — see
-                    # docs/contract/README.md) holds regardless of which
-                    # binary answered.
-                    result["exit_code"] = None
+                _name_the_failure(result)
                 # `no_net` disclosure keys off the Rust binary's own verdict.
                 # The binary emits `no_net_best_effort_shim` when only
                 # the bypassable LD_PRELOAD/dyld symbol shim held (macOS, or a
@@ -2017,12 +2087,6 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                         unenforced[:] = [u for u in unenforced
                                          if u != "no_net_best_effort_shim"]
                         unenforced.append(_NO_NET_BEST_EFFORT)
-                # Wire-level marker between this function and the Rust
-                # binary only — see the block comment above the `-2` gate
-                # for why it exists. Never part of the published envelope:
-                # popped unconditionally (a no-op on an old binary, which
-                # never set it), whether or not the compat branch fired.
-                result.pop("spawn_error", None)
                 return _ensure_strict_profile_disclosure(result)
             return {"ok": False, "error": f"executor produced invalid output: {err[:200]!r}"}
         except Exception as exc:
@@ -2097,12 +2161,17 @@ async def execute_stream(spec, on_progress=None) -> dict:
         if spec.no_net:
             args += ["--no-net"]
         if spec.stdin:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8",  # as the binary reads it
-                prefix="cc-stdin-", suffix=".txt", delete=False
-            ) as stdin_file:
-                stdin_path = stdin_file.name
-                stdin_file.write(spec.stdin)
+            started = time.monotonic()
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8",  # as the binary reads it
+                    prefix="cc-stdin-", suffix=".txt", delete=False
+                ) as stdin_file:
+                    stdin_path = stdin_file.name
+                    stdin_file.write(spec.stdin)
+            except OSError as exc:
+                return contract.stamp(_ensure_strict_profile_disclosure(
+                    _stdin_not_stored_result(spec.language, exc, str(workdir), started)))
             args += ["--stdin-file", stdin_path]
 
         proc = await asyncio.create_subprocess_exec(
@@ -2162,11 +2231,7 @@ async def execute_stream(spec, on_progress=None) -> dict:
         result["streamed_partial"] = partial
         result["streamed"] = True
         result["backend"] = "rust"
-        # Same wire-level marker `_execute_uncontracted` pops: this path
-        # reads the binary's JSON directly rather than through it, and
-        # was the one tool surface (`execute_code_stream`) still handing
-        # the key to a caller. Never part of the published envelope.
-        result.pop("spawn_error", None)
+        _name_the_failure(result)
         return contract.stamp(_ensure_strict_profile_disclosure(result))
     except Exception as exc:
         return contract.stamp({"ok": False, "error": f"stream failed: {exc}"})
@@ -2256,7 +2321,9 @@ def probe() -> dict:
         except Exception:
             # Native probe failed or unavailable; fall through to Python runtime probe.
             pass
-    # Python fallback: check the primary command of each language
+    # Python fallback: check the primary command of each language, on the SANDBOX
+    # PATH — the one doctor and every real run use. This server's own PATH can
+    # hold tools the sandbox cannot reach, and miss the ones it can.
     out = {}
     for name, entry in registry.LANGUAGES.items():
         # A plan the platform cannot run is unavailable regardless of what is
@@ -2267,15 +2334,9 @@ def probe() -> dict:
             out[name] = False
             continue
         if name in registry.SHELL_WRAPPED:
-            # Resolved against the SANDBOX PATH, same as doctor's
-            # _runtime_status — executed code runs on runtime_path(), so
-            # probing the server's ambient PATH would report tools the
-            # sandbox cannot actually reach (caught by a restricted-PATH
-            # simulation of a hosted runner).
-            sandbox_path = registry.runtime_path()
             tool = registry.WRAPPED_TOOL[name]
-            out[name] = (shutil.which(tool, path=sandbox_path) is not None
-                         and shutil.which("bash", path=sandbox_path) is not None)
+            out[name] = (registry.which(tool) is not None
+                         and registry.which("bash") is not None)
             continue
         # The compile tool when there is a compile step, otherwise what `run`
         # launches; `secondary_command` below is the second check.
@@ -2285,7 +2346,7 @@ def probe() -> dict:
             cmd = "bash"
         if cmd.startswith(("bash", "sh")):
             cmd = "bash"
-        resolved = shutil.which(cmd) is not None
+        resolved = registry.which(cmd) is not None
         # A plan whose `run` step needs a SECOND, different tool (kotlin:
         # `kotlinc` resolving says nothing about whether `java` is present)
         # is not available until THAT resolves too — see
@@ -2294,6 +2355,6 @@ def probe() -> dict:
         # tests/test_platform_contract.py gates.
         secondary = registry.secondary_command(entry)
         if resolved and secondary is not None:
-            resolved = shutil.which(secondary) is not None
+            resolved = registry.which(secondary) is not None
         out[name] = resolved
     return out

@@ -284,6 +284,59 @@ else:
           _py_row(_rep).get("status") == "installed",
           f"-> {_py_row(_rep).get('status')}")
 
+    # A named pipe passes shutil.which()'s test, "exists and is executable, and
+    # is no directory", so it read `installed` (THE-2214).
+    (_links / "pipe").mkdir()
+    os.mkfifo(_links / "pipe" / "python3")
+    (_links / "pipe" / "python3").chmod(0o755)
+    _rep, _ = _report_on(str(_links / "pipe"))
+    _row = _py_row(_rep)
+    check("an executable named pipe is `unhealthy`, not `installed`",
+          _row.get("status") == "unhealthy", f"-> {_row.get('status')}")
+    check("...and its row says that it is a named pipe",
+          "python3 is a named pipe" in _row.get("detail", ""), f"-> {_row.get('detail')}")
+    check("...and so does its own remedy line",
+          any(r.startswith("python3: ") and "is a named pipe" in r for r in _rep["remedies"]),
+          f"-> {_rep['remedies'][-3:]}")
+    check("...and the report validates", not errors_for(_rep))
+    registry.runtime_path = lambda: str(_links / "pipe")
+    executor._rust, _saved = None, executor._rust
+    try:
+        check("...and the fallback does not offer the language",
+              executor.probe()["python3"] is False)
+    finally:
+        registry.runtime_path, executor._rust = _saved_path, _saved
+    _rep, _ = _report_on(os.pathsep.join([str(_links / "pipe"), str(_good)]))
+    check("a named pipe does not hide a working runtime later on PATH",
+          (_py_row(_rep).get("status"), _py_row(_rep).get("path"))
+          == ("installed", str(_good / "python3")), f"-> {_py_row(_rep)}")
+
+    # A language that needs two tools: when the second is there and cannot run,
+    # the row gives that reason, not "not found" (THE-2214).
+    def _second_tool(lang: str, first: str, second: str, reason: str, make) -> None:
+        two = pathlib.Path(_tf.mkdtemp(prefix="two-", dir=_links))
+        (two / first).symlink_to(sys.executable)
+        make(two / second)
+        rep, _ = _report_on(str(two))
+        row = next((r for r in rep["runtimes"] if r["name"] == lang), {})
+        said = row.get("detail", "")
+        check(f"{lang} with a {second} that cannot run ({reason}): the row gives the reason",
+              row.get("status") == "supported" and str(two / second) in said
+              and reason in said and "not found" not in said, f"-> {row}")
+        check("...and so does the remedy",
+              any(r == f"{lang}: {said}" for r in rep["remedies"]), f"-> {rep['remedies'][-3:]}")
+        check("...and the report validates", not errors_for(rep))
+
+    for _lang, _first, _second in (("kotlin", "kotlinc", "java"), ("gleam", "gleam", "bash")):
+        _second_tool(_lang, _first, _second, "cannot follow the link",
+                     lambda p: p.symlink_to(p.name))
+        _second_tool(_lang, _first, _second, "is not executable",
+                     lambda p: (p.write_text("", encoding="utf-8"), p.chmod(0o644)))
+        _second_tool(_lang, _first, _second, "is a named pipe",
+                     lambda p: (os.mkfifo(p), p.chmod(0o755)))
+        _second_tool(_lang, _first, _second, "is a named pipe",
+                     lambda p: (os.mkfifo(p), p.chmod(0o644)))
+
     _locked = _links / "locked"
     _locked.mkdir()
     (_locked / "python3").symlink_to(sys.executable)
@@ -295,6 +348,9 @@ else:
             print("SKIP unreadable runtime — this user (root) reads everything")
         else:
             _check_unfollowable("a link into an unreadable folder", _links / "denied")
+
+            _second_tool("kotlin", "kotlinc", "java", "Permission denied",
+                         lambda p: p.symlink_to(_locked / "python3"))
 
             # A PATH folder this user cannot search says nothing about what is
             # in it, so nothing there is "installed but broken".

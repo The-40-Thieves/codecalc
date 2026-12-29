@@ -518,11 +518,13 @@ jobs:
           # Python fallback, passing, with nothing measured.
           export CODECALC_REQUIRE_NATIVE=1
           cd ..
+          failed=()
           drive() {
             local name="$1"; shift
             uv run --no-sync --no-build python "$@" > "$name.log" 2>&1 || {
               echo "::warning::$name failed on the instrumented binary; coverage is still reported"
               grep -a '^FAIL' "$name.log" || tail -n 20 "$name.log"
+              failed+=("$name")
             }
           }
           drive contract_check scripts/contract_check.py "$CODECALC_EXEC_BIN"
@@ -533,6 +535,11 @@ jobs:
           cd executor
           cargo llvm-cov report --lcov --output-path lcov.info
           cargo llvm-cov report --summary-only | tee coverage-summary.txt
+          # A suite that failed may have stopped early: the figures then miss
+          # what it had still to run, and whoever reads them should know.
+          if ((${#failed[@]})); then
+            echo "Failed, so counted only as far as they ran: ${failed[*]}" | tee -a coverage-summary.txt
+          fi
 
           {
             echo '### Rust unit tests'; echo '```'; cat coverage-unit.txt; echo '```'

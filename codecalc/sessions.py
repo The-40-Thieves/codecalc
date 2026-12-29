@@ -3946,9 +3946,8 @@ def _confinement_paths(workdir: Path, proto_file: Path | None) -> tuple[list[str
         "/proc",
         "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random",
     ]
-    path = registry.runtime_path()
     for exe in ("python3", "node"):
-        found = shutil.which(exe, path=path)
+        found = registry.which(exe)
         if not found:
             continue
         unresolved = Path(found)

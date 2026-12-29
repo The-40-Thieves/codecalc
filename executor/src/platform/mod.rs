@@ -99,6 +99,16 @@ pub struct Wait {
     pub unenforced: Vec<&'static str>,
 }
 
+/// Did this fail because the process, or the machine, has no file descriptor
+/// (on Windows, no handle) left?
+pub fn out_of_descriptors(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EMFILE, libc::ENFILE];
+    #[cfg(windows)]
+    let codes = [windows_sys::Win32::Foundation::ERROR_TOO_MANY_OPEN_FILES as i32];
+    e.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
 /// Where the network-blocking shim lives, if this platform has one.
 pub fn no_net_shim(exe_dir: &Path) -> Option<std::path::PathBuf> {
     let name = if cfg!(target_os = "macos") {

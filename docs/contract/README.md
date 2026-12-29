@@ -1,7 +1,16 @@
 # The codecalc result contract
 
-**Current version: `1.24.0`** · Schema: [`result-v1.schema.json`](result-v1.schema.json) ·
+**Current version: `1.25.0`** · Schema: [`result-v1.schema.json`](result-v1.schema.json) ·
 Source of truth: [`codecalc/contract.py`](../../codecalc/contract.py)
+
+`1.25.0` is a MINOR bump over `1.24.0`. A run whose own input and output codecalc
+could not set up (a full disk, no free file descriptors) now reports `error`,
+`exit_code: null` and `code: internal` on both backends. The native backend
+reported `exit_code: -2` and no code, which reads as a program killed by SIGINT;
+the fallback reported a missing runtime or `resource_exhausted`. A stdin that
+cannot be stored or read back in full gives the same `error` and `code`, where
+the program used to run on the part that was there. No field was added or removed
+and no enum changed.
 
 `1.24.0` is a MINOR bump over `1.23.0`. A `compare_execution` result says
 whether the languages printed the same thing:
@@ -1400,6 +1409,13 @@ shape with `"phase": "compile"` instead. `stdout_bytes`/`stderr_bytes` are
 `null` rather than `0` on EITHER phase — nothing spawned, so there is no
 program output to have counted (see "Truncation, and how much was cut"
 above).
+
+The same shape reports codecalc failing to set up a run's own input and output
+(a full disk, no free file descriptors). Nothing ran there either, so
+`exit_code` and both byte counts are `null`, but no runtime is missing: `error`
+says `codecalc could not set up its own I/O for the run phase; stderr has the
+reason`, `stderr` carries the operating system's reason, and the code is
+`internal`.
 
 ### Rejected before execution
 

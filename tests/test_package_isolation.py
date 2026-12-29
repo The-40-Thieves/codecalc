@@ -21,8 +21,11 @@ and would, if it regressed, do the very damage it is checking for.
 
 from __future__ import annotations
 
+import os
 import pathlib
+import shutil
 import sys
+import tempfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -447,6 +450,52 @@ else:
     check("  ...naming UDP where the ABI cannot restrict it",
           _ll.abi_version() >= 10 or "install_udp_egress_unrestricted" in _reasons,
           f"-> ABI {_ll.abi_version()} reasons={_reasons}")
+
+# ── what is found, granted and started is one file ──────────────────────────
+# The check for the manager read the whole runtime path and the process got the
+# absolute folders of it, so a manager in a relative folder passed the check and
+# then did not start, or another one started than was given access.
+if os.name == "nt":
+    print("SKIP the manager that is found is the one that runs: the stand-ins are shell scripts")
+else:
+    _dir = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-manager-"))
+    _saved = {k: os.environ.get(k) for k in ("PATH", "CODECALC_RUNTIME_PATH")}
+    _saved_cwd, _saved_root = pathlib.Path.cwd(), packages.CACHE_ROOT
+    try:
+        for _name in ("relative", "absolute"):
+            (_dir / _name).mkdir()
+            (_dir / _name / "bun").write_text(f"#!/bin/sh\necho {_name} \"$0\" > who\n",
+                                              encoding="utf-8")
+            (_dir / _name / "bun").chmod(0o755)
+        os.chdir(_dir)
+        packages.CACHE_ROOT = _dir / "cache"
+        os.environ["PATH"] = "/usr/bin:/bin"
+        os.environ["CODECALC_RUNTIME_PATH"] = f"relative:{_dir / 'absolute'}:/usr/bin:/bin"
+        _r = packages.install("bun", "left-pad")
+        _who = _dir / "cache" / "who"
+        check("the manager that is found is the one that runs, by its whole path",
+              _who.exists() and _who.read_text().strip() == f"absolute {_dir / 'absolute' / 'bun'}",
+              f"-> {_r}")
+        os.environ["CODECALC_RUNTIME_PATH"] = "relative:/usr/bin:/bin"
+        _r = packages.install("bun", "left-pad")
+        check("one that only a relative folder has is not found, and says so",
+              _r.get("ok") is False and "not found" in (_r.get("error") or ""), f"-> {_r}")
+        # The server's own PATH is the second place to look. An install runs in
+        # another folder, so what is found there has to be named in full.
+        os.environ["PATH"] = "relative:/usr/bin:/bin"
+        os.environ["CODECALC_RUNTIME_PATH"] = "/usr/bin:/bin"
+        _r = packages.install("bun", "left-pad")
+        check("one from a relative folder of the server's PATH starts from there",
+              _r.get("ok") is True and _who.read_text().split()[0] == "relative", f"-> {_r}")
+    finally:
+        os.chdir(_saved_cwd)
+        packages.CACHE_ROOT = _saved_root
+        for _k, _v in _saved.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+        shutil.rmtree(_dir, ignore_errors=True)
 
 print(f"\n=== {len(FAILS)} FAILURE(S) ===" if FAILS else
       "\n=== PACKAGE INSTALLS ARE WORKSPACE-SCOPED ===")

@@ -311,6 +311,14 @@ _DEVICE_NODES = ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random")
 WIN_INSTALL_CONFINE_ENV = "CODECALC_WIN_INSTALL_CONFINE"
 
 
+def _manager(bin_: str) -> str | None:
+    """The package manager an install uses: on the path a run searches, else on
+    the server's own. Asked once for all: what is found, granted and started has
+    to be the same file, and a whole path: an install runs in another folder."""
+    found = executor.registry.which(bin_) or shutil.which(bin_)
+    return found and str(pathlib.Path(found).absolute())
+
+
 def _confinement(bin_: str, workspace: str, env: dict, language: str) -> tuple:
     """(cmd_prefix, preexec_fn, unenforced): confining the installer to its
     workspace, however THIS platform can do it.
@@ -414,7 +422,7 @@ def _landlock_confinement(bin_: str, workspace: str, env: dict, language: str) -
                   "~/.local/share/uv"):
         if store:
             readable.append(str(pathlib.Path(store).expanduser()))
-    resolved = shutil.which(bin_, path=executor.registry.runtime_path()) or shutil.which(bin_)
+    resolved = _manager(bin_)
     if resolved:
         # Two levels up from <prefix>/bin/<tool> is the toolchain root, which is
         # what a runtime actually needs — node reaches its own lib/, uv reaches
@@ -491,7 +499,7 @@ def _macos_confinement(bin_: str, workspace: str, env: dict, language: str) -> t
     # function.
     readable = ["/usr", "/bin", "/sbin", "/System", "/Library",
                 "/private/etc", "/dev", "/opt"]
-    resolved = shutil.which(bin_, path=executor.registry.runtime_path()) or shutil.which(bin_)
+    resolved = _manager(bin_)
     if resolved:
         real = pathlib.Path(resolved).resolve()
         readable.extend([str(real.parent), str(real.parent.parent)])
@@ -551,8 +559,8 @@ def install(language: str, package: str, session_id: str | None = None,
     if installer is None:
         return {"ok": False, "error": f"no installer defined for '{name}'"}
     bin_, tmpl, env_hint = installer
-    if shutil.which(bin_, path=executor.registry.runtime_path()) is None and \
-            shutil.which(bin_) is None:
+    manager = _manager(bin_)
+    if manager is None:
         return {"ok": False, "error": f"package manager '{bin_}' not found"}
 
     # ARGUMENT INJECTION. `package` lands in an argv array next to the
@@ -658,6 +666,10 @@ def install(language: str, package: str, session_id: str | None = None,
     # {target} AFTER cwd is known. Substituted separately from {pkg} so a package
     # name can never masquerade as the target path.
     cmd = [p.replace("{target}", str(cwd)).replace("{pkg}", spec) for p in tmpl]
+    # The one that was found, not whichever the name leads to on the PATH below.
+    # Not a batch file: cmd.exe would read the package name as part of a command.
+    if not manager.lower().endswith((".bat", ".cmd")):
+        cmd[0] = manager
 
     env = dict(executor._env())
     # {target} in an env hint, not just in argv. Every manager cache is

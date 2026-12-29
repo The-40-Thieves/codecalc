@@ -28,6 +28,7 @@ import asyncio
 import os
 import pathlib
 import re
+import shlex
 import sys
 import tempfile
 
@@ -1505,6 +1506,118 @@ check("shim: ...and spawn_error itself never reaches the returned result "
       "(internal to this JSON handshake only)",
       "spawn_error" not in _new, f"-> {sorted(_new)}")
 
+# ── the executor failing to set up its OWN input and output ───────────────
+# A full disk or an exhausted descriptor table stops the runner before any
+# program starts. It shared the missing runtime's -2, so a binary's answer came
+# back with no code at all and an exit_code that reads as SIGINT; an old binary's
+# was classified by whatever words the folder's name held, and the fallback's as
+# a missing runtime or a ceiling the caller could raise. It is `internal`, and
+# nothing ran, so exit_code is null.
+_old_binary_io_failure = dict(
+    _old_binary_spawn_failure,
+    stderr="cannot create I/O files in /srv/invalid-jobs/.codecalc-run")
+_old_io = _shim_result_for(_old_binary_io_failure)
+check("shim: an OLD binary's I/O set-up failure is internal, whatever the folder is called",
+      _old_io.get("code") == errors.INTERNAL and _old_io.get("exit_code") is None,
+      f"-> code={_old_io.get('code')!r} exit_code={_old_io.get('exit_code')!r}")
+# A binary from between the two fixes sends the same failure WITH the key, as null.
+_mid_io = _shim_result_for(dict(_old_binary_io_failure, spawn_error=None))
+check("shim: ...and so is one from a binary that sends spawn_error: null with it",
+      _mid_io.get("code") == errors.INTERNAL and _mid_io.get("exit_code") is None,
+      f"-> code={_mid_io.get('code')!r} exit_code={_mid_io.get('exit_code')!r}")
+# A program can print those words and be killed by SIGINT; its bytes were counted.
+_sigint_same_words = _shim_result_for(dict(
+    _old_binary_io_failure, spawn_error=None, stdout_bytes=0, stderr_bytes=58))
+check("shim: a program that printed those words and died of SIGINT keeps its -2",
+      _sigint_same_words.get("exit_code") == -2 and "error" not in _sigint_same_words,
+      f"-> {_sigint_same_words.get('exit_code')!r} {_sigint_same_words.get('error')!r}")
+
+
+def _check_io_failure(label: str, r: dict, phase: str) -> None:
+    check(f"{label}: an I/O set-up failure in the {phase} phase is code internal",
+          r.get("code") == errors.INTERNAL and r.get("phase") == phase,
+          f"-> code={r.get('code')!r} phase={r.get('phase')!r} error={r.get('error')!r}")
+    check(f"{label}: ...nothing ran, so exit_code and the byte counts are null",
+          r.get("ok") is False and all(r.get(k, "absent") is None for k in
+                                       ("exit_code", "stdout_bytes", "stderr_bytes")),
+          f"-> exit_code={r.get('exit_code')!r} stdout_bytes={r.get('stdout_bytes')!r}")
+    check(f"{label}: ...and stderr names the operating system's reason",
+          "Too many open files" in (r.get("stderr") or ""), f"-> {r.get('stderr')!r}")
+
+
+if IS_WINDOWS:
+    skip("I/O set-up failure, forced", "no descriptor limit to lower on Windows")
+else:
+    _io_dir = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-io-setup-"))
+    try:
+        if executor._rust is None:
+            skip("rust: I/O set-up failure, forced", "no Rust binary resolved")
+        else:
+            # 5: room for stdout and stderr, not for stdin. 6 and 7: all three open
+            # and the launch itself finds no descriptor left.
+            _starved = _io_dir / "codecalc-exec"
+            _saved_rust = executor._rust
+            for _nofile in (5, 6, 7):
+                _starved.write_text(
+                    f"#!/bin/sh\nulimit -n {_nofile}; "
+                    f"exec {shlex.quote(str(_saved_rust))} \"$@\"\n", encoding="utf-8")
+                _starved.chmod(0o755)
+                executor._rust = str(_starved)
+                try:
+                    _io_run = server.execute_code("python3", "print(1)")
+                    _io_compile = server.execute_code("c", "int main(void) { return 0; }")
+                    _io_rows = server.compare_execution({"python3": "print(1)"})
+                finally:
+                    executor._rust = _saved_rust
+                _check_io_failure(f"rust, {_nofile} descriptors", _io_run, "run")
+                _check_io_failure(f"rust, {_nofile} descriptors", _io_compile, "compile")
+                _io_row = next(iter(_io_rows["results"]))
+                check(f"rust, {_nofile} descriptors: ...and a comparison row says internal too",
+                      _io_row.get("code") == errors.INTERNAL, f"-> {_io_row}")
+            # A large stdin reaches the binary as a file. One it cannot read used
+            # to become an empty stdin, and the program ran on that.
+            _p = subprocess.run(
+                [str(_saved_rust), "--lang", "python3", "--stdin-file", str(_io_dir / "gone")],
+                input="print(repr(input()))", capture_output=True, text=True, timeout=60)
+            _io_stdin = json.loads(_p.stdout)
+            check("rust: an unreadable --stdin-file is an internal failure, not an empty stdin",
+                  errors.ensure_code(dict(_io_stdin)).get("code") == errors.INTERNAL
+                  and "No such file" in (_io_stdin.get("stderr") or ""), f"-> {_io_stdin}")
+            check("rust: ...in the full result shape, with null for what was not measured",
+                  set(_io_stdin) - {"error"} == set(json.loads(subprocess.run(
+                      [str(_saved_rust), "--lang", "python3"], input="print(1)",
+                      capture_output=True, text=True, timeout=60).stdout))
+                  and _io_stdin["phase"] == "run" and all(_io_stdin[k] is None for k in (
+                      "exit_code", "stdout_bytes", "stderr_bytes")), f"-> {_io_stdin}")
+            # A compiler has nothing to do for it, and its own error must not
+            # stand in for this one.
+            _p = subprocess.run(
+                [str(_saved_rust), "--lang", "c", "--stdin-file", str(_io_dir / "gone")],
+                input="this is not C", capture_output=True, text=True, timeout=60)
+            _io_stdin = json.loads(_p.stdout)
+            check("rust: ...also for a compiled language, before anything is compiled",
+                  _io_stdin.get("phase") == "run" and _io_stdin.get("compile_ms") == 0
+                  and "No such file" in (_io_stdin.get("stderr") or ""), f"-> {_io_stdin}")
+        # The fallback opens pipes, not files. It needs its own process: the limit
+        # is lowered to a few descriptors above what that process already holds.
+        _p = subprocess.run([sys.executable, "-c", """
+import json, os, resource, sys
+from codecalc import errors, executor
+executor._rust = None
+low = os.dup(0); os.close(low)
+resource.setrlimit(resource.RLIMIT_NOFILE, (low + 3, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+r = executor.execute(sys.argv[1], sys.argv[2])
+print(json.dumps(errors.ensure_code(dict(r))))
+""", "python3", "print(1)"], cwd=pathlib.Path(__file__).resolve().parents[1],
+            capture_output=True, text=True, timeout=120)
+        try:
+            _io_fallback = json.loads(_p.stdout)
+        except json.JSONDecodeError:
+            _io_fallback = {"stderr": _p.stderr[-300:]}
+        _check_io_failure("python fallback", _io_fallback, "run")
+    finally:
+        shutil.rmtree(_io_dir, ignore_errors=True)
+
 # `execute_code_stream` does NOT go through `_execute_uncontracted`: it has
 # its own read-the-binary's-JSON path in `executor.execute_stream`, which is
 # exactly where the review of this fix found the key still leaking (present,
@@ -1520,6 +1633,49 @@ if executor._rust is not None:
           f"-> ok={_streamed.get('ok')!r} keys={sorted(_streamed)}")
 else:
     skip("execute_code_stream spawn_error pop", "no Rust binary resolved")
+
+# A stdin that cannot be stored for the native backend, on both paths.
+if executor._rust is not None:
+    _real_ntf = tempfile.NamedTemporaryFile
+
+    def _no_room(*_a, **_kw):
+        raise OSError(24, "Too many open files")
+
+    _plain = server.execute_code("python3", "print(input())", stdin="7")
+    tempfile.NamedTemporaryFile = _no_room
+    try:
+        _unstored = {
+            "execute_code": server.execute_code("python3", "print(input())", stdin="7"),
+            "execute_code_stream": asyncio.run(server.execute_code_stream(
+                "python3", "print(input())", stdin="7"))}
+    finally:
+        tempfile.NamedTemporaryFile = _real_ntf
+    for _tool, _r in _unstored.items():
+        _check_io_failure(f"{_tool}, stdin not stored", _r, "run")
+        check(f"{_tool}: ...in the full result shape",
+              not set(_plain) - set(_r), f"-> missing {sorted(set(_plain) - set(_r))}")
+
+# ...and it names an older binary's failure as every other path does.
+if IS_WINDOWS:
+    skip("execute_code_stream: an older binary's failure", "the stand-in is a shell script")
+else:
+    _old_dir = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-old-binary-"))
+    _saved_rust = executor._rust
+    try:
+        (_old_dir / "answer").write_text(json.dumps(dict(_old_binary_io_failure, spawn_error=None)),
+                                         encoding="utf-8")
+        (_old_dir / "codecalc-exec").write_text(
+            f"#!/bin/sh\ncat >/dev/null\ncat {shlex.quote(str(_old_dir / 'answer'))}\n",
+            encoding="utf-8")
+        (_old_dir / "codecalc-exec").chmod(0o755)
+        executor._rust = str(_old_dir / "codecalc-exec")
+        _streamed = asyncio.run(server.execute_code_stream("python3", "print(1)", timeout=20))
+        check("execute_code_stream: an older binary's I/O set-up failure is internal here too",
+              _streamed.get("code") == errors.INTERNAL and _streamed.get("exit_code") is None
+              and "spawn_error" not in _streamed, f"-> {_streamed}")
+    finally:
+        executor._rust = _saved_rust
+        shutil.rmtree(_old_dir, ignore_errors=True)
 
 
 # ── compact mode must classify IDENTICALLY to the full envelope ────────────
