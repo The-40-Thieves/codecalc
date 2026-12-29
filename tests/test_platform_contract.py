@@ -25,9 +25,11 @@ with each other and disagreed with Windows.
 from __future__ import annotations
 
 import asyncio
+import os
 import pathlib
 import re
 import sys
+import tempfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -654,10 +656,38 @@ check("a resolution-based report never claims `available`",
 # doctor and list_languages are two views of one measurement. They disagreed
 # before only because they used different words for it.
 _doc = {r["name"]: r for r in doctor.report()["runtimes"]}
-_mismatch = [n for n, r in _doc.items()
-             if n in _langs and _langs[n]["status"] != r["status"]]
+# One difference is by design: list_languages only asks whether the command
+# resolves, so a runtime doctor finds present but not runnable is `supported`
+# (and `available: false`) there.
+def _disagreements(doc: dict, langs: dict) -> list[str]:
+    return [n for n, r in doc.items()
+            if n in langs and langs[n]["status"] != r["status"]
+            and (r["status"], langs[n]["status"], langs[n]["available"])
+            != ("unhealthy", "supported", False)]
+
+
+_mismatch = _disagreements(_doc, _langs)
 check("doctor and list_languages agree on every runtime's status",
       not _mismatch, f"-> {_mismatch[:5]}")
+
+# A healthy host has no `unhealthy` row to hold that to, so make one.
+if os.name != "nt":
+    with tempfile.TemporaryDirectory(prefix="codecalc-unhealthy-") as _dir:
+        (pathlib.Path(_dir) / "python3").symlink_to("python3")  # a link loop
+        _saved_env = {k: os.environ.get(k) for k in ("PATH", "CODECALC_RUNTIME_PATH")}
+        os.environ.update(PATH=_dir, CODECALC_RUNTIME_PATH=_dir)
+        try:
+            _row = {r["name"]: r for r in doctor.report()["runtimes"]}["python3"]
+            _entry = {l["name"]: l for l in executor.catalog()}["python3"]
+        finally:
+            for _key, _value in _saved_env.items():
+                if _value is None:
+                    os.environ.pop(_key, None)
+                else:
+                    os.environ[_key] = _value
+    check("a runtime doctor calls `unhealthy` is not `available` in list_languages",
+          (_row["status"], _entry["available"]) == ("unhealthy", False),
+          f"-> {_row['status']}, available={_entry['available']}")
 
 # ── shell-wrapped plans are a checkable fact, not an argv string ────────────
 # `windows` is a parameter (the source_arg pattern), so every verdict below is
@@ -760,10 +790,8 @@ check("Windows still requires the executor",
 # this override" is not a safe assumption cross-platform — see the kotlin
 # fixture comment below for where that bit a `c`+gcc version of this test.
 import json
-import os
 import shutil
 import subprocess
-import tempfile
 
 from codecalc import errors, server, tools, translation
 
@@ -1284,6 +1312,12 @@ finally:
 # process DID stop, just not via `exit()`), and — the parity that actually
 # matters — both backends report the IDENTICAL value for the identical
 # crash on the identical OS.
+#
+# `_COMPILE_TIMEOUT`, for the same reason as above. On the default 10s budget
+# this reported TLE on hosted Windows 4 times in the runs of 2026-10-19 to
+# 2026-12-28. Each time `phase` was "compile" and `compile_ms` about 10100:
+# this is the first program of the job that gcc also has to LINK, and the
+# program that crashes was never started. Its own run takes about 70 ms.
 if shutil.which("gcc") or shutil.which("cc"):
     _segv_c = "int main() { int *p = 0; *p = 1; return 0; }"
     _segv_by_backend: dict[str, int | None] = {}
@@ -1292,11 +1326,14 @@ if shutil.which("gcc") or shutil.which("cc"):
         if _force_fallback:
             executor._rust = None
         try:
-            _segv = server.execute_code("c", _segv_c)
+            _segv = server.execute_code("c", _segv_c, timeout=_COMPILE_TIMEOUT)
         finally:
             executor._rust = _saved_rust
-        check(f"{_backend_name}: a segfaulting program is verdict RTE",
-              _segv.get("verdict") == "RTE", f"-> {_segv.get('verdict')!r}")
+        check(f"{_backend_name}: a segfaulting program is verdict RTE in phase run",
+              _segv.get("verdict") == "RTE" and _segv.get("phase") == "run",
+              f"-> verdict={_segv.get('verdict')!r} phase={_segv.get('phase')!r} "
+              f"backend={_segv.get('backend')!r} compile_ms={_segv.get('compile_ms')} "
+              f"duration_ms={_segv.get('duration_ms')}")
         check(f"{_backend_name}: ...with a real exit_code, not null "
               f"(the process stopped, just not via exit())",
               _segv.get("exit_code") is not None, f"-> {_segv.get('exit_code')!r}")
@@ -1345,9 +1382,10 @@ else:
 # `executor/src/main.rs`'s `StepResult`.
 if shutil.which("gcc") or shutil.which("cc"):
     _sigint_c = "#include <signal.h>\nint main() { raise(SIGINT); return 0; }\n"
-    _r = server.execute_code("c", _sigint_c)
+    _r = server.execute_code("c", _sigint_c, timeout=_COMPILE_TIMEOUT)
     check("rust: a SIGINT-killed C program is verdict RTE",
-          _r.get("verdict") == "RTE", f"-> {_r.get('verdict')!r}")
+          _r.get("verdict") == "RTE",
+          f"-> {_r.get('verdict')!r} phase={_r.get('phase')!r} compile_ms={_r.get('compile_ms')}")
     check("rust: ...with a real exit_code, not null",
           _r.get("exit_code") is not None, f"-> {_r.get('exit_code')!r}")
     if not IS_WINDOWS:
@@ -1568,6 +1606,71 @@ for _backend_name, _force_fallback in (("rust", False), ("python fallback", True
           "code" not in _compact_rte and _compact_rte.get("verdict") == "RTE"
           and _compact_rte.get("exit_code") == 3,
           f"-> {_compact_rte}")
+
+# ── stdin and source reach the program whatever encoding the host prefers ──
+# A large input goes to the native binary as a file. That file was written in
+# the locale's encoding and read as UTF-8, so on a host that prefers cp1252 or
+# ISO-8859-1 a stdin with an accent became an empty one and the program ran on that.
+# UTF-8 mode is switched off, which leaves Windows on its code page and POSIX on
+# the C locale's ASCII. In a process of its own, because the encoding is fixed
+# at start-up. Everything is printed as ASCII, so only codecalc's own hand-over
+# is under test.
+_ENCODING_CHILD = r"""
+import asyncio, json, locale, sys
+from codecalc import executor, server
+ECHO = "import sys; print(ascii(sys.stdin.read()))"
+TEXT, LONE = "\u00e9t\u00e9 \u20ac", "a\ud800"
+if sys.argv[1] == "python":
+    executor._rust = None
+def answer(call):
+    try:
+        r = call()
+        return {k: r.get(k) for k in ("ok", "stdout", "code", "error", "backend")}
+    except Exception as exc:
+        return {"raised": type(exc).__name__}
+def stream(code, stdin=""):
+    return asyncio.run(server.execute_code_stream("python3", code, stdin=stdin))
+run = server.execute_code
+print(json.dumps({
+    "encoding": locale.getpreferredencoding(False),
+    "stdin": answer(lambda: run("python3", ECHO, stdin=TEXT)),
+    "stream stdin": answer(lambda: stream(ECHO, TEXT)),
+    "source": answer(lambda: run("python3", f"print(ascii({TEXT!r}))")),
+    "traced source": answer(lambda: server.trace_execution("python3", f"print(ascii({TEXT!r}))")),
+    "lone stdin": answer(lambda: run("python3", ECHO, stdin=LONE)),
+    "lone source": answer(lambda: run("python3", f"print('{LONE}')")),
+    "lone stream stdin": answer(lambda: stream(ECHO, LONE)),
+    "lone traced source": answer(lambda: server.trace_execution("python3", f"x = '{LONE}'")),
+    "lone background source": answer(lambda: server.run_submit("python3", f"x = '{LONE}'")),
+    "lone direct stdin": answer(lambda: executor.execute("python3", ECHO, stdin=LONE)),
+}))
+"""
+for _backend_name in ("rust", "python"):
+    if _backend_name == "rust" and executor._rust is None:
+        skip("rust: text in a non-UTF-8 locale", "no Rust binary resolved")
+        continue
+    _p = subprocess.run(
+        [sys.executable, "-c", _ENCODING_CHILD, _backend_name],
+        cwd=pathlib.Path(__file__).resolve().parents[1],
+        env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+        capture_output=True, timeout=180)
+    try:
+        _enc = json.loads(_p.stdout)
+    except json.JSONDecodeError:
+        check(f"{_backend_name}: the non-UTF-8 locale run answers", False, f"-> {_p.stderr[-300:]!r}")
+        continue
+    if _enc["encoding"].lower().replace("-", "") == "utf8":
+        skip(f"{_backend_name}: CONTROL, a non-UTF-8 locale", "this host prefers UTF-8 regardless")
+    for _what in ("stdin", "stream stdin", "source", "traced source"):
+        _got = _enc[_what]
+        check(f"{_backend_name}, {_enc['encoding']} locale: {_what} arrives whole",
+              _got.get("ok") is True and _got["stdout"].strip() == r"'\xe9t\xe9 \u20ac'",
+              f"-> {_got}")
+    for _what in [k for k in _enc if k.startswith("lone ")]:
+        _got = _enc[_what]
+        check(f"{_backend_name}: a lone surrogate in {_what[5:]} is refused, not raised",
+              _got.get("ok") is False and _got.get("code") == errors.VALIDATION
+              and "lone surrogate at character" in (_got.get("error") or ""), f"-> {_got}")
 
 print(f"\n=== {len(FAILS)} FAILURE(S), {len(SKIPS)} skipped ===" if FAILS else
       f"\n=== PLATFORM CONTRACT HOLDS ({len(SKIPS)} skipped) ===")

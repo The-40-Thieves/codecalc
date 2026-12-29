@@ -325,7 +325,7 @@ def analyze(code: str, language: str = "python3") -> dict:
     elif depth >= 2:
         estimate = f"O(n^{depth})"
         basis = f"{depth} nested loop levels ({loops} loop constructs)"
-    elif loops == 1:
+    elif loops >= 1:
         estimate = "O(n) — with sort: O(n log n)"
         basis = "1 loop level"
     elif has_sort and loops == 0:

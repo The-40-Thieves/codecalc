@@ -207,21 +207,6 @@ pub fn truth_table(expression: &str) -> Object {
             "too many variables ({count} > {MAX_VARS}); table would have 2^{count} rows"
         ));
     }
-    // Every row repeats every name, so the length is known before any is built.
-    // A column is `"name":false,` and the last is `"result":false`.
-    // A variable is true, one byte shorter, in half of them. The result column
-    // is not known yet and is counted as false.
-    let row: usize = parsed.vars.iter().map(|v| v.len() + 9).sum::<usize>() + 17;
-    let trues = (parsed.vars.iter().filter(|v| *v != "result").count() << count) / 2;
-    if (row << count) - trues > MAX_OUTPUT {
-        return errors::coded(
-            Code::ResourceExhausted,
-            format!(
-                "the table would be over the limit of {MAX_OUTPUT} bytes; use shorter names or \
-                 fewer variables"
-            ),
-        );
-    }
     // Columns are in name order; `order[k]` is the variable in column k.
     let mut order: Vec<usize> = (0..count).collect();
     order.sort_by(|a, b| parsed.vars[*a].cmp(&parsed.vars[*b]));
@@ -230,7 +215,38 @@ pub fn truth_table(expression: &str) -> Object {
         .map(|i| parsed.vars[*i].as_str().into())
         .collect();
     let result: Rc<str> = "result".into();
+    let answer = |rows: Vec<Value>, satisfiable: bool, tautology: bool| {
+        let mut out = Object::new();
+        out.set("ok", true);
+        out.set("expression", expression);
+        out.set(
+            "variables",
+            names.iter().map(|n| (&**n).into()).collect::<Vec<Value>>(),
+        );
+        out.set("row_count", 1usize << count);
+        out.set("rows", rows);
+        out.set("satisfiable", satisfiable);
+        out.set("tautology", tautology);
+        out
+    };
 
+    // Every row repeats every name, so the length is known before any is built.
+    // A column is `"name":false,` and the last is `"result":false`, which takes
+    // the place of a variable called that. A variable is true, one byte
+    // shorter, in half of the rows. What is not known yet counts as false.
+    let columns = || names.iter().filter(|name| **name != result);
+    let row = columns().map(|name| name.len() + 9).sum::<usize>() + 17;
+    let trues = (columns().count() << count) / 2;
+    let around = answer(Vec::new(), false, false).to_json().len();
+    if around + (row << count) - trues > MAX_OUTPUT {
+        return errors::coded(
+            Code::ResourceExhausted,
+            format!(
+                "the table would be over the limit of {MAX_OUTPUT} bytes; use shorter names or \
+                 fewer variables"
+            ),
+        );
+    }
     let mut rows = Vec::with_capacity(1 << count);
     let (mut satisfiable, mut tautology) = (false, true);
     let mut vars = vec![false; count];
@@ -249,18 +265,7 @@ pub fn truth_table(expression: &str) -> Object {
         row.set(result.clone(), value);
         rows.push(Value::Object(row));
     }
-    let mut out = Object::new();
-    out.set("ok", true);
-    out.set("expression", expression);
-    out.set(
-        "variables",
-        names.iter().map(|n| (&**n).into()).collect::<Vec<Value>>(),
-    );
-    out.set("row_count", rows.len());
-    out.set("rows", rows);
-    out.set("satisfiable", satisfiable);
-    out.set("tautology", tautology);
-    out
+    answer(rows, satisfiable, tautology)
 }
 
 #[cfg(test)]

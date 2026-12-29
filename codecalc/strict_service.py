@@ -309,6 +309,17 @@ class StrictService:
                 HTTPStatus.BAD_REQUEST,
                 {"ok": False, "error": "spec 'stdin' must be a string"},
             )
+        # JSON can carry a lone surrogate, and neither the container's stdin nor
+        # the stdin file can: refused before a run is reserved for it.
+        for name, text in (("code", code), ("stdin", stdin)):
+            try:
+                text.encode()
+            except UnicodeEncodeError as exc:
+                raise _HttpError(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": f"spec '{name}' is invalid Unicode text: it has a "
+                                           f"lone surrogate at character {exc.start}"},
+                ) from None
         if spec.get("workdir") not in (None, ""):
             raise _HttpError(
                 HTTPStatus.BAD_REQUEST,

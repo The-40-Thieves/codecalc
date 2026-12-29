@@ -256,6 +256,9 @@ jobs:
       - name: calc parity
         shell: bash
         run: uv run --no-sync --no-build python tests/test_calc_port.py
+      - name: PyPI publisher image (reviewed digest and producer)
+        shell: bash
+        run: uv run --no-sync --no-build python tests/test_publisher_image.py
       # The translate/optimize correctness gate. Also pure: classify_case and aggregate take
       # executor result dicts, so the decision logic runs here without a sandbox or two runtimes.
       # That split is why this suite exists at all — the old logic could only be reached by actually
@@ -358,6 +361,10 @@ jobs:
       - name: temperature identity conversions (same-scale pairs, anchors, mixing)
         shell: bash
         run: uv run --no-sync --no-build python tests/test_units_temperature_identity.py
+      # THE-2131: capitals in unit names, and every listed unit converts.
+      - name: unit conversion case and full-unit sweep
+        shell: bash
+        run: uv run --no-sync --no-build python tests/test_units_case.py
       # The run-lifecycle state machine: identity, cancel,
       # cleanup and crash-recovery journalling, all against fake providers —
       # no sandbox, no native executor, so it belongs on the full matrix
@@ -531,6 +538,7 @@ jobs:
         run: |
           set -euo pipefail
           for suite in \
+            tests/test_algebra_names.py \
             tests/test_bits_symbolic.py \
             tests/test_branch_reachability.py \
             tests/test_branch_reachability_differential.py \

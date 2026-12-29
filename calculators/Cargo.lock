@@ -16,6 +16,7 @@ dependencies = [
  "num-integer",
  "num-traits",
  "pxfm",
+ "serde_core",
  "serde_json",
 ]
 

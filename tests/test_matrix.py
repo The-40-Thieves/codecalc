@@ -146,7 +146,8 @@ check("a boolean entry is rejected rather than silently coerced to 0/1",
 # until the wall clock kills it. Parsing through safe_global_dict() instead
 # means neither name is bound to anything callable, so the parse either
 # produces a harmless symbolic result or a clean parse error — either way,
-# NOT a real call. evaluate_expression("input()") has this exact same
+# NOT a real call. Since THE-2130 the name is refused before any parse, as a
+# call of an unknown function. evaluate_expression("input()") has this exact same
 # outcome (verified directly against it) for the exact same reason; this
 # proves matrix's per-entry parse now matches it.
 for _builtin_call in ("input()", "breakpoint()", "quit()"):
@@ -154,9 +155,9 @@ for _builtin_call in ("input()", "breakpoint()", "quit()"):
     r = linalg.matrix([[_builtin_call]], "det")
     check(f"matrix entry {_builtin_call!r} does not invoke the real builtin",
           r["ok"] is False and r["code"] == errors.VALIDATION
-          and "parse error" in r["error"], f"-> {r}")
+          and "unknown function" in r["error"], f"-> {r}")
     check(f"...and matches evaluate_expression's own outcome for {_builtin_call!r}",
-          _direct["ok"] is False and "parse error" in str(_direct.get("error")),
+          _direct["ok"] is False and "unknown function" in str(_direct.get("error")),
           f"-> evaluate_expression={_direct}")
 
 # A power tower burns real CPU seconds if evaluated blind (measured: ~11s on
