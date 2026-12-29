@@ -137,6 +137,9 @@ behind it.
 
 - **Starting a second codecalc no longer cancels or deletes the live background runs of the first (`codecalc/run_supervisor.py`, `codecalc/server.py`, THE-2142):** each server now holds an operating system lock for as long as it lives, and a starting server recovers only runs whose owner's lock is free. Importing codecalc or running `codecalc status` no longer creates or touches the run journal. Do not run older codecalc versions on the same folder at the same time: they still cancel other servers' live runs, and their own runs carry no owner, so this version judges them by age.
 - **An unusable run state directory no longer stops codecalc from starting (`codecalc/run_supervisor.py`, THE-2164):** `run_submit` and `execute_code` on a managed provider return an `internal` error that names the directory and `CODECALC_RUN_STATE_DIR`, and a failed start no longer uses up one of the allowed active runs.
+
+- **A leftover run whose remote provider cannot be reached no longer stops codecalc from starting (`codecalc/run_supervisor.py`, `codecalc/server.py`, THE-2165):** the run stays active and is tried again at a later start, and the other leftover runs are still recovered. Startup waits at most 5 seconds for recovery, then serves while it finishes.
+
 - **A run's result is still returned when its journal record cannot be updated (`codecalc/run_supervisor.py`):** the update is tried again later.
 - **A run's dependency folder that could not be deleted is no longer recorded as cleaned (`codecalc/run_supervisor.py`):** its record is kept, and the next server start tries again.
 

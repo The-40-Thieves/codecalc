@@ -24,6 +24,7 @@ import inspect
 import json
 import os
 import tempfile
+import threading
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -362,13 +363,30 @@ _run_supervisor = run_supervisor.RunSupervisor(
 )
 
 
+#: How long startup waits for recovery before serving anyway. A remote provider
+#: gets 10 s a call and there may be many records, so one that does not answer
+#: would otherwise hold the server back past a client's own startup timeout.
+_RECOVERY_WAIT_S = 5.0
+
+
 def _recover_on_start() -> list[str]:
     """Recover runs whose owner died. Called by `main()` when a server is about
     to run, never on import: `codecalc status`, a test, or any other importer
-    is not a restart and must not touch the journal."""
-    if _run_supervisor is None:
+    is not a restart and must not touch the journal.
+
+    The ids recovered within `_RECOVERY_WAIT_S`; empty if it is still going, in
+    which case it finishes in the background, or ends with the process and is
+    done again at a later start."""
+    supervisor = _run_supervisor
+    if supervisor is None:
         return []
-    return _run_supervisor.recover_orphans()
+    recovered: list[str] = []
+    worker = threading.Thread(
+        target=lambda: recovered.extend(supervisor.recover_orphans()),
+        name="codecalc-recover", daemon=True)
+    worker.start()
+    worker.join(_RECOVERY_WAIT_S)
+    return list(recovered)
 
 
 # one append-only audit sink for broker decisions and security-relevant
