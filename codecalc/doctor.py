@@ -207,7 +207,10 @@ def _passed_over(candidate: Path) -> tuple[bool, str | None]:
         return False, None
     except OSError as exc:
         # Permission denied or a link loop.
-        return True, f"{_UNFOLLOWABLE} {candidate}: {exc.strerror}"
+        # A folder name that is not UTF-8 arrives as surrogates, which a strict
+        # stdout cannot encode: the text report would die printing this line.
+        shown = str(candidate).encode("utf-8", "backslashreplace").decode("utf-8")
+        return True, f"{_UNFOLLOWABLE} {shown}: {exc.strerror}"
     return stat.S_ISREG(mode), None
 
 

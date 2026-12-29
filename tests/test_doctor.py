@@ -243,6 +243,28 @@ else:
         (_links / _name / "python3").symlink_to(_target)
     _check_unfollowable("a link loop", _links / "loop")
 
+    # A PATH folder whose name is not UTF-8 reaches the text report through that
+    # row's detail, and a strict stdout cannot encode it.
+    _odd = _links / os.fsdecode(b"nu\xff")
+    try:
+        _odd.mkdir()
+    except OSError:
+        print("SKIP non-UTF-8 folder name — this filesystem refuses it")
+    else:
+        (_odd / "python3").symlink_to("python3")
+        _proc = subprocess.run(
+            [sys.executable, "-m", "codecalc", "doctor"],
+            capture_output=True, timeout=120, cwd=str(REPO_ROOT),
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT),
+                 "PYTHONIOENCODING": "utf-8:strict",
+                 "CODECALC_RUNTIME_PATH": str(_odd)},
+        )
+        check("text doctor survives a non-UTF-8 PATH folder",
+              b"UnicodeEncodeError" not in _proc.stderr and b"workspace" in _proc.stdout,
+              f"-> {_proc.stderr[-200:]}")
+        check("...and shows the name backslash-escaped",
+              b"nu\\udcff/python3" in _proc.stdout)
+
     # A link whose target is gone is an uninstalled runtime, as in a shell:
     # it must not turn the exit code to 1.
     for _name in ("dangling", "through-a-file"):
