@@ -966,19 +966,36 @@ asyncio.run(_stdio_spawn_failure())
 # holding a symlink to the REAL python3 (found on this process's own PATH
 # before CODECALC_RUNTIME_PATH replaces it) makes `lua` the only language
 # this dir cannot resolve, regardless of what else is actually installed.
-_ROW_SCRATCH = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-row-noruntime-"))
+#
+# On Windows the PATH is python3.exe's own folder instead: a copy of it has no
+# python3XX.dll beside it and ends before it runs a line, and "the side that
+# ran carries no code" passed for a side that never ran. Each check on such a
+# side therefore also asks for the program's output.
 _real_python3 = shutil.which("python3") or shutil.which("python")
-if _real_python3 is None:
-    skip("compare_execution/compare_edge_cases row classification",
-         "no python3 on this PATH to use as the working sibling")
-else:
-    _py_link = _ROW_SCRATCH / (pathlib.Path(_real_python3).name)
-    if os.name == "nt":
-        shutil.copy2(_real_python3, _py_link)
-    else:
-        _py_link.symlink_to(_real_python3)
 
-    def _row_for(language: str, dir_: pathlib.Path = _ROW_SCRATCH) -> dict:
+
+def _prints_42(command: str | None) -> bool:
+    """Whether it is a Python that runs. A Store alias on Windows need not be one."""
+    try:
+        done = subprocess.run([str(command), "-c", "print(42)"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.stdout.strip() == "42"
+
+
+# On Windows, found as codecalc finds it, since the PATH becomes its folder.
+_row_python3 = registry.which("python3") if os.name == "nt" else _real_python3
+if not (_row_python3 and _prints_42(_row_python3)):
+    skip("compare_execution/compare_edge_cases row classification",
+         f"no working python3 to use as the sibling (found: {_row_python3})")
+else:
+    _ROW_SCRATCH = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-row-noruntime-"))
+    # Never delete this one: only _ROW_SCRATCH is ours.
+    _ROW_PATH = pathlib.Path(_row_python3).parent if os.name == "nt" else _ROW_SCRATCH
+    if os.name != "nt":
+        (_ROW_SCRATCH / pathlib.Path(_row_python3).name).symlink_to(_row_python3)
+
+    def _row_for(language: str, dir_: pathlib.Path = _ROW_PATH) -> dict:
         os.environ["CODECALC_RUNTIME_PATH"] = str(dir_)
         try:
             r = tools.compare_execution({"python3": "print(42)", "lua": "print(42)"})
@@ -1008,7 +1025,8 @@ else:
                   bool(_lua_row.get("error")) and _lua_row.get("remedy") is not None,
                   f"-> {_lua_row.get('error')!r} / {_lua_row.get('remedy')!r}")
             check(f"{_backend_name}: a working sibling row carries no code/error/remedy",
-                  not ({"code", "error", "remedy"} & _py_row.keys()),
+                  not ({"code", "error", "remedy"} & _py_row.keys())
+                  and _py_row["stdout"].strip() == "42",  # it really ran
                   f"-> {_py_row}")
 
         # Parity: the SAME row-level keys on both backends for the SAME
@@ -1043,7 +1061,7 @@ else:
 
         # compare_edge_cases has the identical per-run classification, via
         # the same errors.stamp_row call.
-        os.environ["CODECALC_RUNTIME_PATH"] = str(_ROW_SCRATCH)
+        os.environ["CODECALC_RUNTIME_PATH"] = str(_ROW_PATH)
         try:
             _edge = translation.compare_edge_cases(
                 {"python3": "print(input())", "lua": "print(io.read())"}, inputs=["1"])
@@ -1058,7 +1076,8 @@ else:
               _edge_runs["lua"].get("code") == errors.RUNTIME_UNAVAILABLE,
               f"-> {_edge_runs['lua'].get('code')}")
         check("compare_edge_cases: a working run carries no code/error/remedy",
-              not ({"code", "error", "remedy"} & _edge_runs["python3"].keys()),
+              not ({"code", "error", "remedy"} & _edge_runs["python3"].keys())
+              and _edge_runs["python3"]["stdout"].strip() == "1",  # it really ran
               f"-> {_edge_runs['python3']}")
 
         # verify_translation's two sides, the same way (THE-1005).
@@ -1066,7 +1085,7 @@ else:
             _saved_rust = executor._rust
             if _force_fallback:
                 executor._rust = None
-            os.environ["CODECALC_RUNTIME_PATH"] = str(_ROW_SCRATCH)
+            os.environ["CODECALC_RUNTIME_PATH"] = str(_ROW_PATH)
             try:
                 _case = translation.verify_translation(
                     "python3", "print(42)", "lua", "print(42)", [""])["cases"][0]
@@ -1075,8 +1094,7 @@ else:
                     os.environ.pop("CODECALC_RUNTIME_PATH", None)
                 else:
                     os.environ["CODECALC_RUNTIME_PATH"] = _SAVED_RUNTIME_PATH
-            # With the normal runtime path: on Windows the scratch folder has a
-            # python.exe without its DLL, which ends at once and never times out.
+            # With the normal runtime path: both sides are python3 here.
             # 5 s, so that a slow start does not time out the side that fails.
             try:
                 _slow = translation.verify_translation(
@@ -1089,7 +1107,9 @@ else:
                   _tgt.get("code") == errors.RUNTIME_UNAVAILABLE and bool(_tgt.get("error"))
                   and bool(_tgt.get("remedy")), f"-> {_tgt}")
             check(f"{_backend_name}: ...and the side that ran carries none of the three",
-                  not ({"code", "error", "remedy"} & _case["source"].keys()), f"-> {_case['source']}")
+                  not ({"code", "error", "remedy"} & _case["source"].keys())
+                  and _case["source"]["stdout"].strip() == "42",  # it really ran
+                  f"-> {_case['source']}")
             check(f"{_backend_name}: a side that timed out is classified timeout",
                   _slow["source"].get("code") == errors.TIMEOUT, f"-> {_slow['source']}")
             check(f"{_backend_name}: a side whose program failed carries no code",
