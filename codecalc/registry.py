@@ -30,6 +30,7 @@ import ntpath
 import os
 import shlex
 import shutil
+import stat
 from pathlib import Path
 
 #: Env var an operator sets to pin the PATH executed code resolves runtimes on.
@@ -106,6 +107,15 @@ def _windows_names(cmd: str) -> list[str]:
     return [cmd + e.lower() for e in exts]
 
 
+def _is_file(path: str) -> bool:
+    """False too where the system will not say: a folder closed to this user must
+    not hide the ones after it. `Path.is_file()` raises there before Python 3.14."""
+    try:
+        return stat.S_ISREG(Path(path).stat().st_mode)
+    except (OSError, ValueError):
+        return False
+
+
 def which(cmd: str) -> str | None:
     """`cmd` as a run finds it: the first executable FILE in search_folders().
 
@@ -120,7 +130,7 @@ def which(cmd: str) -> str | None:
         else:
             found = [shutil.which(cmd, path=directory)]
         for path in found:
-            if path is not None and Path(path).is_file():
+            if path is not None and _is_file(path):
                 return path
     return None
 

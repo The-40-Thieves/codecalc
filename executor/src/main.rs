@@ -1695,7 +1695,8 @@ fn execute(
     // caller asked for — and the Python wrapper kills the executor at
     // timeout+30, which for a 120s request lands well inside that 240s ceiling.
     let mut compile_ms: u64 = 0;
-    if let Some(compile) = lang.compile {
+    // A stdin that could not be read stops the run below: nothing to compile for.
+    if let (Some(compile), Ok(_)) = (lang.compile, stdin_data) {
         let argv: Vec<String> = compile
             .iter()
             .map(|t| {

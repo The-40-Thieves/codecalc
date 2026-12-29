@@ -1589,6 +1589,15 @@ else:
                       capture_output=True, text=True, timeout=60).stdout))
                   and _io_stdin["phase"] == "run" and all(_io_stdin[k] is None for k in (
                       "exit_code", "stdout_bytes", "stderr_bytes")), f"-> {_io_stdin}")
+            # A compiler has nothing to do for it, and its own error must not
+            # stand in for this one.
+            _p = subprocess.run(
+                [str(_saved_rust), "--lang", "c", "--stdin-file", str(_io_dir / "gone")],
+                input="this is not C", capture_output=True, text=True, timeout=60)
+            _io_stdin = json.loads(_p.stdout)
+            check("rust: ...also for a compiled language, before anything is compiled",
+                  _io_stdin.get("phase") == "run" and _io_stdin.get("compile_ms") == 0
+                  and "No such file" in (_io_stdin.get("stderr") or ""), f"-> {_io_stdin}")
         # The fallback opens pipes, not files. It needs its own process: the limit
         # is lowered to a few descriptors above what that process already holds.
         _p = subprocess.run([sys.executable, "-c", """

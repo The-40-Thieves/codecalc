@@ -756,6 +756,23 @@ try:
               registry.which("lua") is None, f"-> {registry.which('lua')!r}")
     finally:
         os.chdir(_saved_cwd)
+    # A folder that this user may not look into is passed over.
+    _real_stat = pathlib.Path.stat
+
+    def _closed(self, **kw):
+        if self.parent == _empty:
+            raise PermissionError(13, "Permission denied", str(self))
+        return _real_stat(self, **kw)
+
+    os.environ["CODECALC_RUNTIME_PATH"] = os.pathsep.join([str(_empty), str(_only_here)])
+    pathlib.Path.stat = _closed
+    try:
+        check("runtime path: a closed folder does not hide the ones after it",
+              registry._is_file(str(_empty / "lua")) is False
+              and (registry.which("lua") or "").startswith(str(_only_here / "lua")),
+              f"-> {registry.which('lua')!r}")
+    finally:
+        pathlib.Path.stat = _real_stat
     if sys.platform == "linux":
         # One folder name that is not UTF-8 made the binary drop the whole value.
         _raw = _only_here / os.fsdecode(b"dir\xe9")
