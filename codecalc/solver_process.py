@@ -2,9 +2,9 @@
 
 WHY. z3 is native code: a deadline checked in Python cannot interrupt it, and
 memory it takes belongs to whatever process it runs in. So the server never
-loads z3. `z3_check`, `branch_reachability` and `plan_order` each start
-`_solver_worker`, send it one request, read one reply and let it go; if it does
-not answer, the server reports why and carries on.
+loads z3. `z3_check` and `branch_reachability` each start `_solver_worker`, send
+it one request, read one reply and let it go; if it does not answer, the server
+reports why and carries on.
 
 WHY A NEW INTERPRETER PER CALL. Measured on Linux (4 cores, Python 3.13,
 z3 5.5.0, median of 30): 71 ms for a `z3_check` in a new process against 2 ms

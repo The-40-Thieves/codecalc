@@ -269,10 +269,9 @@ def load_tool_schemas(tools_group: str) -> dict[str, dict]:
 
     env = dict(os.environ)
     env["CODECALC_TOOLS"] = tools_group
-    env["PYTHONIOENCODING"] = "utf-8"  # read back as such below
     proc = subprocess.run(
         [sys.executable, "-c", _SCHEMA_PROBE],
-        cwd=REPO, env=env, capture_output=True, encoding="utf-8", timeout=180,
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=180,
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -623,19 +622,6 @@ def _safe_cli_path(raw: Path) -> Path:
     return resolved
 
 
-def corpus_changed(baseline_path: Path, prompt_set_sha256: str) -> str | None:
-    """Why no comparison with this baseline is possible, or None. A missing or
-    broken file is `compare_baseline`'s to report."""
-    try:
-        baseline = json.loads(_safe_cli_path(baseline_path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if baseline.get("prompt_set_sha256") == prompt_set_sha256:
-        return None
-    return ("CORPUS CHANGED since the baseline was generated, so this run will compare nothing "
-            "with it. Pass --no-baseline to measure anyway; --json writes what a new baseline needs")
-
-
 def compare_baseline(report: dict, baseline_path: Path, epsilon: int) -> list[str]:
     """Returns a list of warning strings — empty means "no regression found".
     Never raises for a missing file or a corpus mismatch; both are reported
@@ -706,9 +692,6 @@ def _print_summary(report: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Not the console's code page, which has no room for every prompt.
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__,
                                       formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--models", default=",".join(DEFAULT_MODELS),
@@ -761,12 +744,6 @@ def main(argv: list[str] | None = None) -> int:
               f"tool_select_eval.py's validate_prompts()")
         return 1
     prompt_set_sha256 = tse.prompts_content_hash(prompts)
-
-    # Said before the live calls are paid for, not after.
-    if not args.no_baseline and (moved := corpus_changed(args.baseline, prompt_set_sha256)):
-        print(f"::{'error' if args.strict else 'warning'}::{moved}", flush=True)
-        if args.strict:
-            return 1
 
     schemas_by_group = {group: load_tool_schemas(group) for group in groups}
     applicable_by_group = {
