@@ -2996,7 +2996,7 @@ _SYMBOLIC_MODE_PARAMS = {
 def symbolic(op: Annotated[str, Field(description="Which symbolic operation to run: 'solve', 'solve_linear', 'simplify', or 'limit' (each has its own required params)")],
             expr: Annotated[str | None, Field(description="Expression or equation to solve/simplify/take the limit of; required by op='solve'/'simplify'/'limit'. For a product write x*y, not xy, which is one name")] = None,
             var: Annotated[str | None, Field(description="Variable to solve for or take the limit over; optional, default 'x'; used by op='solve'/'limit'")] = None,
-            point: Annotated[str | None, Field(description="Point `var` approaches for op='limit'; optional, default 'oo' (infinity)")] = None,
+            point: Annotated[str | None, Field(description="Point `var` approaches for op='limit'; optional, default 'oo' (infinity). Where the two sides of a finite point differ, `limit` is the right-hand one and `left_limit` the other")] = None,
             system: Annotated[str | None, Field(description="';'-separated equations for op='solve_linear' (non-linear systems work too, e.g. 'x**2 + y**2 = 5; x - y = -1'), e.g. 'x + y = 10; x - y = 2'; required by that op")] = None,
             variables: Annotated[str | None, Field(description="Comma-separated variable names for op='solve_linear', e.g. 'x, y'; required by that op")] = None) -> dict[str, Any]:
     """Symbolic algebra, selected by `op` — replaces the four former

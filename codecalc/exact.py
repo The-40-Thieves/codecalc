@@ -1395,6 +1395,25 @@ def _solve_expression(expr: str, var: str = "x") -> dict:
             **({"note": note} if note else {})}
 
 
+def _two_sided(sp, e, sym, pt, right) -> tuple[dict, str | None]:
+    """`(extra result keys, note)` saying which side `right`, the limit from
+    above, stands for. SymPy's limit() only looks from above unless asked, and
+    `1` for Abs(x)/x at 0 reads as a two-sided limit that does not exist."""
+    if pt.is_infinite:
+        return {}, None  # one way to approach infinity
+    try:
+        left = sp.limit(e, sym, pt, "-")
+        same = left == right or sp.simplify(left - right) == 0
+    except Exception as exc:
+        return {"direction": "right"}, (
+            f"limit from the right only; the left side could not be computed: {exc}")
+    if same:
+        return {"direction": "both"}, None
+    return {"direction": "right", "left_limit": str(left)}, (
+        f"the two sides differ, so there is no two-sided limit: {right} from the right, "
+        f"{left} from the left")
+
+
 def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
     """Asymptotic behaviour: limit of EXPR as var -> point (default oo)."""
     # parse through the shared safe pipeline (safe_expr.safe_parse)
@@ -1427,14 +1446,15 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
         if refusal:
             return errors.error_result(errors.VALIDATION, refusal)
         result = sp.limit(e, sym, pt)
+        sides, sides_note = _two_sided(sp, e, sym, pt, result)
     except Exception as exc:
         # errors.classify(), not a bare str(exc) -- see _eval_exact's catch
         # above for why a catch-all that skips it is how a CPython
         # digit-limit ValueError reports as `internal` (GH #326, THE-1091).
         return errors.error_result(errors.classify(exc), str(exc))
     return {"ok": True, "expression": str(e), "variable": var,
-            "point": str(pt), "limit": str(result),
-            **({"note": note} if note else {})}
+            "point": str(pt), "limit": str(result), **sides,
+            **({"note": "; ".join(filter(None, (sides_note, note)))} if sides_note or note else {})}
 
 
 def _simplify_expression(expr: str) -> dict:

@@ -205,6 +205,31 @@ check(f"{expected_tool_count()} tools actually registered (default CODECALC_TOOL
 
 
 # ── protocol-layer round trip: in-process AND real stdio ───────────────────
+# ── op="limit" says which side it approached from (THE-2136) ────────────────
+# SymPy's limit() is right-hand by default, so Abs(x)/x at 0 was a bare 1 and
+# 1/x a bare oo: read as two-sided limits, both are wrong.
+for expr, point, limit, left in (("Abs(x)/x", "0", "1", "-1"), ("1/x", "0", "oo", "-oo"),
+                                 ("floor(x)", "2", "2", "1"), ("exp(1/x)", "0", "oo", "0"),
+                                 ("a*Abs(x)/x", "0", "a", "-a")):
+    r = server.symbolic(op="limit", expr=expr, var="x", point=point)
+    check(f"limit of {expr} at {point}: the two sides differ, and the result says so",
+          r.get("limit") == limit and r.get("direction") == "right"
+          and r.get("left_limit") == left and "no two-sided limit" in r.get("note", ""), f"-> {r}")
+for expr, point, limit in (("sin(x)/x", "0", "1"), ("1/x**2", "0", "oo"), ("sin(1/x)", "0", "AccumBounds(-1, 1)"),
+                           ("(x**2-4)/(x-2)", "2", "4")):
+    r = server.symbolic(op="limit", expr=expr, var="x", point=point)
+    check(f"limit of {expr} at {point}: both sides agree",
+          r.get("limit") == limit and r.get("direction") == "both"
+          and "left_limit" not in r and "note" not in r, f"-> {r}")
+for point in ("oo", "-oo"):
+    r = server.symbolic(op="limit", expr="1/x", var="x", point=point)
+    check(f"limit at {point} has only one side, so no direction",
+          r.get("limit") == "0" and "direction" not in r and "note" not in r, f"-> {r}")
+r = server.symbolic(op="limit", expr="rate*Abs(x)/x", var="x", point="0")
+check("the note about names is kept beside it",
+      "no two-sided limit" in r.get("note", "") and "rate" in r["note"], f"-> {r}")
+
+
 async def _protocol_checks() -> None:
     for client_name, client_cm in (("in-process", in_process), ("stdio", over_stdio)):
         async with client_cm() as client:
