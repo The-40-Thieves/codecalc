@@ -702,7 +702,8 @@ def _testable_positions(before: dict, after: dict,
     left these two further, narrower filters unfed-back, so a size excluded
     here could still set the headline median).
 
-    Applies exactly gates (c) and (b) from `_infer_speedup`'s docstring, in
+    A size that two positions ended on is kept once. Then this
+    applies exactly gates (c) and (b) from `_infer_speedup`'s docstring, in
     the same order, so `excluded`'s shape and content are unchanged from
     what `_infer_speedup` computed inline before this was extracted:
 
@@ -739,8 +740,16 @@ def _testable_positions(before: dict, after: dict,
     # computed from `alpha` rather than hard-coded so the two never drift.
     min_n = stats.min_testable_n(alpha)
     testable = []
+    counted = set()
     for e in comparable:
-        if len(e["b_sample"]) < min_n or len(e["a_sample"]) < min_n:
+        if e["size"] in counted:
+            # 1000 scaled up to 10000 beside a 10000 of its own: one size
+            # measured twice, which must not pass for two that agree
+            excluded.append({
+                "size": e["size"], "before_ms": e["before_ms"], "after_ms": e["after_ms"],
+                "reason": "a smaller size was scaled up to this one, which is already counted",
+            })
+        elif len(e["b_sample"]) < min_n or len(e["a_sample"]) < min_n:
             excluded.append({
                 "size": e["size"], "before_ms": e["before_ms"], "after_ms": e["after_ms"],
                 "reason": (f"fewer than {min_n} runs per side ({len(e['b_sample'])} "
@@ -750,6 +759,7 @@ def _testable_positions(before: dict, after: dict,
                           f"the null no matter how clean the separation"),
             })
         else:
+            counted.add(e["size"])
             testable.append(e)
 
     survivors = []
@@ -944,8 +954,9 @@ def _infer_speedup(before: dict, after: dict, alpha: float = ALPHA,
                            f"was unmeasurable, never cleared the "
                            f"{_VISIBILITY_FLOOR_MS}ms visibility floor within "
                            f"the rescale budget, had fewer than {min_n} runs per "
-                           f"side, or used the normal approximation on fewer than "
-                           f"{_NORMAL_APPROX_MIN_N} runs per side — see "
+                           f"side, used the normal approximation on fewer than "
+                           f"{_NORMAL_APPROX_MIN_N} runs per side, or met another "
+                           f"size after scaling — see "
                            f"sizes_below_floor")
     return {
         "test": "mann_whitney_u",
@@ -1027,8 +1038,10 @@ def _compare_outputs(before: dict, after: dict) -> list[tuple[int, str, str, dic
     """Compare what the two programs printed at every size both ran at.
 
     One `(n, outcome, reason, baseline run, candidate run)` per size, by
-    `classify_case`'s rules. A size where the baseline did not finish, or where
-    either program never started, is left out: nothing was timed there.
+    `classify_case`'s rules, except that a candidate run that timed out is no
+    difference: late in the budget it had less time than the baseline. A size
+    where the baseline did not finish, or where either program never started, is
+    left out: nothing was timed there.
     """
     rows = []
     b_outputs, a_outputs = before.get("outputs") or {}, after.get("outputs") or {}
@@ -1043,7 +1056,8 @@ def _compare_outputs(before: dict, after: dict) -> list[tuple[int, str, str, dic
             rows.append((n, "inconclusive", "the original does not repeat its own output",
                          first, a_runs[0]))
             continue
-        judged = [(*classify_case(first, r), r) for r in a_runs]
+        judged = [("inconclusive", "the candidate timed out", r) if r.get("timed_out")
+                  else (*classify_case(first, r), r) for r in a_runs]
         # As in verify_translation: output missing from only some runs was lost.
         if any(outcome == "match" for outcome, _, _ in judged):
             judged = [("inconclusive", "the candidate printed nothing on some runs only", r)
@@ -1236,21 +1250,27 @@ def verify_optimization(original: str, candidate: str, language: str,
 
     # The small inputs above agreed. A candidate can still be wrong only at the
     # larger sizes, and its time there is then the time of a wrong answer. A
-    # difference counts at any size; no verdict only where the time is used.
+    # difference counts at any size, and so do a cut output and a candidate that
+    # did not finish; another missing verdict only where the time is used.
+    cut = {n for side in (before, after) for n, runs in (side.get("outputs") or {}).items()
+           if any(r.get("output_truncated") for r in runs)}
     used = {n for e in positions[0] for n in (e["size"], e.get("size_after", e["size"]))}
     rows = [row for row in _compare_outputs(before, after)
-            if row[1] != "inconclusive" or row[0] in used]
+            if row[1] != "inconclusive" or row[0] in used | cut or row[4].get("timed_out")]
     matched = {n for n, outcome, *_ in rows if outcome == "match"}
     differ = [n for n, outcome, *_ in rows if outcome == "mismatch"]
     unsure = {n: why for n, outcome, why, *_ in rows if outcome == "inconclusive"}
-    for n in used - matched - set(differ):
-        unsure.setdefault(n, "the two programs were not both run there")
+    unpaired = used - matched - set(differ) - unsure.keys()
+    unsure.update(dict.fromkeys(unpaired, "the two programs were not both run there"))
     cases = ver.get("cases", [])
     ver = {**aggregate([*((c["outcome"], c["reason"]) for c in cases),
-                        *((outcome, why) for _, outcome, why, *_ in rows)],
-                       truncated=sum(bool(b.get("output_truncated") or a.get("output_truncated"))
-                                     for *_, b, a in rows)),
+                        *((outcome, why) for _, outcome, why, *_ in rows),
+                        *(("inconclusive", unsure[n]) for n in unpaired)],
+                       truncated=len(cut.intersection(n for n, *_ in rows))),
            "cases": [*cases, *_size_cases(rows)]}
+    not_compared = sorted((after.get("outputs") or {}).keys() - matched - set(differ))
+    compared = {"up_to": max(matched, default=None), "not_compared": not_compared[:_LISTED],
+                "not_compared_count": len(not_compared)}
     if differ or unsure:
         if differ:
             reason = f"not equivalent: the outputs differ at size {_listed(differ)}"
@@ -1265,12 +1285,12 @@ def verify_optimization(original: str, candidate: str, language: str,
                 detail += f"; and {len(sizes) - _LISTED} more"
             ver.update(passed=False, reason=ver["reason"] or f"could not verify: {detail}")
         return {"ok": True, "accepted": False, "reason": reason,
+                "outputs_compared": compared,
                 "verification": ver, "detail": detail, "language": language}
 
     sp = _speedup(before, after, comparable=positions[0])
     inference = _infer_speedup(before, after, min_speedup=min_speedup, positions=positions)
     accepted, reason = _accept_decision(sp, min_speedup, inference)
-    not_compared = sorted(after["outputs"].keys() - matched)
     if accepted:
         reason += f"; outputs compared up to size {max(matched)}"
         if not_compared:
@@ -1283,9 +1303,7 @@ def verify_optimization(original: str, candidate: str, language: str,
         "speedup": sp,
         "inference": inference,
         "min_speedup": min_speedup,
-        "outputs_compared": {"up_to": max(matched, default=None),
-                             "not_compared": not_compared[:_LISTED],
-                             "not_compared_count": len(not_compared)},
+        "outputs_compared": compared,
         "verification": ver,
         "language": language,
     }

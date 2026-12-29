@@ -2558,6 +2558,60 @@ else:
     print("SKIP live wrong-at-larger-sizes check (no native executor built)")
 
 
+# ── two sizes that meet after scaling are one ───────────────────────────────
+for _how, _cand in (("a slower", lambda n, k: (20 + k, str(n))),
+                    ("one that steps back", lambda n, k: (0, str(n)))):
+    _v, _ = _fake_verify(lambda n, k: (n / 100 - 6 + k / 10 if n < 10000 else 100 + k, str(n)),
+                         _cand, sizes=(1000, 10000))
+    _inf = _v.get("inference") or {}
+    check(f"sizes 1000, scaled up to 10000, and 10000 count once ({_how} candidate)",
+          _v["accepted"] is False and _inf.get("sizes_total") == 1
+          and [r["n"] for r in _v["speedup"]["per_size"]] == [10000],
+          f"-> {_inf.get('sizes_total')} {_v['reason']!r}")
+    check("  ...and the second is listed as left out, with the reason",
+          [(e["size"], "already counted" in e.get("reason", ""))
+           for e in _inf.get("sizes_below_floor", [])] == [(10000, True)],
+          f"-> {_inf.get('sizes_below_floor')}")
+
+
+# ── what the comparison of the timed sizes leaves out, it says ──────────────
+def _small7(ms, out):
+    """Too fast to time at 7 and its multiples by ten, which are scaled away."""
+    return lambda n, k: (2 + k / 10 if str(n)[0] == "7" else ms + k, out(n, k))
+
+
+_v, _ = _fake_verify(_small7(100, lambda n, k: ok(str(n), output_truncated=n == 70)),
+                     _small7(20, lambda n, k: str(n)), sizes=(7, 1000, 2000))
+check("a cut output at a size that was scaled away keeps the check from passing",
+      _v["accepted"] is False and _v["verification"]["passed"] is False
+      and _v["verification"]["output_truncated"] == 1
+      and _v["reason"] == "equivalence not verified at size 70",
+      f"-> {_v['reason']!r} {_v['verification']['output_truncated']}")
+_v, _ = _fake_verify(_small7(100, lambda n, k: str(n)),
+                     _small7(20, lambda n, k: tle() if n == 70 else str(n)), sizes=(7, 1000, 2000))
+check("a candidate that timed out while scaling is no difference",
+      _v["accepted"] is False and _v["verification"]["mismatched"] == 0
+      and _v["reason"] == "equivalence not verified at size 70" and "timed out" in _v["detail"],
+      f"-> {_v['reason']!r}: {_v['detail']!r}")
+_v, _ = _fake_verify(_slow, lambda n, k: (
+    20 + k, ok("0") if (n, k) == (3000, 1) else ok(str(n * 2), output_truncated=(n, k) == (3000, 3))))
+check("a cut output counts on whichever repeat it was",
+      _v["verification"]["output_truncated"] == 1 and _v["verification"]["mismatched"] == 1,
+      f"-> {_v['verification']['output_truncated']}")
+check("a rejection after timing says how far outputs were compared",
+      _v.get("outputs_compared") == {"up_to": 2000, "not_compared": [], "not_compared_count": 0},
+      f"-> {_v.get('outputs_compared')}")
+_real = optimization._timed
+optimization._timed = lambda *a, **k: {key: v for key, v in _real(*a, **k).items() if key != "outputs"}
+try:
+    _v, _ = _fake_verify(_slow, _fast)
+finally:
+    optimization._timed = _real
+check("a size with no recorded pair is counted",
+      _v["verification"]["inconclusive"] == 3 and _v["verification"]["total"] == 10,
+      f"-> {_v['verification']['inconclusive']} of {_v['verification']['total']}")
+
+
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else
       "\n=== ALL TRANSLATION-VERIFICATION TESTS PASS ===")
 sys.exit(1 if FAILS else 0)
