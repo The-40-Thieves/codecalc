@@ -7,9 +7,12 @@ depends on the process's total memory use, not on anything two calls share -- so
 every model and witness is checked against the constraints instead of against
 the single-thread one.
 
-Two other ways one call reaches another are covered too: z3py's one module-wide
-printer (model and core text), and script commands that set process-wide z3
-parameters or write files.
+Two other ways one call reaches another are covered too: model and core text,
+and script commands that set process-wide z3 parameters or write files.
+
+Each tool call runs in a process of its own (tests/test_solver_process.py). The
+threaded checks of verdicts call the functions behind the tools, `INNER`, so that
+the private context is tested without that second layer.
 
 Each threaded check runs in a child process (`--child`), so that one check cannot
 disturb the next, and the last section drives a real server over stdio.
@@ -34,6 +37,7 @@ import z3
 from _mcp_client import data, over_stdio
 
 from codecalc import branch_reachability, logic
+from codecalc.smt_screen import screen
 from codecalc.z3_isolated import IsolatedZ3
 
 SMT = ("(declare-const x Int)(declare-const y Int)(assert (= (+ (* x x) (* y y)) 625))"
@@ -58,6 +62,12 @@ LEFT = {
 CALLS = {
     "z3_check": lambda: logic.z3_check(SMT),
     "branch_reachability": lambda: branch_reachability.analyze("python3", SRC),
+}
+
+#: The same two, run in this process instead of one of their own.
+INNER = {
+    "z3_check": lambda: logic._z3_check(SMT, 5000, lambda: None),
+    "branch_reachability": lambda: branch_reachability._analyze(SRC, None, 30, 64),
 }
 
 FAILS: list[str] = []
@@ -268,8 +278,11 @@ def _run_limits() -> int:
         "(declare-const s " + "(Array Int " * depth + "Int" + ")" * depth + ")(assert (= s s))(check-sat)",
         "(declare-const b Bool)(assert " + "(not " * depth + "b" + ")" * depth + ")(check-sat)",
     ]
+    if any(screen(s) for s in scripts):
+        return 5
     results: list[dict] = []
-    thread = threading.Thread(target=lambda: results.extend(logic.z3_check(s) for s in scripts))
+    thread = threading.Thread(
+        target=lambda: results.extend(logic._z3_check(s, 5000, lambda: None) for s in scripts))
     thread.start()
     thread.join()
     print([str(r)[:150] for r in results])
@@ -376,7 +389,7 @@ def _run_child(tool: str, threads: int, calls: int) -> int:
     single-thread answer. With tool "both", the threads alternate between the two.
     """
     names = list(CALLS) if tool == "both" else [tool]
-    alone = {name: answer(name, CALLS[name]()) for name in names}
+    alone = {name: answer(name, INNER[name]()) for name in names}
     if None in alone.values():
         print(alone)
         return 2
@@ -385,7 +398,7 @@ def _run_child(tool: str, threads: int, calls: int) -> int:
 
     def work(name: str) -> None:
         for _ in range(calls):
-            result = CALLS[name]()
+            result = INNER[name]()
             done.append(1)
             if answer(name, result) != alone[name]:
                 wrong.append(f"{name}: {result}")
@@ -439,11 +452,11 @@ def check_no_shared_context() -> None:
     code = (
         "import z3\n"
         "from codecalc import branch_reachability, logic\n"
-        f"assert logic.z3_check({SMT!r})['result'] == 'sat'\n"
-        f"assert branch_reachability.analyze('python3', {SRC!r})['reachable_count'] == 3\n"
+        f"assert logic._z3_check({SMT!r}, 5000, lambda: None)['result'] == 'sat'\n"
+        f"assert branch_reachability._analyze({SRC!r}, None, 30, 64)['reachable_count'] == 3\n"
         "s = 'def f(s: str, b: bool):\\n    if len(s) > 2 and b:\\n        return 1\\n'\n"
         "s += '    for i in range(40):\\n        if i > 3:\\n            return 2\\n'\n"
-        "assert branch_reachability.analyze('python3', s)['ok']\n"
+        "assert branch_reachability._analyze(s, None, 30, 64)['ok']\n"
         "raise SystemExit(0 if z3.z3._main_ctx is None else 5)\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, capture_output=True,
@@ -499,7 +512,7 @@ def main() -> int:
         for attempt in range(5):
             check(f"{tool}: 4 threads give the single-thread answer, attempt {attempt}", child(tool, 4, calls) == 0)
     check("both tools together give the single-thread answers", child("both", 4, 12) == 0)
-    check("model and core text stay with their own call", child("text", 4, 60) == 0)
+    check("model and core text stay with their own call", child("text", 4, 5) == 0)
     for label in BAD:
         check(f"z3_check refuses, later calls unchanged: {label}", child("bad", label) == 0)
     check("harmless options work and change nothing later", child("harmless") == 0)

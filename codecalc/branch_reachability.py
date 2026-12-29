@@ -147,7 +147,7 @@ import re
 import time
 from typing import Any
 
-from . import contract, errors, optional, registry
+from . import contract, errors, optional, registry, solver_process
 from .z3_isolated import IsolatedZ3
 
 #: See tracing.py's identical constant + reasoning; this tool refuses the
@@ -1493,7 +1493,8 @@ def _param_type(name: str, annotation: ast.expr | None, inputs: dict[str, str] |
 def analyze(language: str, code: str, inputs: dict[str, str] | None = None,
             timeout: int = _DEFAULT_TIMEOUT_S, max_branches: int = _DEFAULT_MAX_BRANCHES) -> dict[str, Any]:
     """Entry point `server.branch_reachability` calls. See the module
-    docstring for the mechanism end to end.
+    docstring for the mechanism end to end. The analysis runs in a process of
+    its own, with memory and time limits (see `solver_process`).
     """
     refusal = _refuse_unsupported_language(language)
     if refusal is not None:
@@ -1506,7 +1507,16 @@ def analyze(language: str, code: str, inputs: dict[str, str] | None = None,
 
     timeout = max(1, min(int(timeout), _MAX_TIMEOUT_S))
     max_branches = max(1, min(int(max_branches), _HARD_MAX_BRANCHES))
+    return contract.stamp(solver_process.run(
+        "branch_reachability",
+        {"code": code, "inputs": inputs, "timeout": timeout, "max_branches": max_branches},
+        solving_seconds=timeout))
 
+
+def _analyze(code: str, inputs: dict[str, str] | None, timeout: int, max_branches: int) -> dict[str, Any]:
+    """The analysis itself, for arguments `analyze` has checked. Runs in the
+    solver process.
+    """
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
@@ -1550,7 +1560,7 @@ def analyze(language: str, code: str, inputs: dict[str, str] | None = None,
         body = tree.body
         fn = None
 
-    z3 = IsolatedZ3(optional.require("z3"))  # own context: calls run on several threads
+    z3 = IsolatedZ3(optional.require("z3"))
 
     resolved_inputs: dict[str, str] = {}
     params: dict[str, tuple[Any, str]] = {}

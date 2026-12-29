@@ -371,7 +371,7 @@ def _raise_internal_error(*args, **kwargs):
 br._translate = _raise_internal_error
 try:
     try:
-        br.analyze("python3", _INTERNAL_ERROR_PROBE)
+        br._analyze(_INTERNAL_ERROR_PROBE, None, 30, 64)  # here, not in its own process
         check("internal RuntimeError during the walk: propagated (analyze() did not "
               "return a value)", False, "-> analyze() returned instead of raising")
     except RuntimeError as _exc:
@@ -386,7 +386,7 @@ finally:
     br._translate = _real_translate
 
 # non-python refusal spawns nothing — a tripwire on optional.require (the one
-# function that would import z3) proves branch_reachability never reaches the
+# function that would import z3) and on solver_process.run proves branch_reachability never reaches the
 # solver for a language it does not support, same tripwire shape
 # tests/test_trace_execution.py uses on executor.execute.
 _spawned = {"called": False}
@@ -398,16 +398,26 @@ def _tripwire_require(*args, **kwargs):
     return _real_require(*args, **kwargs)
 
 
+_real_run = br.solver_process.run
+
+
+def _tripwire_run(*args, **kwargs):
+    _spawned["called"] = True
+    return _real_run(*args, **kwargs)
+
+
 br.optional.require = _tripwire_require
+br.solver_process.run = _tripwire_run
 try:
     _refused_lang = br.analyze("javascript", "if (x > 1) {}")
 finally:
     br.optional.require = _real_require
+    br.solver_process.run = _real_run
 
 check("non-python language: refused with validation code",
       _refused_lang.get("ok") is False and _refused_lang.get("code") == "validation",
       f"-> {_refused_lang}")
-check("non-python language: z3 (optional.require) was never touched",
+check("non-python language: z3 was never touched and no solver process started",
       _spawned["called"] is False)
 check("non-python language: no verdict/branches key at all (nothing ran)",
       "branches" not in _refused_lang and "verdict" not in _refused_lang)
@@ -447,7 +457,7 @@ def _expired_ctx_init(self, z3mod, params, timeout_s, max_branches):
 
 br._Ctx.__init__ = _expired_ctx_init
 try:
-    _r_expired = br.analyze("python3", _CLASSIFY)
+    _r_expired = br._analyze(_CLASSIFY, None, 30, 64)  # here, not in its own process
 finally:
     br._Ctx.__init__ = _orig_ctx_init
 
