@@ -1090,6 +1090,23 @@ else:
               f"-> {out[-300:]}")
 
 
+# The skill holds no secret: it keeps the mode a plain write would give it.
+if os.name != "nt":
+    with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
+        umask = os.umask(0o022)
+        try:
+            dest = pathlib.Path(d) / "skills" / "SKILL.md"
+            setup.write_skill(dest)
+            fresh = dest.stat().st_mode & 0o777
+            dest.chmod(0o664)
+            setup.write_skill(dest)
+            replaced = dest.stat().st_mode & 0o777
+        finally:
+            os.umask(umask)
+        check("a copied skill file is readable like any new file, and keeps its mode",
+              (fresh, replaced) == (0o644, 0o664), f"-> {fresh:o} {replaced:o}")
+
+
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else "\n=== SETUP IS NON-DESTRUCTIVE AND CORRECT ===")
 for f in FAILS:
     print(f"  {f}")

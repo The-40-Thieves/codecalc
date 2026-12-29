@@ -315,9 +315,14 @@ def _sibling_backup_path(target: Path) -> Path:
 _WRITE_REFUSALS = (OSError, RuntimeError, UnicodeDecodeError, _UnsafePath)
 
 
-def _replace_file(target: Path, payload: str | bytes) -> None:
+def _replace_file(target: Path, payload: str | bytes, *, private: bool = True) -> None:
     """Put `payload` at `target` through a sibling temp file and a rename, so
-    a failure part-way (a full disk) leaves `target` as it was."""
+    a failure part-way (a full disk) leaves `target` as it was.
+
+    The temp file is readable by its owner only, which suits a config that may
+    hold a key. `private=False` keeps the mode of the file it replaces, or uses
+    the one a new file normally gets.
+    """
     fd, tmp_name = tempfile.mkstemp(
         prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
     tmp_path = Path(tmp_name)
@@ -326,6 +331,14 @@ def _replace_file(target: Path, payload: str | bytes) -> None:
         with os.fdopen(fd, "wb" if binary else "w",
                        encoding=None if binary else "utf-8") as f:
             f.write(payload)
+        if not private:
+            if target.exists():
+                mode = stat.S_IMODE(target.stat().st_mode)
+            else:
+                umask = os.umask(0o077)
+                os.umask(umask)
+                mode = 0o666 & ~umask
+            tmp_path.chmod(mode)
         tmp_path.replace(target)  # atomic on the same filesystem (POSIX + Windows)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -440,7 +453,7 @@ def _write_skill(dest: Path, written: dict[str, str]) -> dict:
         backup.write_bytes(target.read_bytes())
         written["backup"] = str(backup)
     target.parent.mkdir(parents=True, exist_ok=True)
-    _replace_file(target, src.read_bytes())
+    _replace_file(target, src.read_bytes(), private=False)
     return {"ok": True, "path": str(target), "backup": str(backup) if backup else None,
             "error": None}
 
