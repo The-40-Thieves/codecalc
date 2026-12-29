@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -324,7 +325,7 @@ def _release_recorded_workdir(record: dict) -> bool:
     waits = False
     # A Windows junction looks like a plain folder except for its reparse tag.
     if (workdir.is_absolute() and workdir.name.startswith(_WORKDIR_PREFIX)
-            and not getattr(found, "st_reparse_tag", 0)):
+            and stat.S_ISDIR(found.st_mode) and not getattr(found, "st_reparse_tag", 0)):
         temporary = Path(tempfile.gettempdir())
         if temporary.samefile(workdir.parent):
             identity = record.get("workdir_identity")
