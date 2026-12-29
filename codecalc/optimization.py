@@ -1825,7 +1825,7 @@ _ADDRESS = re.compile(r'(?<= at )0x[0-9a-fA-F]+(?=>|, file ")')
 #: traceback, with the source lines and the marks under it, or a line number after
 #: the path. Extracting rewrites the source, so these differ in a right extraction.
 _FRAME = re.compile(rf'^([ |]*)File "{re.escape(_HOME)}[^"\n]*", line \d+(.*)\n(?:\1  .*\n)*', re.M)
-_PLACE = re.compile(rf"""({re.escape(_HOME)}[^\s"',:>]*(?:["']?, line |:))\d+""")
+_PLACE = re.compile(rf"""({re.escape(_HOME)}[^\s"',:>\0]*(?:["']?, line |:))\d+""")
 
 
 def _without_places(text: str) -> str:
