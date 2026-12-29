@@ -1,8 +1,28 @@
 ---
 title: "The codecalc result contract"
 ---
-**Current version: `1.22.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/79c20533a67847dc5161621fbd4c13591f4bdd4e/docs/contract/result-v1.schema.json) ·
-Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/79c20533a67847dc5161621fbd4c13591f4bdd4e/codecalc/contract.py)
+**Current version: `1.23.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/72420181af3e2722caf62fd47e6774a0652b4ff1/docs/contract/result-v1.schema.json) ·
+Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/72420181af3e2722caf62fd47e6774a0652b4ff1/codecalc/contract.py)
+
+`1.23.0` is a MINOR bump over `1.22.0`. `verify_optimization` now compares the
+two programs' output at every size it times, and its result says so:
+
+* **`verification`** counts those sizes. `matched`, `mismatched`,
+  `inconclusive`, `total` and `output_truncated` include them beside the test
+  inputs, and `cases` lists them after the test inputs, with the size and a
+  newline as `input`. A size that matched is one short row: `stdout`,
+  `stdout_raw` and `stderr` are empty and `reason` says that the outputs are not
+  shown. At most 20 matching and 5 other sizes are listed, so `total` can be more
+  than the length of `cases`.
+* **`outputs_compared` (object)** is present once speed was measured. `up_to` is
+  the largest size where the outputs matched (null when none did).
+  `not_compared` lists the first few other sizes the candidate ran at, and
+  `not_compared_count` counts them all.
+* **`detail`** is also present when the outputs differ, or could not be compared,
+  at a timed size. `reason` names the sizes.
+
+`speedup` and `inference` are absent on such a rejection, as they are when the
+test inputs already differ. Nothing was removed and no enum changed.
 
 `1.22.0` is a MINOR bump over `1.21.0`. It additively discloses cut-off output
 on the two comparison results:
@@ -1549,8 +1569,8 @@ identity is a byte encoding plus a digest over it:
 
 | Artifact | Where |
 |---|---|
-| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/79c20533a67847dc5161621fbd4c13591f4bdd4e/docs/contract/computation-spec-v1.schema.json) |
-| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/79c20533a67847dc5161621fbd4c13591f4bdd4e/docs/contract/computation-spec-v1.vectors.json) |
+| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/72420181af3e2722caf62fd47e6774a0652b4ff1/docs/contract/computation-spec-v1.schema.json) |
+| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/72420181af3e2722caf62fd47e6774a0652b4ff1/docs/contract/computation-spec-v1.vectors.json) |
 | Implementation | `codecalc/spec_identity.py` |
 | Version | `COMPUTATION_SPEC_VERSION` — **1.0.0** |
 
