@@ -987,10 +987,8 @@ jobs:
     # validates the `mcp-name: io.github.the-40-thieves/codecalc` ownership
     # marker (see README.md) against the LIVE PyPI project description, so a
     # publish attempted before publish-pypi finishes would 404/mismatch even
-    # though this job itself has nothing to do with PyPI's API. `needs:
-    # publish-pypi` also pulls in build+verify transitively, since
-    # publish-pypi already needs both.
-    needs: publish-pypi
+    # though this job itself has nothing to do with PyPI's API.
+    needs: [verify, publish-pypi]
     # server.json (repo root, official registry schema) already
     # exists — see that commit. This job is the automation half: same
     # opt-in-only, dispatch-gated posture as publish-pypi/testpypi/crates
@@ -1000,10 +998,13 @@ jobs:
     # already-live PyPI package + marker). `needs.publish-pypi.result` +
     # always() is required because a plain `needs:` skips this job whenever
     # publish-pypi is skipped. Never runs if publish-pypi actually failed.
+    # `verify` is asked for by name because a failed verify ALSO leaves
+    # publish-pypi skipped, and that version never reached PyPI.
     if: >-
       always()
       && github.event_name == 'workflow_dispatch'
       && inputs.publish_to_mcp_registry
+      && needs.verify.result == 'success'
       && (needs.publish-pypi.result == 'success' || needs.publish-pypi.result == 'skipped')
     runs-on: ubuntu-latest
     # Mirrors publish-pypi/publish-testpypi/publish-crates above: an

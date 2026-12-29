@@ -132,6 +132,18 @@ check("the script exits 1 on a wrong digest", exit_code(WORKFLOW.replace(DIGEST,
 check("the script exits 1 on a wrong producer",
       exit_code(WORKFLOW.replace("ghcr.io/pypa/", "ghcr.io/someone-else/")) == 1)
 
+# ── the MCP Registry is not told about a version PyPI did not get ───────────
+# When `verify` fails, publish-pypi is SKIPPED, the same result it has in a
+# registry-only dispatch for a version published earlier. Only `verify` tells
+# the two apart.
+registry_job = cpi.job_body(WORKFLOW, "publish-mcp-registry")
+check("publish-mcp-registry can see the result of verify",
+      "    needs: [verify, publish-pypi]\n" in registry_job)
+check("publish-mcp-registry needs verify to have succeeded",
+      "      && needs.verify.result == 'success'\n" in registry_job)
+check("publish-mcp-registry still accepts a version PyPI got in an earlier run",
+      "needs.publish-pypi.result == 'skipped'" in registry_job)
+
 # ── the registry check, against a stub: no network here ─────────────────────
 MANIFEST = b'{"schemaVersion": 2}'
 SERVED = {**RECORD, "digest": "sha256:" + hashlib.sha256(MANIFEST).hexdigest()}
