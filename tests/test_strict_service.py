@@ -49,6 +49,7 @@ from codecalc.strict_runtime import (
     RUN_ID_LABEL,
     DockerGVisorRuntime,
     GVisorConfig,
+    StrictRuntimeUnavailable,
     published_strict_image,
 )
 from codecalc.strict_service import (
@@ -1091,8 +1092,20 @@ def test_serve_strict_starts_without_docker() -> None:
     check("without docker the service starts and is not ready",
           health.get("ready") is False and "Docker" in str(health.get("error")),
           f"-> {health}")
-    check("it says plainly that docker could not be run",
-          "could not run 'docker'" in said and "Traceback" not in said, f"-> {said[-400:]}")
+    check("it does not end with a traceback", "Traceback" not in said, f"-> {said[-400:]}")
+    if os.name != "nt":
+        # Windows also looks in its system folder, and docker.exe can be there.
+        check("it says plainly that docker could not be run",
+              "could not run 'docker'" in said, f"-> {said[-400:]}")
+    missing = "codecalc-no-such-docker"
+    try:
+        DockerGVisorRuntime(
+            GVisorConfig(image="codecalc-exec@sha256:" + "a" * 64, docker=missing)).recover_orphans()
+        why = "no error"
+    except StrictRuntimeUnavailable as exc:
+        why = str(exc)
+    check("looking for leftovers names a docker program that is not there",
+          f"could not run {missing!r}" in why, f"-> {why}")
 
 
 def test_cancel_without_docker_is_a_clear_503() -> None:
