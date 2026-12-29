@@ -21,6 +21,7 @@ enforced.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import math
@@ -1324,6 +1325,21 @@ Module._resolveFilename = function (request, parent, isMain, options) {
 _NODE_SIBLING_SHIM_NAME = "_codecalc_node_sibling_shim.js"
 
 
+#: For the folders that hold a run's or a session's files: the user's own, whatever
+#: the umask. Windows folders keep the rights they inherit, as before.
+PRIVATE_DIR_MODE = 0o777 if IS_WINDOWS else 0o700
+
+
+def make_private_dir(d: Path, *, exist_ok: bool = True) -> None:
+    """Create a folder, and each missing one above it, for the current user only.
+    `parents=True` would give the ones above the default mode. A folder that
+    exists keeps its mode."""
+    for parent in reversed(d.parents):
+        if not parent.is_dir():
+            parent.mkdir(mode=PRIVATE_DIR_MODE, exist_ok=True)
+    d.mkdir(mode=PRIVATE_DIR_MODE, exist_ok=exist_ok)
+
+
 def _reset_run_scratch_dir(workdir: str) -> Path:
     """`workdir`/`registry.RUN_SCRATCH_DIRNAME`, WIPED AND RECREATED FRESH on
     every call — never reused across executions. Mirrors main.rs's own reset
@@ -1372,7 +1388,7 @@ def _reset_run_scratch_dir(workdir: str) -> Path:
     try:
         st = d.lstat()
     except FileNotFoundError:
-        d.mkdir()
+        d.mkdir(mode=PRIVATE_DIR_MODE)
         return d
     if not stat.S_ISDIR(st.st_mode):
         raise OSError(
@@ -1391,7 +1407,7 @@ def _reset_run_scratch_dir(workdir: str) -> Path:
         raise OSError(
             f"refusing to reset the runner scratch directory {d}: its "
             "identity changed between being scanned and being removed")
-    d.mkdir()
+    d.mkdir(mode=PRIVATE_DIR_MODE)
     return d
 
 
@@ -2118,10 +2134,103 @@ def execute(language: str, code: str, stdin: str = "", timeout: int = 10,
         max_cpu=max_cpu, no_net=no_net))
 
 
+#: How a file that a program can replace is opened: only to read, without waiting
+#: for anything, and not through a link. Windows has neither of the last two flags
+#: and needs O_BINARY to get the bytes as they are.
+_PLAIN_READ_FLAGS = (os.O_RDONLY | _O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_BINARY", 0))
+
+
+def open_plain_file(path: Path) -> int | None:
+    """A descriptor for reading `path`, or None if it is not a plain file.
+    OSError if it is missing or cannot be opened."""
+    # Looked at first as well as after: Windows has no O_NOFOLLOW.
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        return None
+    fd = os.open(path, _PLAIN_READ_FLAGS)
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        return fd
+    os.close(fd)
+    return None
+
+
+#: Ends a cut stream of the native executor (`bounds.rs`, TRUNCATION_MARKER).
+_NATIVE_TRUNCATION_MARKER = "\n...[truncated]"
+
+
+class _StreamedOutput:
+    """What a running program has printed so far, read from its output file.
+
+    The file is opened once and every later look goes through that one
+    descriptor, so the text and the size always describe the same file. Only a
+    plain file is read; anything else in its place gives no partial output, and
+    the result's own `stdout` is unaffected. It keeps at most `cap` bytes (and
+    one more, which shows that there was more), while `size` goes on counting.
+    Made before the program starts: a file that is there by then belongs to an
+    earlier run in the same folder and is passed over.
+    """
+
+    def __init__(self, path: Path, cap: int):
+        self._path = path
+        self._cap = cap
+        self._fd: int | None = None
+        self._refused = False
+        self._kept = bytearray()
+        self.size = 0
+        self._earlier: tuple[int, int, int] | None = None
+        with contextlib.suppress(OSError):
+            fd = open_plain_file(path)
+            if fd is not None:
+                self._earlier = self._identity(fd)
+                os.close(fd)
+
+    @staticmethod
+    def _identity(fd: int) -> tuple[int, int, int]:
+        # The time as well: a new file can get the number of a deleted one.
+        st = os.fstat(fd)
+        return st.st_dev, st.st_ino, st.st_ctime_ns
+
+    def _open(self) -> None:
+        try:
+            self._fd = open_plain_file(self._path)
+        except OSError:
+            return  # not there yet; the next look tries again
+        self._refused = self._fd is None
+        if self._fd is not None and self._identity(self._fd) == self._earlier:
+            self.close()
+
+    def grew(self) -> bool:
+        """Read what is new. Whether there was anything."""
+        if self._fd is None and not self._refused:
+            self._open()
+        if self._fd is None:
+            return False
+        while (room := self._cap + 1 - len(self._kept)) > 0:
+            chunk = os.read(self._fd, room)
+            if not chunk:
+                break
+            self._kept += chunk
+        size = os.fstat(self._fd).st_size
+        if size <= self.size:
+            return False
+        self.size = size
+        return True
+
+    def text(self) -> str:
+        """What was kept, cut and marked the way the executor does `stdout`."""
+        kept = bytes(self._kept)
+        text = kept[:_cut_utf8(kept, self._cap)].decode(errors="replace")
+        return text + _NATIVE_TRUNCATION_MARKER if len(kept) > self._cap else text
+
+    def close(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+
 async def execute_stream(spec, on_progress=None) -> dict:
     """Execute a canonical request and report protocol-neutral progress."""
     import asyncio
-    import contextlib
 
     if _rust is None:
         result = execute(
@@ -2176,6 +2285,12 @@ async def execute_stream(spec, on_progress=None) -> dict:
                 return contract.stamp(_ensure_strict_profile_disclosure(unstored))
             args += ["--stdin-file", stdin_path]
 
+        # The Rust backend now writes `run.out` inside its own scratch
+        # subdirectory, not directly under `workdir` — see
+        # registry.RUN_SCRATCH_DIRNAME's docstring.
+        output = _StreamedOutput(
+            workdir / registry.RUN_SCRATCH_DIRNAME / "run.out",
+            spec.max_output_kb * 1024 if spec.max_output_kb > 0 else MAX_OUTPUT_BYTES)
         proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -2205,32 +2320,27 @@ async def execute_stream(spec, on_progress=None) -> dict:
         # large the result is.
         communicate_task = asyncio.create_task(proc.communicate())
 
-        # The Rust backend now writes `run.out` inside its own scratch
-        # subdirectory, not directly under `workdir` — see
-        # registry.RUN_SCRATCH_DIRNAME's docstring.
-        out_path = workdir / registry.RUN_SCRATCH_DIRNAME / "run.out"
-        last_len = 0
-        partial = ""
-        while not communicate_task.done():
-            # `asyncio.wait`, not `wait_for` — `wait_for` cancels the awaited
-            # future on its own timeout, which would tear down the very
-            # drain this loop depends on after the first 0.25s tick.
-            await asyncio.wait({communicate_task}, timeout=0.25)
-            if out_path.exists():
-                data = out_path.read_bytes()
-                if len(data) > last_len:
-                    chunk = data[last_len:].decode(errors="replace")
-                    partial += chunk
-                    last_len = len(data)
-                    if on_progress is not None:
-                        await on_progress(last_len, f"stdout so far: {last_len} bytes")
+        try:
+            done = False
+            while not done:
+                # `asyncio.wait`, not `wait_for` — `wait_for` cancels the awaited
+                # future on its own timeout, which would tear down the very
+                # drain this loop depends on after the first 0.25s tick.
+                await asyncio.wait({communicate_task}, timeout=0.25)
+                # Asked before the look, so that one look follows the end.
+                done = communicate_task.done()
+                if output.grew() and on_progress is not None:
+                    await on_progress(output.size, f"stdout so far: {output.size} bytes")
+        finally:
+            # Before the clean-up below: Windows cannot delete an open file.
+            output.close()
 
         stdout_bytes, stderr_bytes = communicate_task.result()
         result = json.loads(stdout_bytes.decode(errors="replace"))
         if not isinstance(result, dict) or "ok" not in result:
             return {"ok": False,
                     "error": f"executor invalid output: {stderr_bytes[:200]!r}"}
-        result["streamed_partial"] = partial
+        result["streamed_partial"] = output.text()
         result["streamed"] = True
         result["backend"] = "rust"
         _name_the_failure(result)

@@ -976,7 +976,33 @@ def test_recover_orphans_refuses_a_workdir_with_mismatched_identity() -> None:
           record_after.get("workdir_cleaned") is True)
 
 
+def test_records_and_their_folders_belong_to_the_user_alone() -> None:
+    if os.name == "nt":
+        print("SKIP private run records: POSIX modes")
+        return
+    before = os.umask(0)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "above" / "runs"
+            registry = providers.ProviderRegistry(default_provider_id="blocking")
+            provider = BlockingProvider()
+            provider.release.set()
+            registry.register(provider)
+            supervisor = run_supervisor.RunSupervisor(registry, state_dir=state)
+            handle = supervisor.start(providers.ComputationSpec("python3", "1"))
+            supervisor.wait(handle.run_id, timeout=5)
+            found = {str(p.relative_to(tmp)): p.stat().st_mode & 0o777
+                     for p in (state.parent, state, *state.rglob("*"))}
+            still_open = {name: oct(mode) for name, mode in found.items() if mode & 0o077}
+            print(f"     open to others: {still_open}")
+            check("a run's record exists", f"above/runs/{handle.run_id}.json" in found)
+            check("run records and their folders are private", not still_open)
+    finally:
+        os.umask(before)
+
+
 if __name__ == "__main__":
+    test_records_and_their_folders_belong_to_the_user_alone()
     test_lifecycle_is_provider_bound_and_cleanup_is_idempotent()
     test_journal_is_bounded_and_orphans_are_reconciled()
     test_cleanup_is_capability_gated_and_does_not_crash_on_a_provider_without_it()

@@ -193,6 +193,10 @@ behind it.
 
 - **A timeout on the Python fallback now reports output that was over the limit (`codecalc/executor.py`):** a program that printed more than the output cap and then ran out of time came back with `output_truncated: false`. It is now true, as on the native executor.
 
+- **Streamed output keeps to the cap (`codecalc/executor.py`, THE-2236):** `streamed_partial` holds at most `max_output_kb` (64 KiB by default) and ends in the marker `stdout` has, `\n...[truncated]`, when it was cut; progress still counts everything printed. It includes what was printed just before the end, and characters written in two parts are read whole.
+- **A run's output is what the program printed (`executor/src/main.rs`, `codecalc/executor.py`, `codecalc/tracing.py`, THE-2236):** output, partial output and the trace of `trace_execution` are read from files opened once, and only from plain files. A trace file that is not a plain file gives an empty trace with `events_consistent: false`.
+- **Folders of runs and sessions are private (`executor/src/main.rs`, `codecalc/sessions.py`, `codecalc/run_supervisor.py`, THE-2236):** on Linux and macOS new folders for runs, sessions, snapshots and run records, and the folders made above them, have rights for the current user only, whatever the umask. Folders that exist already keep their rights.
+
 - **A timeout ends the run's first process directly as well as its group (`executor/src/platform/unix.rs`, `codecalc/executor.py`, `codecalc/sessions.py`):** the same holds for the compile step, a stop request and the Python fallback. The executor waits at most 2 seconds for an ended process, and a timed-out call on the fallback or in a session no longer waits long for its output streams to close.
 
 - **Kotlin is no longer listed as available without its compiler (`codecalc/executor.py`, `executor/src/main.rs`, THE-2162):** `list_languages` and `--probe` now need `kotlinc` as well as `java`.

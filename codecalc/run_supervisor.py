@@ -572,7 +572,7 @@ class RunSupervisor:
         """A sweep may lock or delete a new file in the instant before our own
         lock lands (no record names it yet, so it looks abandoned); then take
         another."""
-        self._owners.mkdir(parents=True, exist_ok=True)
+        executor.make_private_dir(self._owners)
         for _ in range(10):
             owner_id = uuid.uuid4().hex
             path = self._owners / f"{owner_id}.lock"
@@ -618,6 +618,7 @@ class RunSupervisor:
     def _write_record(destination: Path, payload: dict, *, wait: bool = True) -> None:
         temporary = destination.with_suffix(f".{uuid.uuid4().hex}.tmp")
         try:
+            temporary.touch(mode=0o600, exist_ok=False)
             temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
             _retry_denied(lambda: temporary.replace(destination), wait)
         except BaseException:
@@ -1160,7 +1161,7 @@ class RunSupervisor:
         unowned: int | None = None
         remotes = _Remotes()
         try:
-            self._owners.mkdir(exist_ok=True)
+            self._owners.mkdir(mode=executor.PRIVATE_DIR_MODE, exist_ok=True)
             unowned = _lock_file(self._owners / "unowned", os.O_CREAT)
         except OSError:
             pass  # cannot exclude another server: leave those records

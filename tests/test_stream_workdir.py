@@ -17,6 +17,8 @@ The contract these checks pin:
   - end to end, through the execution service with `install_dependencies`
     stubbed to write a module into the dependency directory, a streamed native
     program can import it (skipped when the native binary is not built)
+  - `streamed_partial` keeps at most the output cap, progress counts everything,
+    and both come from the one plain file that was opened first
 
 Standalone runner (check()/FAILS/sys.exit), no pytest: the repo convention.
 The native binary is never spawned here except in the integration case, and
@@ -28,10 +30,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import pathlib
 import shutil
 import sys
 import tempfile
+import threading
+import time
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -272,6 +277,143 @@ else:
     check("integration: native streamed program imports the per-run dependency",
           integ.get("ok") is True and "from-deps" in (integ.get("stdout") or ""),
           f"-> ok={integ.get('ok')} stdout={integ.get('stdout')!r} error={integ.get('error')!r}")
+
+
+# ── 5. what `streamed_partial` keeps, and which file it is read from ────────
+def _writes(*steps):
+    """A native program whose output file gets each step's bytes in turn, with a
+    pause long enough for the progress loop to see every one of them."""
+    async def behaviour(workdir: str) -> bytes:
+        scratch = pathlib.Path(workdir) / ".codecalc-run"
+        scratch.mkdir(exist_ok=True)
+        for step in steps:
+            if callable(step):
+                step(scratch / "run.out")
+            else:
+                with (scratch / "run.out").open("ab") as fh:
+                    fh.write(step)
+            await asyncio.sleep(0.6)
+        return _result_json()
+    return behaviour
+
+
+def _streamed(*steps, slow: float = 0, **spec):
+    seen, collect = _collector()
+
+    async def on_progress(value: int, message: str) -> None:
+        await collect(value, message)
+        await asyncio.sleep(slow)
+    with _fake_native(_writes(*steps)):
+        result = asyncio.run(executor.execute_stream(_spec(**spec), on_progress=on_progress))
+    return result, [value for value, _ in seen]
+
+
+MARKER = "\n...[truncated]"  # the native executor's spelling, as in `stdout`
+result, progress = _streamed(b"x" * 200_000, b"x" * 100_000, max_output_kb=8)
+partial = result.get("streamed_partial", "")
+check("streamed_partial holds max_output_kb and says that it was cut",
+      partial == "x" * 8192 + MARKER, f"-> {len(partial)} characters, ends {partial[-16:]!r}")
+check("  ...while progress counts everything the program printed",
+      progress == [200_000, 300_000], f"-> {progress}")
+
+result, progress = _streamed(b"x" * 200_000)
+partial = result.get("streamed_partial", "")
+check("streamed_partial holds the default cap when none is given",
+      partial == "x" * executor.MAX_OUTPUT_BYTES + MARKER, f"-> {len(partial)} characters")
+
+result, _ = _streamed(b"x" * 1000, b"y" * 24, max_output_kb=1)
+check("output of exactly the cap is whole and carries no marker",
+      result.get("streamed_partial") == "x" * 1000 + "y" * 24,
+      f"-> {result.get('streamed_partial', '')[-20:]!r}")
+
+result, _ = _streamed(b"a\xe2\x82", b"\xacb")
+check("a character written in two parts is read as one character",
+      result.get("streamed_partial") == "a\u20acb", f"-> {result.get('streamed_partial')!r}")
+
+result, progress = _streamed(b"one\n", b"two\n", slow=2)
+check("what is printed while progress is reported is not left out at the end",
+      result.get("streamed_partial") == "one\ntwo\n" and progress == [4, 8],
+      f"-> {result.get('streamed_partial')!r} {progress}")
+
+
+def _new_file(path: pathlib.Path) -> None:
+    fresh = path.with_name("fresh")
+    fresh.write_bytes(b"new\n")
+    path.unlink()
+    fresh.rename(path)
+
+
+# The first step does nothing: the executor has not yet cleared the folder.
+supplied = tempfile.mkdtemp(prefix="stream-workdir-used-")
+try:
+    old = pathlib.Path(supplied, ".codecalc-run", "run.out")
+    old.parent.mkdir()
+    old.write_bytes(b"earlier run\n")
+    result, progress = _streamed(lambda path: None, _new_file, workdir=supplied)
+finally:
+    shutil.rmtree(supplied, ignore_errors=True)
+check("the output file of an earlier run is not taken for this one's",
+      result.get("streamed_partial") == "new\n" and progress == [4],
+      f"-> {result.get('streamed_partial')!r} {progress}")
+
+if executor.IS_WINDOWS:
+    print("SKIP output file replaced or not a plain file: needs POSIX file types")
+else:
+    def _replace(path: pathlib.Path) -> None:
+        other = path.with_name("other")
+        other.write_bytes(b"another file, and a longer one")
+        other.replace(path)
+
+    result, progress = _streamed(b"first\n", _replace)
+    check("the stream stays with the file it opened first",
+          result.get("streamed_partial") == "first\n" and progress == [6],
+          f"-> {result.get('streamed_partial')!r} {progress}")
+
+    outside = tempfile.mkdtemp(prefix="stream-outside-")
+    try:
+        target = pathlib.Path(outside, "elsewhere.txt")
+        target.write_bytes(b"elsewhere")
+        result, progress = _streamed(lambda path: path.symlink_to(target))
+        check("a link in place of the output file is not followed",
+              result.get("ok") is True and result.get("streamed_partial") == "" and not progress,
+              f"-> {result.get('streamed_partial')!r} {progress}")
+    finally:
+        shutil.rmtree(outside, ignore_errors=True)
+
+    # Frees a reader that did wait on the pipe, so that a failure here is a
+    # failed check and not a test that never ends.
+    def _pipe(path: pathlib.Path) -> None:
+        os.mkfifo(path)
+
+        def _free() -> None:
+            with contextlib.suppress(OSError):
+                writer = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                path.unlink()
+                os.close(writer)
+        timer = threading.Timer(3, _free)
+        timer.daemon = True
+        timer.start()
+
+    async def _longest_pause():
+        """The longest time the event loop stood still during the run."""
+        longest = 0.0
+
+        async def _tick() -> None:
+            nonlocal longest
+            while True:
+                before = time.monotonic()
+                await asyncio.sleep(0.05)
+                longest = max(longest, time.monotonic() - before)
+        ticker = asyncio.create_task(_tick())
+        outcome = await executor.execute_stream(_spec())
+        ticker.cancel()
+        return outcome, longest
+
+    with _fake_native(_writes(_pipe)):
+        result, longest = asyncio.run(_longest_pause())
+    check("a named pipe in place of the output file does not hold up the event loop",
+          result.get("ok") is True and result.get("streamed_partial") == "" and longest < 1.5,
+          f"-> longest pause {longest:.2f}s partial={result.get('streamed_partial')!r}")
 
 
 print(f"\n{CHECKS} checks, {len(FAILS)} failed")
