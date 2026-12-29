@@ -172,10 +172,10 @@ def difference(a: str, b: str, spans: tuple[list[tuple[int, int]], list[tuple[in
             for text, at, found in zip(texts, places, spans, strict=True)]
 
 
-def written_around(raw: str, at: int) -> str:
-    """The part of an output around `at`, a place in what `normalize` made of it:
+def written_around(raw: str, text: str, at: int) -> str:
+    """The part of an output around `at`, a place in `text`, its normalized form:
     that keeps the lines, and what is before the spaces at the end of each."""
-    before = normalize(raw)[:at]
+    before = text[:at]
     line, column = before.count("\n"), at - (before.rfind("\n") + 1)
     starts = [0, *(m.end() for m in re.finditer(r"\r\n|\r|\n", raw))]
     return raw[max(0, starts[line] + column - _BEFORE):][:_SHOWN]

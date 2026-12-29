@@ -464,29 +464,33 @@ def around_difference(a: dict, b: dict) -> tuple[dict, dict, str]:
     """Two runs that `judge` found to differ, as `case_row` should show them: the
     part around the first difference in place of the start. And where that is, for
     the reason."""
+    # Without the marker of an output that was cut, and with the spaces before it.
+    texts = [_kept_stdout(run)[0] for run in (a, b)]
     if "difference" in a:
         places = a["difference"], b["difference"]
+    elif texts[0] == texts[1]:
+        return a, b, ""
     else:
-        texts = [_normalize(run.get("stdout", "")) for run in (a, b)]
-        if texts[0] == texts[1]:
-            return a, b, ""
         places = difference(*texts)
-    shown = [{**run, "compared": place["shown"], "stdout": written_around(run.get("stdout", ""), place["written"])}
-             for run, place in zip((a, b), places, strict=True)]
-    first = places[0]
-    where = f"stdout differs from character {first['at'] + 1} on"
-    if first["start"]:
-        where += f", and what is shown begins at character {first['start'] + 1}"
+    shown = [{**run, "compared": place["shown"], "stdout": written_around(run.get("stdout", ""), text, place["written"])}
+             for run, text, place in zip((a, b), texts, places, strict=True)]
+    # Under a tolerance, numbers that are close enough can have different lengths.
+    at, start = ([place[key] + 1 for place in places] for key in ("at", "start"))
+    where = f"stdout differs from character {at[0]} on" + (f" ({at[1]} in the second)" if at[0] != at[1] else "")
+    if max(start) > 1:
+        where += f", and what is shown begins at character {start[0]}" + (f" ({start[1]} in the second)" if start[0] != start[1] else "")
     return shown[0], shown[1], where
 
 
 def how_it_ended(run: dict) -> str:
     """How a run ended, if not well; else empty."""
-    code = run.get("exit_code")
+    code = _exit_code(run, run.get("language"))
     if run.get("ok"):
         return ""
     if run.get("timed_out"):
         return "was stopped at the time limit"
+    if run.get("language") == "go" and re.search(r"(?:^|\n)signal: [^\n]*\s*$", run.get("stderr") or ""):
+        return "was killed by a signal"     # `go run` itself exits with 1
     if code:
         return f"was killed by signal {-code}" if code < 0 else f"exited with code {code}"
     return "printed more than the output limit" if run.get("verdict") == "OLE" else "did not finish"

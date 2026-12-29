@@ -4042,9 +4042,17 @@ _case = _varying("0.10000001\n" + _long + "1.5\n", "0.1\n" + _long + "2.5\n",
                  float_tolerance={"rel": 1e-6, "why": "rounding"})
 check("under a tolerance, a number that is close enough is not the place",
       _case["source"]["stdout"].endswith("00999\n1.5") and _case["target"]["stdout"].endswith("00999\n2.5")
-      and "from character 6012 on" in _case["reason"], f"-> {_case}")
+      and "from character 6012 on (6005 in the second)" in _case["reason"]
+      and "begins at character 5812 (5805 in the second)" in _case["reason"], f"-> {_case}")
+_cut = translation._CUT_MARKERS[0]
+_case = _varying(ok("a" + " " * 900 + _cut, output_truncated=True), "a" + " " * 600 + "X" + " " * 299)
+check("in an output that was cut, spaces before the cut count, and the marker is not the place",
+      "X" in _case["target"]["stdout"] and _cut.strip() not in _case["source"]["stdout"]
+      and "from character 602 on" in _case["reason"], f"-> {_case}")
 for _run, _said in ((rte(stdout="9", exit_code=3), "exited with code 3"), (rte(stdout="9", exit_code=-11), "was killed by signal 11"),
                     (tle(stdout="9"), "was stopped at the time limit"), (rte(stdout="9", exit_code=None), "did not finish"),
+                    ({**rte(stdout="9", exit_code=1, stderr="exit status 3\n"), "language": "go"}, "exited with code 3"),
+                    ({**rte(stdout="9", exit_code=1, stderr="signal: killed\n"), "language": "go"}, "was killed by a signal"),
                     (ok("9"), None)):
     _case = _varying("2000", _run)
     _ends = [text for text in ("exited with", "was killed", "was stopped", "did not finish") if text in _case["reason"]]
