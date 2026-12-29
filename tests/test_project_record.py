@@ -66,8 +66,8 @@ class World:
             record._insert_cases(tx, self.unit, CASES)
             self.job = record.add_job(tx, self.unit, "node")
             self.attempt = uuid.uuid4()
-            tx.execute("insert into codecalc.attempts (id, job_id, member_id, claim_number, try_number, route, code_hash) "
-                       "values (%s, %s, %s, 1, 1, 'direct', %s)", self.attempt, self.job, self.member,
+            tx.execute("insert into codecalc.attempts (id, job_id, member_id, claim_number, try_number, outcome, route, code_hash) "
+                       "values (%s, %s, %s, 1, 1, 'counted', 'direct', %s)", self.attempt, self.job, self.member,
                        record.source_hash("x"))
 
     def put(self, tx, **changed) -> uuid.UUID:
@@ -80,10 +80,12 @@ class World:
         with self.db.transaction() as tx:
             on = record.case_set(tx, self.unit, scope="full")
             total = sum(c["origin"] != "trap" for c in on.cases)
+            full = changed.get("scope", "full") == "full"
             run = {"id": uuid.uuid4(), "attempt_id": self.attempt, "member_id": self.member, "scope": "full",
                    "verdict": "passed", "system": "s", "language_version": "1", "codecalc_version": "0",
                    "source_hash": on.source_hash, "case_set_hash": on.case_set_hash,
                    "float_rule": to_json(on.float_rule), "rules_version": on.rules_version, "cases_total": total,
+                   "built_on": tx.value("select codecalc.ports_below(%s, 'node')", self.unit) if full else None,
                    "cases_matched": changed.get("cases_total", total), "cases_mismatched": 0, "output_cut": False, "trap_caught": True, **changed}
             tx.execute(f"insert into codecalc.runs ({', '.join(run)}) values "  # noqa: S608
                        f"({', '.join('%s::jsonb' if k in ('float_rule', 'first_mismatch') else '%s' for k in run)})", *run.values())
@@ -188,6 +190,17 @@ def recorded(label: str, url: str) -> None:
         [away] = [c["hash"] for c in record.case_set(tx, w.unit, scope="full").cases if c["id"] == before[shown]]
         check(f"{label}: ...and back, and then it is the same set again",
               record._move_cases(tx, w.unit, [away], hidden=False) == 1 and tx.value(have, w.unit) == want)
+        # The record refuses a case that is on both sides, so the twin is put there past that rule.
+        text = values.encode([1]), values.encode(1), "real"
+        tx.execute("alter table codecalc.hidden_cases disable trigger hidden_cases_added")
+        tx.execute("insert into codecalc.hidden_cases (unit_id, input, expected, origin, hash) values (%s, %s, %s, %s, %s)",
+                   w.unit, *text, record.case_hash(*text, True))
+        tx.execute("alter table codecalc.hidden_cases enable trigger hidden_cases_added")
+        record._move_cases(tx, w.unit, [shown], hidden=True)
+        left = [(c["hash"], c["hidden"]) for c in record.case_set(tx, w.unit, scope="full").cases if c["input"] == text[0]
+                and c["origin"] == "real"]
+        check(f"{label}: moving a case whose twin is there already leaves exactly one", left == [(record.case_hash(*text, True), True)]
+              and record._move_cases(tx, w.unit, [left[0][0]], hidden=False) == 1 and tx.value(have, w.unit) == want, left)
         check(f"{label}: a trap is never shown", record._move_cases(tx, w.unit, [trap], hidden=False) == 0
               and tx.value(have, w.unit) == want)
         few = [c["hash"] for c in full if c["origin"] == "edge"]
@@ -244,7 +257,7 @@ def recorded(label: str, url: str) -> None:
         if seen.case_set_hash != "sha256:" + hashlib.sha256("\n".join(c["hash"] for c in seen.cases).encode()).hexdigest():
             torn.append(len(seen.cases))
     stop.set()
-    writer.join()
+    writer.join(60)
     check(f"{label}: cases and hash are of one moment, while another machine adds cases", not torn and reads > 20
           and len(seen.cases) > 5, f"-> {reads} reads, {len(seen.cases)} cases, {len(torn)} torn")
     query(url, "delete from codecalc.units where name <> 'f'")
@@ -391,7 +404,12 @@ def matched(label: str, url: str) -> None:
         check(f"{label}: a full pass {name} cannot be saved",
               raised(errors.ConstraintBroken, w.judge, **changed) is not None)
 
+    def again() -> None:
+        """Its cases are recorded from whatever its source is now."""
+        w.db.run(lambda tx: record._insert_cases(tx, w.unit, []))
+
     def change(work) -> None:
+        again()
         w.match(w.judge())
         assert w.status() == ("matched", False)
         w.db.run(work)
@@ -409,6 +427,11 @@ def matched(label: str, url: str) -> None:
             change(work)
             check(f"{label}: {name} {'makes a matched job stale' if stale else 'leaves it matched'}",
                   w.status() == (("stale", True) if stale else ("matched", False)), f"-> {w.status()}")
+        w.db.run(lambda tx: w.put(tx, source_hash=record.source_hash("newer")))
+        now = w.db.run(lambda tx: record.case_set(tx, w.unit, scope="full"))
+        check(f"{label}: cases of an older source are handed to a judge as that", now.source_hash != record.source_hash("newer")
+              and raised(errors.NotCurrent, w.match, w.judge(source_hash=record.source_hash("newer"))) is not None, now.source_hash)
+        again()
         w.match(w.judge())
         check(f"{label}: the same rules change nothing", w.db.run(lambda tx: record.adopt_rules(tx, w.project)) is False
               and w.status() == ("matched", False))
@@ -445,6 +468,7 @@ def matched(label: str, url: str) -> None:
     t.join(20)
     check(f"{label}: a change that is being written at that moment is not missed",
           late and late[0] is not None and w.status()[0] == "stale", f"-> {late} {w.status()}")
+    again()
 
     for name, sql in {"claimed without a lease": "update codecalc.jobs set status = 'claimed'",
                       "a lease without a claim": "update codecalc.jobs set lease_until = now()",

@@ -120,6 +120,20 @@ class AlreadyShown(ProjectError):
         self.count = count
 
 
+class HeldBackBefore(ProjectError):
+    """The plan shows `count` inputs to agents that were held back from them, and does
+    not name them as inputs that the owner agreed to show."""
+
+    code = codes.VALIDATION
+
+    def __init__(self, count: int) -> None:
+        super().__init__(
+            f"{count} visible case(s) have an input that was held back before; record again with "
+            "saved=saved_split(tx, unit), and also with show_held_back=True if agents may see them from now on"
+        )
+        self.count = count
+
+
 class ExistingCases(ProjectError):
     """The unit has `count` cases that the plan does not. Saving removes them only
     with `replace_existing=True`."""
@@ -197,9 +211,16 @@ class SavedSplit:
     shown: frozenset[str] = frozenset()
     #: (encoded input, origin) of the held-back cases.
     hidden: tuple[tuple[str, str], ...] = ()
+    #: _shown_key of every input that was ever held back.
+    held: frozenset[str] = frozenset()
 
     def was_shown(self, text: str) -> bool:
         return self.unit_id is not None and _shown_key(self.unit_id, text) in self.shown
+
+    def was_held(self, text: str) -> bool:
+        """And never visible, so agents have not seen it."""
+        return self.unit_id is not None and not self.was_shown(text) and (
+            _shown_key(self.unit_id, text) in self.held or text in dict(self.hidden))
 
 
 def _shown_key(unit_id: UUID, text: str) -> str:
@@ -213,6 +234,14 @@ class _Settings:
     seed: int
     timeout: int
     saved: SavedSplit
+    #: The inputs that were held back before and that the owner agreed to show.
+    #: Never more than those that were known when the owner said so.
+    agreed: frozenset[str] = frozenset()
+
+    def keeps_back(self, case: PlannedCase) -> bool:
+        """Whether it was held back before and has to stay so."""
+        return ((case.held_back or self.saved.was_held(case.input)) and case.input not in self.agreed
+                and not self.saved.was_shown(case.input))
 
 
 @dataclass(frozen=True)
@@ -272,7 +301,7 @@ class Plan:
         there are, nor the lines that no case reaches, the digest, the warnings
         or what was left out."""
         content = _content(self)
-        del content["unexercised"]
+        del content["unexercised"], content["shown_after_held_back"]
         content["cases"] = [
             {name: case[name] for name in ("input", "expected", "origin")}
             for case in content["cases"] if not case["held_back"] and case["origin"] != "trap"
@@ -299,6 +328,9 @@ def _content(plan: Plan) -> dict[str, Any]:
         "cases": [
             {"input": c.input, "expected": c.expected, "origin": c.origin, "held_back": c.held_back} for c in plan.cases
         ],
+        # Each one by name, so that a yes to the plan is a yes to these and to no other.
+        "shown_after_held_back": sorted(
+            c.input for c in _real(plan) if not c.held_back and c.input in plan._settings.agreed),
     }
 
 
@@ -385,12 +417,14 @@ def _parametrized(function: ast.AST) -> list[dict[str, ast.expr]]:
         except (ValueError, TypeError):
             continue
         names = [n.strip() for n in given.split(",") if n.strip()] if isinstance(given, str) else list(given)
+        # Only one name alone takes the row as it is. (Before pytest 9.1, "x," did too.)
+        whole = isinstance(given, str) and "," not in given
         each = []
         for row in mark.args[1].elts:
             if isinstance(row, ast.Call) and isinstance(row.func, ast.Attribute) and row.func.attr == "param":
                 cells = row.args
             else:
-                cells = [row] if len(names) == 1 else getattr(row, "elts", [])
+                cells = [row] if whole else getattr(row, "elts", [])
             if len(cells) == len(names):
                 each.append(dict(zip(names, cells, strict=True)))
         combined = itertools.product(tables, each)
@@ -724,8 +758,11 @@ _NODE_MOVED = r"""
 })();
 """
 
+# As the value of the first variable: Go sets those in order, before any init(), so
+# what the original keeps from the start of the program sees it too.
+_GO_FIRST = "; var _ = codecalcMoved()"
 _GO_MOVED = """
-func init() {
+func codecalcMoved() bool {
 	if folder, err := codecalcMovedOs.Getwd(); err == nil {
 		folder += "/codecalc-elsewhere/home"
 		if codecalcMovedOs.MkdirAll(folder, 0o755) == nil {
@@ -743,6 +780,7 @@ func init() {
 	}
 	codecalcMovedOs.Setenv("TZ", "Pacific/Chatham")
 	codecalcMovedTime.Local = codecalcMovedTime.FixedZone("XXX", 49500)
+	return true
 }
 """
 
@@ -794,11 +832,24 @@ class _Moved(fc._Function):
             return strict + fc._fill(_NODE_MOVED, SHIFT=str(self.shift)) + program
         if self.language == "go":
             more = f'{fc._GO_IMPORTS}; import codecalcMovedOs "os"; import codecalcMovedTime "time"'
-            return program.replace(fc._GO_IMPORTS, more, 1) + _GO_MOVED
+            program = program.replace(fc._GO_IMPORTS, more, 1)
+            at = _after_go_imports(program)
+            return program[:at] + _GO_FIRST + program[at:] + _GO_MOVED
         if self.language == "rust":
             before, main, after = program.rpartition(_RUST_MAIN)
             return before + main + _RUST_MOVED + after
         return _ELIXIR_MOVED + program
+
+
+def _after_go_imports(program: str) -> int:
+    """Where the last import ends. Nothing else may stand before one."""
+    end, open_at = 0, None
+    for text, start, depth in fc._tokens(fc._GO_TOKEN, program):
+        if text == "import" and depth == 0:
+            open_at = start
+        elif open_at is not None and depth == 0 and (text == ")" or text[0] in "\"`"):
+            end, open_at = start + len(text), None
+    return end
 
 
 def _elsewhere(function: fc._Function, shift: int) -> _Moved:
@@ -1192,6 +1243,7 @@ def record(
     timeout: int = 15,
     assume_stable: bool = False,
     saved: SavedSplit = SavedSplit(),
+    show_held_back: bool = False,
 ) -> Plan:
     """Run the original on every input and plan what to send. Sends nothing.
 
@@ -1204,7 +1256,11 @@ def record(
     made here, which nobody can guess, where those give more than an error; the others are picked at random, edge values
     last, because anyone can list those. `seed` is for tests. `saved` keeps what the
     project already says: an input that was ever visible stays visible, and a
-    held-back one stays held back.
+    held-back one stays held back, whatever the share. PlanRefused if that leaves
+    nothing for agents to see. With `show_held_back`, those of `inputs` that `saved`
+    says were held back count like any other, so agents may see them; only the owner
+    can decide that. The preview names those that they will see, under
+    `shown_after_held_back`, and `save` accepts no other.
 
     `timeout` is seconds for each program. A program holds up
     to 50 cases, and one that hangs costs that long for itself alone too, so a
@@ -1243,7 +1299,8 @@ def record(
     if not distinct and not left_out:
         raise ValueError("there are no inputs")
 
-    settings = _Settings(held_back, secrets.randbits(128) if seed is None else seed, timeout, saved)
+    settings = _Settings(held_back, secrets.randbits(128) if seed is None else seed, timeout, saved,
+                         frozenset(filter(saved.was_held, distinct)) if show_held_back else frozenset())
     empty = Plan(unit, float_rule, (), None, None, "", tuple(left_out), (), (), settings)
     if (name := _changing_name(function.language, unit.spec.code)) and not assume_stable:
         reason = f"it uses {name}, which can change between runs"
@@ -1254,10 +1311,8 @@ def record(
         short = _share(held_back, len(distinct)) - len(saved.hidden)
         fresh = generated_inputs(unit.spec, min(200, 2 * short + 2), f"{settings.seed} made") if short > 0 else []
         made = dict.fromkeys([*kept, *(text for i in fresh if (text := encode(i.args)) not in distinct)])
-        cases += [PlannedCase(i, text, "", "generated", text in kept, made=True)
-                  for i, text in enumerate(made, len(cases) + 1)]  # fmt: skip
-        hidden = {text for text, _ in saved.hidden}
-        cases = [replace(c, held_back=c.input in hidden) for c in cases]
+        cases += [PlannedCase(i, text, "", "generated", made=True) for i, text in enumerate(made, len(cases) + 1)]
+    cases = [replace(c, held_back=saved.was_held(c.input)) for c in cases]
     return _finish(empty, _rerun(empty, cases, {c.id for c in cases}), first=True)
 
 
@@ -1269,21 +1324,26 @@ def saved_split(tx: Tx, unit: Unit) -> SavedSplit:
     if unit_id is None:
         return SavedSplit()
     shown = tx.rows("select hash from codecalc.shown_inputs where unit_id = %s", unit_id)
+    held = tx.rows("select hash from codecalc.held_inputs where unit_id = %s", unit_id)
     hidden = tx.rows("select input, origin from codecalc.hidden_cases where unit_id = %s and origin <> 'trap' "
                      "order by hash collate \"C\"", unit_id)  # fmt: skip
     return SavedSplit(unit_id, frozenset(row["hash"] for row in shown),
-                      tuple((row["input"], row["origin"]) for row in hidden))  # fmt: skip
+                      tuple((row["input"], row["origin"]) for row in hidden), frozenset(row["hash"] for row in held))  # fmt: skip
 
 
-def drop_cases(plan: Plan, ids: Iterable[int]) -> Plan:
-    """The plan without these cases. Traps are made again from what is left."""
+def drop_cases(plan: Plan, ids: Iterable[int], *, show_held_back: bool = False) -> Plan:
+    """The plan without these cases. Traps are made again from what is left.
+    PlanRefused if only held-back ones would be left, unless `show_held_back` says
+    that agents may see one of them. The preview then names it."""
     ids = _known(plan, ids)
     dropped = [LeftOut(c.input, c.origin, "removed by the person reviewing") for c in _real(plan) if c.id in ids]
     kept = [c for c in _real(plan) if c.id not in ids]
-    return _finish(replace(plan, left_out=(*plan.left_out, *dropped)), _Rerun(kept, empty="every case was removed"))
+    return _finish(replace(plan, left_out=(*plan.left_out, *dropped)), _Rerun(kept, empty="every case was removed"),
+                   show=show_held_back)
 
 
-def mask_field(plan: Plan, path: Sequence[Any], replacement: Any = PLACEHOLDER, ids: Iterable[int] | None = None) -> Plan:
+def mask_field(plan: Plan, path: Sequence[Any], replacement: Any = PLACEHOLDER, ids: Iterable[int] | None = None, *,
+               show_held_back: bool = False) -> Plan:
     """The plan with one field of the inputs replaced, in all cases or in `ids`.
 
     `path` starts with the position of the argument, from 0: `(0, "email")`,
@@ -1295,8 +1355,10 @@ def mask_field(plan: Plan, path: Sequence[Any], replacement: Any = PLACEHOLDER, 
 
     The original then runs again on every changed input, so the case is still what
     it does. One that no longer gives a usable result is left out, and so is one that
-    became the same as another; if a held-back case and a visible one meet, the
-    held-back one goes. To hide something in a result only, drop the case.
+    became the same as another. If a held-back case and a visible one meet, the
+    held-back one goes, but not when the visible one was changed into it.
+    `show_held_back` as in `drop_cases`. To hide something in a result only, drop
+    the case.
     """
     if not path:
         raise ValueError("the path starts with the position of an argument")
@@ -1335,16 +1397,17 @@ def mask_field(plan: Plan, path: Sequence[Any], replacement: Any = PLACEHOLDER, 
     if not matched:
         raise ValueError(f"no chosen case has a field at {tuple(path)!r:.200}")
 
-    # Visible before held back, and unchanged before changed, so that they win.
+    # The first of the same wins: a held-back one that stays as it is, or the visible
+    # one would show it; then visible before held back, and unchanged before changed.
     unique: dict[str, PlannedCase] = {}
     left_out = []
-    for case in sorted(cases, key=lambda c: (c.held_back, c.id in changed)):
+    for case in sorted(cases, key=lambda c: (not c.held_back or c.id in changed, c.held_back, c.id in changed)):
         if case.input in unique:
             left_out.append(LeftOut(case.input, case.origin, "after masking it is the same as another case"))
         else:
             unique[case.input] = case
     plan = replace(plan, left_out=(*plan.left_out, *left_out), _masked=tuple(masked))
-    return _finish(plan, _rerun(plan, sorted(unique.values(), key=lambda c: c.id), changed))
+    return _finish(plan, _rerun(plan, sorted(unique.values(), key=lambda c: c.id), changed), show=show_held_back)
 
 
 def _uuid(value: Any) -> UUID:
@@ -1465,7 +1528,7 @@ def _rerun(plan: Plan, cases: list[PlannedCase], ids: set[int]) -> _Rerun:
     return _Rerun(kept, tuple(left_out), found.changing, found.unenforced, found.notes)
 
 
-def _finish(plan: Plan, rerun: _Rerun, first: bool = False) -> Plan:
+def _finish(plan: Plan, rerun: _Rerun, first: bool = False, show: bool = False) -> Plan:
     """Everything that depends on which cases there are, worked out again."""
     settings, spec = plan._settings, plan.unit.spec
     function = fc._checked(spec)
@@ -1477,7 +1540,9 @@ def _finish(plan: Plan, rerun: _Rerun, first: bool = False) -> Plan:
         reason = rerun.changing or rerun.empty
         return replace(plan, cases=(), not_recordable_reason=reason, unexercised=None, left_out=left_out,
                        coverage="not measured: there are no cases", warnings=(), unenforced=unenforced)  # fmt: skip
-    cases = _split(rerun.cases, settings, first)
+    before = {c.id for c in rerun.cases if settings.keeps_back(c)}
+    cases = _split(rerun.cases, settings, first, show)
+    settings = replace(settings, agreed=settings.agreed | {c.input for c in cases if c.id in before and not c.held_back})
     # Always the same ones, so that recording again does not change the set.
     bases = sorted(cases, key=lambda c: hashlib.sha256(c.input.encode()).digest())[:_MAX_TRAPS]
     traps = [
@@ -1485,7 +1550,7 @@ def _finish(plan: Plan, rerun: _Rerun, first: bool = False) -> Plan:
         for n, case in enumerate(bases, 1)
     ]  # fmt: skip
     unexercised, coverage = _coverage(function, [c.input for c in cases], settings.timeout, plan.unit.first_line)
-    plan = replace(plan, cases=(*cases, *traps), not_recordable_reason=None, unexercised=unexercised,
+    plan = replace(plan, cases=(*cases, *traps), _settings=settings, not_recordable_reason=None, unexercised=unexercised,
                    coverage=coverage, left_out=left_out, unenforced=unenforced,
                    _notes=tuple(dict.fromkeys((*plan._notes, *rerun.notes))))  # fmt: skip
     return replace(plan, warnings=tuple(_warnings(plan)))
@@ -1495,12 +1560,14 @@ def _share(held_back: float, count: int) -> int:
     return max(1, round(held_back * count)) if held_back else 0
 
 
-def _split(cases: list[PlannedCase], settings: _Settings, first: bool) -> list[PlannedCase]:
+def _split(cases: list[PlannedCase], settings: _Settings, first: bool, show: bool) -> list[PlannedCase]:
     """Decide which cases are held back. The first time, up to the share that was
     asked for; later only if none is left. Never one that was visible before, and
-    never all of them. A made input that is not needed is dropped."""
+    never all of them. One that was held back before stays so, or it is an error,
+    unless the owner agreed to it, or `show` allows one now. A made input that is not needed is dropped."""
     rng = random.Random(settings.seed)  # noqa: S311 - a choice, and the seed is random
-    held = {c.id for c in cases if c.held_back and not settings.saved.was_shown(c.input)}
+    before = {c.id for c in cases if settings.keeps_back(c)}
+    held = set(before)
     free = [c for c in cases if c.id not in held and not settings.saved.was_shown(c.input)]
     # A made input that only raises an error says little: `{"x": 1}` for a function
     # that wants "email". So those come after the inputs that were given.
@@ -1516,7 +1583,11 @@ def _split(cases: list[PlannedCase], settings: _Settings, first: bool) -> list[P
     held |= {*[*made[:half], *given, *made[half:], *errors, *edges][:need]}
     cases = [c for c in cases if c.id in held or not c.made]
     if len(held) == len(cases):
-        held.discard(min(cases, key=lambda c: (c.made, c.id)).id)
+        may_show = [c for c in cases if show or c.id not in before]
+        if not may_show:
+            raise PlanRefused("every case that is left was held back before, and agents must see at least one. Give an "
+                              "input that is new, or say show_held_back=True: then agents see what was held back")
+        held.discard(min(may_show, key=lambda c: (c.made, c.id)).id)
     return [replace(c, held_back=c.id in held) for c in cases]
 
 
@@ -1529,8 +1600,10 @@ def _warnings(plan: Plan) -> Iterable[str]:
     yield from plan._notes
     if plan.unenforced:
         yield "this machine could not fully block the network while the original ran"
+    if now := [c.id for c in _real(plan) if not c.held_back and c.input in plan._settings.agreed]:
+        yield f"case(s) {_short(now)} were held back before, and agents will see them from now on"
     held = [c for c in _real(plan) if c.held_back]
-    if not plan._settings.held_back:
+    if not plan._settings.held_back and not held:
         yield "no case is held back, because held_back is 0: a port that only knows the visible answers would pass"
     elif len(held) < _share(plan._settings.held_back, sum(not c.made for c in _real(plan))):
         yield f"only {len(held)} case(s) are held back, fewer than asked: the others were visible before, or there are too few"
@@ -1597,7 +1670,8 @@ def save(tx: Tx, confirmed: ConfirmedPlan, *, replace_existing: bool = False) ->
 
     Afterwards the unit's cases are exactly the plan's. If it has others now,
     ExistingCases is raised and nothing is written, unless `replace_existing`.
-    AlreadyShown if a case that is to be held back was visible before.
+    AlreadyShown if a case that is to be held back was visible before, and
+    HeldBackBefore for the opposite, but for the inputs that the plan names.
     A changed set of cases makes the unit's matched jobs stale.
     """
     digest = _confirmed.get(confirmed) if type(confirmed) is ConfirmedPlan else None
@@ -1624,6 +1698,14 @@ def save(tx: Tx, confirmed: ConfirmedPlan, *, replace_existing: bool = False) ->
                          unit_id, held)  # fmt: skip
         if shown:
             raise AlreadyShown(shown)
+        agreed = set(content["shown_after_held_back"])
+        seen = [_shown_key(unit_id, c["input"]) for c in content["cases"]
+                if not c["held_back"] and c["origin"] != "trap" and c["input"] not in agreed]
+        kept = tx.value("select count(*) from codecalc.held_inputs h where unit_id = %s and hash = any(%s::text[]) and not "
+                        "exists (select 1 from codecalc.shown_inputs s where s.unit_id = h.unit_id and s.hash = h.hash)",
+                        unit_id, seen)  # fmt: skip
+        if kept:
+            raise HeldBackBefore(kept)
         removed = rows.cases_besides(tx, unit_id, planned)
         if removed and not replace_existing:
             raise ExistingCases(removed)

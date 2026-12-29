@@ -10,9 +10,11 @@ process, on free loopback ports, and stops it at exit. Each new_database() is a
 separate database with the project record in it, so tests cannot see each other.
 
 WHERE THE SERVER COMES FROM, first match wins:
-  1. CODECALC_TEST_POSTGRES_URL: an existing server whose user may create
-     databases, and CODECALC_TEST_POOLED_URL for its pooler. Databases made
-     there are named codecalc_test_* and dropped at exit.
+  1. CODECALC_TEST_POSTGRES_URL: a server ON THIS COMPUTER whose user may create
+     databases and logins, as postgresql://user:password@127.0.0.1:5432/name?sslmode=disable,
+     and CODECALC_TEST_POOLED_URL for its pooler, the same way. Any other host is
+     refused: the tests make logins with weak passwords and break connections on
+     purpose. What they make there is dropped at exit, databases first.
   2. `initdb` from PGBIN, PATH, or the usual install folders. Version 16+.
 Neither is a skip. CODECALC_TEST_POSTGRES=required makes it a failure, which is
 what CI sets: a skip there would be a green check covering nothing.
@@ -25,6 +27,8 @@ a connection fails here quickly.
 from __future__ import annotations
 
 import atexit
+import contextlib
+import faulthandler
 import glob
 import os
 import pathlib
@@ -54,8 +58,32 @@ class NoPostgresError(Exception):
     pass
 
 
+#: Called before a test file is ended from outside, when nothing at exit runs.
+_LAST: list = []
+
+
+def _end(code: int) -> None:
+    for tidy in _LAST:
+        with contextlib.suppress(Exception):
+            tidy()
+    sys.stdout.flush()
+    os._exit(code)
+
+
+def stop_after(minutes: float = 15) -> None:
+    """No test file waits for ever: after this it says where it is and fails."""
+    def give_up() -> None:
+        print(f"FAIL {pathlib.Path(sys.argv[0]).name}: not done after {minutes} minutes; where it is, on stderr", flush=True)
+        faulthandler.dump_traceback(all_threads=True)
+        _end(1)
+    timer = threading.Timer(minutes * 60, give_up)
+    timer.daemon = True
+    timer.start()
+
+
 def require_postgres(*, pooler: bool = False) -> None:
     """Start the server, or end this test file: a skip, or a failure in CI."""
+    stop_after()
     try:
         server = _server()
         if pooler and not server["pooled"]:
@@ -87,6 +115,24 @@ def new_database(*, pooled: bool = False, migrated: bool = True) -> str:
     return _with_database(server["pooled"], name) if pooled else direct
 
 
+def drop_later(role: str) -> None:
+    """Logins belong to the whole server. Say so BEFORE making one, so that it is
+    dropped at exit whatever happens, after the databases."""
+    _server()["roles"].append(role)
+
+
+def password_of(url: str) -> str:
+    return unquote(urlsplit(url).password or "")
+
+
+def with_password(url: str, password: str | None) -> str:
+    """The same address with another password, or with none."""
+    parts = urlsplit(url)
+    login, _, place = parts.netloc.rpartition("@")
+    user = login.partition(":")[0]
+    return urlunsplit(parts._replace(netloc=f"{user}{'' if password is None else ':' + quote(password, safe='')}@{place}"))
+
+
 def tls_url(url: str, *, host: str = "localhost") -> str | None:
     """The same direct address over TLS. The certificate is for `localhost` and
     from a CA of this process, so 127.0.0.1 is a wrong host name. None on a
@@ -111,17 +157,22 @@ def query(url: str, sql: str) -> list[tuple]:
     return _admin(url, sql)
 
 
+def cases_follow_source(url: str) -> None:
+    """For tests about something else that change a function's source by hand:
+    from now on its cases count as recorded from whatever its source is."""
+    _admin(url, "create or replace function codecalc.test_recorded() returns trigger language plpgsql as "
+                "$fn$ begin new.cases_source_hash := new.source_hash; return new; end $fn$; "
+                "create or replace trigger test_recorded before insert or update on codecalc.units "
+                "for each row execute function codecalc.test_recorded()")
+
+
 def _admin(url: str, sql: str) -> list[tuple]:
     import pg8000.dbapi
 
     parts = urlsplit(url)
-    tls = None if "sslmode=disable" not in parts.query else False
-    if parts.hostname not in ("127.0.0.1", "localhost"):
-        import ssl
-        tls = ssl.create_default_context()
     con = pg8000.dbapi.connect(
         unquote(parts.username or ""), password=unquote(parts.password or ""), host=parts.hostname,
-        port=parts.port or 5432, database=parts.path.lstrip("/"), timeout=60, ssl_context=tls)
+        port=parts.port or 5432, database=unquote(parts.path.lstrip("/")), timeout=60, ssl_context=False)
     try:
         con.autocommit = True
         cursor = con.cursor()
@@ -144,18 +195,53 @@ def _server() -> dict:
         raise NoPostgresError("the driver is not installed (codecalc[projects])") from None
     given = os.environ.get("CODECALC_TEST_POSTGRES_URL")
     if given:
-        server = {"direct": given, "pooled": os.environ.get("CODECALC_TEST_POOLED_URL"), "made": []}
-        atexit.register(_drop, server)
+        server = {"direct": _on_this_computer("CODECALC_TEST_POSTGRES_URL"),
+                  "pooled": _on_this_computer("CODECALC_TEST_POOLED_URL"), "made": [], "roles": []}
+        _tidy_up(lambda: _drop(server))
         return server
     return _start(_find_bin())
 
 
+def _on_this_computer(name: str) -> str | None:
+    url = os.environ.get(name)
+    if not url:
+        return None
+    parts = urlsplit(url)
+    if parts.hostname != "127.0.0.1" or not parts.port or "sslmode=disable" not in parts.query.split("&"):
+        # Without the address, which holds a password.
+        raise NoPostgresError(f"{name} must lead to a server on this computer, as "
+                              "postgresql://user:password@127.0.0.1:port/database?sslmode=disable")
+    return url
+
+
+def _tidy_up(work) -> None:
+    """Once, at exit, and also when `timeout` or `stop_after` ends this file."""
+    once = cache(work)
+    atexit.register(once)
+    _LAST.append(once)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda number, frame: _end(128 + number))
+
+
 def _drop(server: dict) -> None:
-    for name in server["made"]:
+    def quietly(sql: str, url: str = server["direct"]) -> list[tuple]:
         try:
-            _admin(server["direct"], f"drop database if exists {name} with (force)")
+            return _admin(url, sql)
         except Exception as exc:
-            print(f"note: {name} was not dropped ({type(exc).__name__})")
+            print(f"note: not done: {sql} ({type(exc).__name__})")
+            return []
+
+    # Guests that a failed test left behind. Only those of our own databases:
+    # the server may hold somebody's real project.
+    guests = [row[0] for name in server["made"] for row in quietly(
+        "select m.db_role from pg_tables t cross join lateral (select db_role from codecalc.members "
+        "where access = 'guest' and db_role ~ '^codecalc_guest_') m where t.tablename = 'members' and t.schemaname = 'codecalc'"
+        if quietly("select to_regclass('codecalc.members') is not null", _with_database(server["direct"], name)) == [(True,)]
+        else "select 1 where false", _with_database(server["direct"], name))]
+    for name in server["made"]:
+        quietly(f"drop database if exists {name} with (force)")
+    for role in dict.fromkeys([*guests, *reversed(server["roles"])]):
+        quietly(f"drop role if exists {role}")
 
 
 def _find_bin() -> pathlib.Path:
@@ -260,7 +346,7 @@ def _start(folder: pathlib.Path) -> dict:
                    f"ssl_key_file='{(home / 'server.key').as_posix()}'\n")
         conf.write(f"\nport={port}\nlisten_addresses='127.0.0.1'\nunix_socket_directories=''\n"
                    "max_connections=150\nmax_prepared_transactions=10\nfsync=off\nfull_page_writes=off\n")
-    server: dict = {"made": [], "pooled": None, "ca_file": ca_file,
+    server: dict = {"made": [], "roles": [], "pooled": None, "ca_file": ca_file,
                     "cert_file": str(home / "server.crt"), "key_file": str(home / "server.key")}
 
     def stop() -> None:
@@ -277,15 +363,7 @@ def _start(folder: pathlib.Path) -> dict:
         shutil.rmtree(home, ignore_errors=True)
 
     run(folder / "pg_ctl", "-D", data, "-l", home / "server.log", "-w", "-t", "60", "start")
-    atexit.register(stop)
-
-    def killed(number: int, frame: object) -> None:
-        # `timeout` ends a test this way, and then nothing at exit runs: the
-        # server would stay behind for ever.
-        stop()
-        os._exit(128 + number)
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, killed)
+    _tidy_up(stop)
     login = f"postgresql://owner:{quote(OWNER_PASSWORD, safe='')}@127.0.0.1"
     server["direct"] = f"{login}:{port}/postgres?sslmode=disable"
 

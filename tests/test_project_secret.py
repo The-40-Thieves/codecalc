@@ -18,12 +18,14 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from _frames import in_frames
+from _project_db import stop_after
 
 from codecalc.project.database import Address, to_json
 from codecalc.project.errors import AddressInvalid, ProjectError, Unavailable
 from codecalc.project.secret import Secret, mask
 
 FAILS: list[str] = []
+stop_after()
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:

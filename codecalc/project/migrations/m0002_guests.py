@@ -213,10 +213,8 @@ begin
 
     if new.status = 'claimed' and new.claim_number = old.claim_number + 1 then
         -- claim. jobs_claim_starts has already set tries_at_claim.
-        fits := (old.status in ('open', 'stale')
-                 or (old.status = 'claimed' and old.lease_until <= clock_timestamp()))
+        fits := not exists (select 1 from codecalc.not_free(old, true))
             and new.tries_used = case when old.status = 'stale' then 0 else old.tries_used end
-            and new.tries_used < allowed
             and new.empty_claims = old.empty_claims + 1
             and new.needs_person_reason is not distinct from old.needs_person_reason
             and exists (select 1 from codecalc.members m
@@ -234,7 +232,8 @@ begin
                     else old.empty_claims >= 10 and length(new.needs_person_reason) <= 500 end;
         elsif new.tries_used = old.tries_used then
             -- renew. An attempt that does not count as a try is a result, too.
-            fits := old.lease_until > now() and new.status = 'claimed' and new.holder = old.holder
+            -- The row is locked here, so this is the time that counts.
+            fits := old.lease_until > clock_timestamp() and new.status = 'claimed' and new.holder = old.holder
                 and new.needs_person_reason is not distinct from old.needs_person_reason
                 and (new.empty_claims = old.empty_claims
                      or (new.empty_claims = 0
@@ -258,6 +257,7 @@ begin
                              where a.job_id = old.id and a.claim_number = old.claim_number
                                and a.member_id = old.holder and a.try_number is not null
                                and r.verdict = 'passed' and r.source_hash = u.source_hash
+                               and u.cases_source_hash = u.source_hash
                                and r.case_set_hash = u.case_set_hash and r.float_rule = u.float_rule
                                and r.rules_version = p.rules_version)
                     else false end;
@@ -330,6 +330,16 @@ begin
      where a.id = new.attempt_id and a.member_id = new.member_id and codecalc.is_own_member(a.member_id);
     if unit is null or new.scope <> 'visible' or new.trap_caught is not null then
         raise exception 'a guest may only add a run of the visible cases to its own attempt' using errcode = '42501';
+    end if;
+    -- With its attempt, or while it still works on that. Later the callers of this
+    -- function may wait for an owner's check, and a run would let them go on.
+    -- An attempt's created_at is when its transaction began, and no guest sets it.
+    if not exists (select 1 from codecalc.attempts a join codecalc.jobs j on j.id = a.job_id
+                    where a.id = new.attempt_id and (a.created_at = now()
+                          or (j.status = 'claimed' and j.holder = a.member_id and j.claim_number = a.claim_number
+                              and j.lease_until > clock_timestamp()))) then
+        raise exception 'a guest may only add a run together with its attempt, or while it holds that claim'
+            using errcode = '42501';
     end if;
     -- Anything but the current version is stored as that, never as given: a
     -- guest that sent a real hash could otherwise learn whether it was right.

@@ -26,6 +26,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO_ROOT / "tests"), str(REPO_ROOT)]
 
 from _frames import in_frames
+from _project_db import stop_after
 
 from codecalc import sessions
 from codecalc.project import errors, keys
@@ -34,6 +35,7 @@ from codecalc.project.secret import Secret
 
 FAILS: list[str] = []
 COUNT = [0]
+stop_after()
 PASSWORD = "pä%ss w0rd/@:" + secrets.token_hex(16)
 #: The end of it reads the same in every spelling.
 TAIL = PASSWORD[-32:]
@@ -180,6 +182,10 @@ with swapped(keys, "allow", lambda *_: None):
     check("an invitation is written, for this user only", keys.from_file(home / "invitation") == address)
     check("... and replaces nothing", isinstance(raised(lambda: keys.hand_over(guest, home / "invitation")), FileExistsError))
     check("a key is forgotten", keys.forget(project) and keys.stored() == () and not file.exists())
+    # Listed, and then somebody else is quicker.
+    listed, keys._files = keys._files, lambda folder: iter([(project, file)])
+    check("... but not by who comes second", keys.forget(project) is False)
+    keys._files = listed
     (home / "invitation").unlink()
 shutil.rmtree(home / ".codecalc")
 
@@ -378,7 +384,7 @@ def held(how: str) -> tuple[str, list[bool], str]:
         return said, closed, holder.stdout.read().strip()
     finally:
         holder.kill()
-        holder.wait()
+        holder.wait(60)
 
 
 said, closed, end = held("stdin")
@@ -427,7 +433,7 @@ if sys.platform == "linux":
     made = command("time.sleep(30)")
     child = int(made.stdout.readline().split()[0])
     made.kill()
-    made.wait()
+    made.wait(60)
     until = time.monotonic() + 10
     while alive(child) and time.monotonic() < until:
         time.sleep(0.05)

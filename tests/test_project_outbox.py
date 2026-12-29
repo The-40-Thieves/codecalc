@@ -274,7 +274,7 @@ threads = [threading.Thread(target=lambda: [outbox.save(together, a_result(job, 
 for t in threads:
     t.start()
 for t in threads:
-    t.join()
+    t.join(60)
 check("eight at once make one file and lose nothing", outbox.waiting(together) == 40
       and not list(path.parent.glob(".new-*")), outbox.waiting(together))
 check("a project id cannot name another file", raised(TypeError, outbox.waiting, "../x"))
@@ -547,9 +547,13 @@ check("... its results go up in order later", list(sent.answers) == [r.attempt.i
 calls: list[uuid.UUID] = []
 
 
+entered, go_on = threading.Event(), threading.Event()
+
+
 def slowly(tx, *args):
     calls.append(args[3].id)
-    time.sleep(0.05)
+    entered.set()
+    go_on.wait(60)
     return real(tx, *args)
 
 
@@ -561,12 +565,13 @@ both: list[outbox.Sent] = []
 senders = [threading.Thread(target=lambda: both.append(outbox.send(w.db, w.project))) for _ in range(3)]
 for t in senders:
     t.start()
-while not calls:
-    time.sleep(0.001)
+check("a sender is at work", entered.wait(60), both)
+# It cannot finish before this one has been turned away.
 impatient = outbox.send(w.db, w.project, wait_s=0)
+go_on.set()
 last = outbox.deliver(w.db, w.project, w.result(ann, two))
 for t in senders:
-    t.join()
+    t.join(60)
 check("several senders at once: each result goes up once, in order", calls[:6] == [r.attempt.id for r in backlog]
       and len(calls) == 7 and not any(s.problem for s in both) and outbox.waiting(w.project) == 0, (len(calls), both))
 check("... one that will not wait is told why", isinstance(impatient.problem, errors.TimedOut) and impatient.waiting, impatient)
@@ -847,14 +852,15 @@ for n in range(ROUNDS):
                           die=die))
     readers = [told_by(p, said, {}) for p in pair]
     enough = len(said) + random.randint(1, 30)
-    while len(said) < enough and all(p.poll() is None for p in pair):
+    until = time.monotonic() + 60
+    while time.monotonic() < until and len(said) < enough and all(p.poll() is None for p in pair):
         time.sleep(0.001)
     for p in pair:
         time.sleep(random.uniform(0, 0.03))
         p.send_signal(signal.SIGKILL)
     for p, reader in zip(pair, readers, strict=True):
-        p.wait()
-        reader.join()
+        p.wait(60)
+        reader.join(60)
     # A commit that was on its way when its client died may still land.
     time.sleep(0.05)
     con = sqlite3.connect(file_of(home, w.project))
@@ -897,13 +903,14 @@ for p in pair:
     tell(p, "stop")
 for p, reader in zip(pair, readers, strict=True):
     p.wait(60)
-    reader.join()
+    reader.join(60)
 whole("server stopped, connections killed", w, (file_of(home, w.project), said))
 
 # Three machines, and the project is claimed under them.
 w = World(host="neon_anonymous")
 old, new = "old pass/word", "new pass/word"
 login = "claimed_" + uuid.uuid4().hex[:8]
+_project_db.drop_later(login)
 query(w.url, f"create role {login} superuser login password '{old}'")
 machines = []
 for i in range(3):
@@ -915,8 +922,17 @@ for i in range(3):
     ids: list[uuid.UUID] = []
     problems = {}
     machines.append((machine, process, ids, problems, told_by(process, ids, problems)))
-while not all(len(m[2]) >= 3 for m in machines):
+until = time.monotonic() + 60
+while time.monotonic() < until and not all(len(m[2]) >= 3 for m in machines) and all(m[1].poll() is None for m in machines):
     time.sleep(0.01)
+if not all(len(m[2]) >= 3 for m in machines):
+    for m in machines:
+        m[1].kill()
+        m[1].wait(60)
+    check("three machines: each saved results before the project was claimed", False,
+          [(len(m[2]), m[1].returncode, m[3]) for m in machines])
+    print(f"\n=== {len(FAILS)} FAILURE(S) ===")
+    sys.exit(1)
 query(w.url, f"alter role {login} password '{new}'")
 query(w.url, f"select pg_terminate_backend(pid) from pg_stat_activity where usename = '{login}'")
 at_the_claim = [len(m[2]) for m in machines]
@@ -936,7 +952,7 @@ for m in machines:
     tell(m[1], "stop")
 for m in machines:
     m[1].wait(60)
-    m[4].join()
+    m[4].join(60)
 check("... and after reconnecting, all three are back with nothing waiting", all(stuck) and all(
     "done" in m[3] for m in machines), (stuck, [m[3] for m in machines]))
 whole("three machines", w, *((file_of(m[0], w.project), m[2]) for m in machines))

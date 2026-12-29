@@ -26,7 +26,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from _project_db import has_pooler, new_database, query, require_postgres
+from _project_db import drop_later, has_pooler, new_database, query, require_postgres
 
 from codecalc.project import claims, database, errors, keys, migrations, outbox, record
 from codecalc.project.database import Address, Database, Tx, migrate
@@ -70,6 +70,8 @@ class Project:
         self.admin = new_database(migrated=False)
         name, word = f"keeper_{uuid.uuid4().hex[:8]}", uuid.uuid4().hex
         self.keeper = name
+        drop_later(name)
+        drop_later(f"{name}_no")
         query(self.admin, f"create role {name} login createrole password '{word}'")
         query(self.admin, f"alter database {urlsplit(self.admin).path[1:]} owner to {name}")
         query(self.admin, f"create role {name}_no login password '{word}'")
@@ -118,8 +120,8 @@ class Project:
 
     def make_unit(self, project: uuid.UUID) -> uuid.UUID:
         return self.one("insert into codecalc.units (project_id, name, params, returns, float_rule, file_path, "
-                        f"git_commit, source_hash, unexercised) values ('{project}', 'f', '[]', 'int', {RULE}, 'a.py', "
-                        f"repeat('a', 40), '{HASH}', '[[1, 2]]') returning id")
+                        f"git_commit, source_hash, cases_source_hash, unexercised) values ('{project}', 'f', '[]', 'int', {RULE}, 'a.py', "
+                        f"repeat('a', 40), '{HASH}', '{HASH}', '[[1, 2]]') returning id")
 
     def one(self, sql: str) -> uuid.UUID:
         with self.owner.transaction() as tx:
@@ -142,14 +144,17 @@ CLAIM = ("update codecalc.jobs set status = 'claimed', holder = %s, claim_number
          "tries_used = case when status = 'stale' then 0 else tries_used end, "
          "empty_claims = empty_claims + 1, lease_until = clock_timestamp() + interval '10 minutes', "
          "updated_at = now() where id = %s returning id")
-ATTEMPT = ("insert into codecalc.attempts (id, job_id, member_id, claim_number, try_number, route, code_hash) "
-           f"values (%s, %s, %s, %s, %s, 'direct', '{HASH}') returning id")
+ATTEMPT = ("insert into codecalc.attempts (id, job_id, member_id, claim_number, try_number, outcome, route, code_hash) "
+           "select a.id::uuid, a.job::uuid, a.member::uuid, a.claim::bigint, a.try::int, "
+           f"case when a.try is null then 'claim_lost' else 'counted' end, 'direct', '{HASH}' "
+           "from (values (%s, %s, %s, %s, %s)) a(id, job, member, claim, try) returning id")
 RUN = ("insert into codecalc.runs (id, attempt_id, member_id, scope, verdict, system, language_version, "
        "codecalc_version, source_hash, case_set_hash, float_rule, rules_version, cases_total, cases_matched, "
        "cases_mismatched, output_cut, trap_caught) values (%s, %s, %s, %s, %s, 'linux', '22', '0', "
        f"'{HASH}', %s, {RULE}, 1, 2, %s, %s, false, %s)")
 #: The whole set: two visible cases, two held back, and the trap, which is not counted.
-FULL = RUN.replace("1, 2, %s", "1, 4, %s")
+FULL = RUN.replace("1, 2, %s", "1, 4, %s").replace("cases_total", "built_on, cases_total").replace(
+    "1, 4", "1, codecalc.ports_below(gen_random_uuid(), 'x'), 4")
 VERSION = "select codecalc.case_set_version(id) as v from codecalc.units where id = %s"
 
 
@@ -158,11 +163,13 @@ GIVE_UP = ("update codecalc.jobs set status = 'needs_person', needs_person_reaso
 
 
 def finish(db: Database, job: uuid.UUID, member: uuid.UUID, number: int, try_number: int, passed: bool,
-           status: str, used: int, reason: str | None = None) -> object:
+           status: str, used: int, reason: str | None = None, *, holder: uuid.UUID | None = None,
+           first: str = "select 1") -> object:
     """An attempt, its run and the job's next state, in one transaction."""
     attempt = uuid.uuid4()
     try:
         with db.transaction() as tx:
+            tx.execute(first)
             unit = tx.value("select unit_id from codecalc.jobs where id = %s for update", job)
             tx.execute(ATTEMPT, attempt, job, member, number, try_number)
             tx.execute(RUN, uuid.uuid4(), attempt, member, "visible", "passed" if passed else "failed",
@@ -171,8 +178,9 @@ def finish(db: Database, job: uuid.UUID, member: uuid.UUID, number: int, try_num
                 tx.execute("update codecalc.jobs set tries_used = %s, empty_claims = 0, lease_until = clock_timestamp() + "
                            "interval '10 minutes' where id = %s", used, job)
             else:
-                tx.execute("update codecalc.jobs set status = %s, needs_person_reason = %s, holder = null, "
-                           "lease_until = null, empty_claims = 0, tries_used = %s where id = %s", status, reason, used, job)
+                tx.execute("update codecalc.jobs set status = %s, needs_person_reason = %s, holder = %s, "
+                           "lease_until = null, empty_claims = 0, tries_used = %s where id = %s", status, reason, holder,
+                           used, job)
         return attempt
     except errors.ProjectError as exc:
         return type(exc).__name__
@@ -338,6 +346,18 @@ def what_does_not(p: Project) -> None:
     refused("renew for longer than ten minutes", db, "update codecalc.jobs set lease_until = 'infinity' where id = %s",
             job)
     refused("pass its claim on", db, "update codecalc.jobs set holder = %s where id = %s", rival, job)
+    over = p.job("ended")
+    assert outcome(db, CLAIM, me, over) == [{"id": over}]
+    _set(p, over, "lease_until = clock_timestamp() + interval '1 s'")
+    try:
+        with db.transaction() as tx:
+            tx.now()                    # now() stands still from here on
+            time.sleep(1.3)
+            tx.execute("update codecalc.jobs set lease_until = clock_timestamp() + interval '9 min' where id = %s", over)
+        got = "renewed"
+    except errors.ProjectError as exc:
+        got = type(exc).__name__
+    check("a guest cannot renew a lease that ended after its transaction began", got == "NotAllowed", got)
     refused("change its claim number", db, "update codecalc.jobs set claim_number = 9 where id = %s", job)
     refused("claim without counting it", p.db2, CLAIM.replace("empty_claims + 1", "empty_claims"), rival, p.job("lua"))
     refused("forget its empty claims without a result", db, "update codecalc.jobs set empty_claims = 0 where id = %s",
@@ -353,6 +373,13 @@ def what_does_not(p: Project) -> None:
     refused("call a job different", db, ends, "differs", job)
     check("a guest cannot have a job checked after a failed run",
           finish(db, job, me, 1, 1, False, "checking", 1) == "NotAllowed")
+    # That a job has a holder only while it is claimed is a constraint of the table.
+    for then, passed in (("checking", True), ("needs_person", False)):
+        got = finish(db, job, me, 1, 1, passed, then, 1, holder=rival)
+        check(f"a guest cannot end its try in `{then}` and leave the job to another member",
+              got in ("ConstraintBroken", "NotAllowed") and p.state(job)["holder"] == me, got)
+    got = finish(db, job, me, 1, 1, True, "checking", 1, holder=rival, first="set constraints all deferred")
+    check("... nor by putting the checks off", got == "ConstraintBroken" and p.state(job)["holder"] == me, got)
 
     def unpaid(then: str | None, *params: object) -> object:
         """A numbered attempt that is not counted, and what follows in the same
@@ -372,8 +399,8 @@ def what_does_not(p: Project) -> None:
     check("nor release and leave it behind", unpaid("update codecalc.jobs set status = 'open', holder = null, "
                                                     "lease_until = null where id = %s", job) == "NotAllowed")
     check("nor add two and count one", unpaid(
-        f"with a as (insert into codecalc.attempts (id, job_id, member_id, claim_number, try_number, route, code_hash) "
-        f"values (gen_random_uuid(), %s, %s, 1, 2, 'direct', '{HASH}')) update codecalc.jobs set tries_used = 1, "
+        f"with a as (insert into codecalc.attempts (id, job_id, member_id, claim_number, try_number, outcome, route, code_hash) "
+        f"values (gen_random_uuid(), %s, %s, 1, 2, 'counted', 'direct', '{HASH}')) update codecalc.jobs set tries_used = 1, "
         "empty_claims = 0 where id = %s", job, me, job) == "NotAllowed")
     refused("say when its claim began", db, "update codecalc.jobs set tries_at_claim = 5 where id = %s", job)
     check("and no such attempt is stored", query(
@@ -580,17 +607,59 @@ def _set(p: Project, job: uuid.UUID, change: str) -> uuid.UUID:
     return job
 
 
+def late_runs(p: Project) -> None:
+    """When a guest may say what an attempt of its own did."""
+    db, me = p.db, p.guest.member_id
+
+    def add(attempt: uuid.UUID) -> object:
+        try:
+            with db.transaction() as tx:
+                tx.execute(RUN, uuid.uuid4(), attempt, me, "visible", "passed", tx.value(VERSION, p.unit), 2, 0, None)
+            return "added"
+        except errors.ProjectError as exc:
+            return type(exc).__name__
+
+    done, held = p.job("vb"), p.job("abc")
+    for job in (done, held):
+        assert outcome(db, CLAIM, me, job) == [{"id": job}]
+    tried = finish(db, done, me, 1, 1, True, "checking", 1)
+    said = add(tried)
+    check("a guest cannot add a run to a try after its claim", said == "NotAllowed", (tried, said))
+    mine = uuid.uuid4()
+    outcome(db, ATTEMPT, mine, held, me, 1, None)
+    check("... but while it holds the claim", add(mine) == "added")
+    _set(p, held, "lease_until = clock_timestamp()")
+    check("... and not when that has ended", add(mine) == "NotAllowed")
+    late = uuid.uuid4()
+    with db.transaction() as tx:
+        tx.execute(ATTEMPT, late, held, me, 1, None)
+        tx.execute(RUN, uuid.uuid4(), late, me, "visible", "passed", tx.value(VERSION, p.unit), 2, 0, None)
+    check("... except together with the attempt, as evidence", p.one(
+        f"select count(*) from codecalc.runs where attempt_id = '{late}'") == 1)
+
+    # A pass of cases that an older source answered.
+    other = p.job("apl")
+    assert outcome(db, CLAIM, me, other) == [{"id": other}]
+    p.run(f"update codecalc.units set cases_source_hash = 'sha256:{'0' * 64}' where id = '{p.unit}'")
+    said = finish(db, other, me, 1, 1, True, "checking", 1)
+    p.run(f"update codecalc.units set cases_source_hash = source_hash where id = '{p.unit}'")
+    check("a guest cannot have a job checked by the cases of an older source", said == "NotAllowed"
+          and p.state(other)["status"] == "claimed", said)
+    check("... and can by those of the present one", isinstance(
+        finish(db, other, me, 1, 1, True, "checking", 1), uuid.UUID))
+
+
 def every_column_is_decided(p: Project) -> None:
     """A table or column that nobody thought about must fail here."""
     withheld = {
-        "units": {"case_set_hash", "unexercised"}, "runs": {"case_set_hash"}, "members": {"db_role"},
+        "units": {"case_set_hash", "unexercised"}, "runs": {"case_set_hash", "built_on"}, "members": {"db_role"},
         "schema_migrations": {"applied_at", "applied_by"}, "case_set_key": {"only_row", "key"},
         "hidden_cases": {"id", "unit_id", "input", "expected", "origin", "hash", "created_at"},
         "full_run_mismatches": {"run_id", "first_mismatch", "created_at"},
-        "shown_inputs": {"unit_id", "hash"}, "withheld_texts": {"unit_id", "times"},
+        "shown_inputs": {"unit_id", "hash"}, "held_inputs": {"unit_id", "hash"}, "withheld_texts": {"unit_id", "times"},
     }
     if query(p.admin, "select to_regclass('codecalc.shown_inputs') is null") == [(True,)]:
-        del withheld["shown_inputs"]        # its migration, 0004, is not here
+        del withheld["shown_inputs"], withheld["held_inputs"]       # its migration, 0004, is not here
     rows = query(p.admin, "select c.relname, a.attname, has_column_privilege("
                           f"'{p.guest.role}', c.oid, a.attnum, 'select') from pg_class c join pg_attribute a "
                           "on a.attrelid = c.oid where c.relnamespace = 'codecalc'::regnamespace "
@@ -734,7 +803,7 @@ def owner_goes_first(p: Project) -> None:
         check(f"{name} is not kept out by a guest", got is True and ends == ["Unavailable"], (got, ends))
     p.run(f"update codecalc.projects set rules_version = 1 where id = '{p.project}'")
     p.run("delete from codecalc.cases where input = '[\"l\",[[\"i\",\"99\"]]]'")
-    p.run(f"update codecalc.units set source_hash = '{HASH}' where id = '{p.unit}'")
+    p.run(f"update codecalc.units set source_hash = '{HASH}', cases_source_hash = '{HASH}' where id = '{p.unit}'")
 
 
 @contextlib.contextmanager
@@ -997,7 +1066,7 @@ def own_words(p: Project) -> None:
     outcome(p.db, ATTEMPT, attempt, job, p.guest.member_id, 1, None)
     said = outcome(p.db, GIVE_UP.replace("claimed 10 times", "[2]"), job)
     other = uuid.uuid4()
-    late = outcome(p.db, ATTEMPT.replace("code_hash)", "code_hash, model)").replace(f"'{HASH}')", f"'{HASH}', '[2]')"),
+    late = outcome(p.db, ATTEMPT.replace("code_hash)", "code_hash, model)").replace(f"'{HASH}' ", f"'{HASH}', '[2]' "),
                    other, job, p.guest.member_id, 1, None)
     check("a guest is not told that its words are a hidden case", said == [{"id": job}] and late == [{"id": other}],
           (said, late))
@@ -1090,6 +1159,62 @@ def without_a_member(p: Project) -> None:
     check("then a second project is fine", isinstance(got, list), got)
 
 
+def invited_again(p: Project) -> None:
+    """The same machine under the same name, after its login was taken away."""
+    tried = p.one(f"select count(*) from codecalc.attempts where member_id = '{p.guest.member_id}'")
+
+    def invite(name: str, **more) -> object:
+        try:
+            with p.owner.transaction() as tx:
+                return keys.create_guest(tx, p.address, p.project, name, **more)
+        except errors.ProjectError as exc:
+            return exc
+
+    again = invite("pal")
+    check("a removed guest can be invited again under its name", isinstance(again, keys.Guest)
+          and again.member_id == p.guest.member_id and again.role != p.guest.role, again)
+    if not isinstance(again, keys.Guest):
+        return
+    db, job = Database(again.address), p.job("cobol")
+    check("... with a login that works", outcome(db, CLAIM, again.member_id, job) == [{"id": job}])
+    check("... as the member it was, with what it did and its languages", p.one(
+        f"select count(*) from codecalc.attempts where member_id = '{again.member_id}'") == tried > 0
+        and p.one(f"select languages ->> 'go' from codecalc.members where id = '{again.member_id}'") == "1", (
+        tried, p.one(f"select languages::text from codecalc.members where id = '{again.member_id}'")))
+    got = outcome(Database(p.guest.address), "select 1")
+    check("... and the old key stays useless", got == "AccessRefused", got)
+    logins = "select count(*) from pg_roles where rolname ~ '^codecalc_guest_'"
+    before = query(p.admin, logins)
+    for name, said in (("pal", "remove_guests"), ("own", "not a guest")):
+        got = invite(name)
+        check(f"a name that is in use is refused, and why: {name}", isinstance(got, errors.ConstraintBroken)
+              and said in str(got) and query(p.admin, logins) == before, got)
+    done = keys.remove_guests(p.owner, p.project, [again.member_id])
+    check("... and it can be removed again", done == keys.Removed((again.member_id,), {}), done)
+    third = invite("pal", languages={"rust": "1.9"})
+    check("... and invited for other languages", isinstance(third, keys.Guest) and p.one(
+        f"select languages::text from codecalc.members where id = '{again.member_id}'") == '{"rust": "1.9"}', third)
+    # Its login is dropped past codecalc, which frees none of its claims.
+    job = p.job("forth")
+    _set(p, job, f"status = 'claimed', holder = '{again.member_id}', claim_number = 1, "
+                 "lease_until = clock_timestamp() + interval '9 min'")
+    query(p.admin, f"drop owned by {third.role}")
+    query(p.admin, f"drop role {third.role}")
+    answers: list[object] = []
+    crowd = [threading.Thread(target=lambda: answers.append(invite("pal"))) for _ in range(4)]
+    for t in crowd:
+        t.start()
+    for t in crowd:
+        t.join(60)
+    won = [a for a in answers if isinstance(a, keys.Guest)]
+    check("of several invitations at once one wins, and the others hear why", len(answers) == 4 and len(won) == 1
+          and all(isinstance(a, errors.ConstraintBroken) and "remove_guests" in str(a) for a in answers if a not in won), answers)
+    check("... and it does not get a claim that the old login had", p.state(job)["status"] == "open"
+          and p.state(job)["holder"] is None, p.state(job))
+    done = keys.remove_guests(p.owner, p.project, [again.member_id])
+    check("... and removed", done.shut_out == {}, done)
+
+
 def removing(p: Project) -> None:
     """The guest does what it can to stay: connected, with a claim, holding the
     row of its job and of its own login, owning something in this database and
@@ -1117,6 +1242,7 @@ def removing(p: Project) -> None:
             outcome(db, "select id from codecalc.jobs for update")
             db.close()
 
+    outcome(p.db, ATTEMPT, uuid.uuid4(), job, p.guest.member_id, 1, None)
     threads = [threading.Thread(target=hold, args=(0, f"select 1 from codecalc.jobs where id = '{job}' for update")),
                threading.Thread(target=hold, args=(1, f"alter role {p.guest.role} password 'mine'"))]
     for t in threads:
@@ -1141,6 +1267,7 @@ def removing(p: Project) -> None:
     got = outcome(p.db, "select id from codecalc.projects")
     check("nor does a connection it had", got in ("AccessRefused", "Unavailable", "NotAllowed", "QueryFailed"), got)
     check("the other guest still works", outcome(p.db2, "select 1 as one") == [{"one": 1}])
+    invited_again(p)
 
     # Something that stops the drop: the login must be unusable at once.
     other = f"codecalc_test_{uuid.uuid4().hex[:8]}"
@@ -1175,6 +1302,7 @@ for pooled in (False, True) if has_pooler() else (False,):
     project = Project(pooled)
     what_works(project)
     what_does_not(project)
+    late_runs(project)
     one_project(project)
     if not pooled:      # the plans come from the same server either way
         nothing_shows_through(project)

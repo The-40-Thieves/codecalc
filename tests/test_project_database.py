@@ -26,7 +26,16 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from _frames import in_frames
-from _project_db import OWNER_PASSWORD, has_pooler, new_database, query, require_postgres, tls_files, tls_url
+from _project_db import (
+    has_pooler,
+    new_database,
+    password_of,
+    query,
+    require_postgres,
+    tls_files,
+    tls_url,
+    with_password,
+)
 
 require_postgres()
 
@@ -306,7 +315,7 @@ def threads_share(label: str, url: str) -> None:
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(60)
     check(f"{label}: 20 threads share one Database and get their own answers", tally == {True: 1200}, f"-> {dict(tally)}")
     check(f"{label}: no prepared statement is left behind",
           ask(db, "select count(*) as n from pg_prepared_statements") == [{"n": 0}])
@@ -378,10 +387,11 @@ if len(HALVES) == 1:
 # ═══ who is at the other end ═══════════════════════════════════════════════
 print("\n── connecting " + "─" * 40)
 url = new_database()
+OWNER_PASSWORD = password_of(url)       # also on a server that these tests did not start
 key = quote(OWNER_PASSWORD, safe="")
 for label, pooled in HALVES:
     exc = raised(errors.AccessRefused, ask, Database(Address.parse(
-        new_database(pooled=pooled).replace(key, "SECRETwrong"))), "select 1")
+        with_password(new_database(pooled=pooled), "SECRETwrong"))), "select 1")
     shown = "".join(traceback.format_exception(exc)) if exc else ""
     check(f"{label}: a wrong password is AccessRefused", exc is not None, f"-> {exc!r}")
     check(f"{label}: ...and no key is in the traceback", exc is not None
@@ -392,7 +402,7 @@ for label, pooled in HALVES:
     check(f"{label}: nor in a frame of a later error, which holds the connection",
           exc is not None and not in_frames(exc, OWNER_PASSWORD, __file__), f"-> {in_frames(exc, OWNER_PASSWORD, __file__)}")
 check("no password at all is AccessRefused",
-      raised(errors.AccessRefused, ask, Database(Address.parse(url.replace(":" + key, ""))), "select 1") is not None)
+      raised(errors.AccessRefused, ask, Database(Address.parse(with_password(url, None))), "select 1") is not None)
 check("a database that does not exist is AddressInvalid", raised(
     errors.AddressInvalid, ask, Database(Address.parse(url.replace("codecalc_test_", "nope_"))), "select 1") is not None)
 with socket.socket() as s:
@@ -425,7 +435,7 @@ else:
               f"-> {in_frames(exc, OWNER_PASSWORD, __file__)}")
 check("a CA file that is not there is AddressInvalid", raised(errors.AddressInvalid, ask, Database(Address.parse(
     "postgresql://u@localhost/d?sslmode=verify-full&sslrootcert=/no/such/file")), "select 1") is not None)
-if has_pooler():
+if has_pooler() and tls_files():      # ours has no TLS; another one may
     check("UntrustedServer: no TLS, though the address wants it", raised(errors.UntrustedServer, ask, Database(
         Address.parse(new_database(pooled=True).replace("sslmode=disable", "sslmode=require"))), "select 1") is not None)
 
@@ -554,7 +564,7 @@ def schema(label: str, url: str) -> None:
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(60)
     every = tuple(real())
     check(f"{label}: six machines migrate at once; one does it and the others find it done",
           sorted(map(str, results)) == sorted(map(str, [every] + [()] * 5)), f"-> {results}")

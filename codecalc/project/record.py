@@ -151,8 +151,11 @@ def put_unit(tx: Tx, project_id: UUID, *, name: str, params: Iterable[str], retu
     `source_hash` or `float_rule` makes its matched jobs stale. `depends_on`
     replaces the list. For an owner, through OwnerDatabase.run: it writes to the
     unit's jobs, and a guest may hold one of them locked. A changed source also clears not_recordable_reason and
-    unexercised, which were measured on the old one."""
+    unexercised, which were measured on the old one. Its cases stay, but nothing
+    of the unit is handed out or matched until they are recorded again."""
     wanted = list(dict.fromkeys(depends_on))
+    # The project first, as in claims._lock: one match or change of calls at a time.
+    tx.execute("select 1 from codecalc.projects where id = %s for no key update", project_id)
     if wanted:
         # Before the unit's own jobs, which a changed source locks: whatever ends
         # the match of a called job locks from there upwards, too.
@@ -183,6 +186,9 @@ def _insert_cases(tx: Tx, unit_id: UUID, cases: Iterable[NewCase]) -> int:
     sent and confirmed it: this is where inputs leave the machine. Tests may use
     it for fixtures.
 
+    From now on all of the unit's cases count as answers of its present source, so
+    delete the others first if that has changed.
+
     How many were new; one that is already there is skipped. New cases make the
     unit's matched jobs stale. ConstraintBroken if a case is visible already and
     now to be hidden, or the other way round: that is _move_cases."""
@@ -194,6 +200,8 @@ def _insert_cases(tx: Tx, unit_id: UUID, cases: Iterable[NewCase]) -> int:
         some = [row for row in rows if (row[3] or row[2] == "trap") is hidden]
         if some:
             added += _put_cases(tx, unit_id, hidden, [(uuid4(), *row[:3], case_hash(*row)) for row in some])
+    tx.execute("update codecalc.units set cases_source_hash = source_hash where id = %s "
+               "and cases_source_hash is distinct from source_hash", unit_id)
     return added
 
 
@@ -260,14 +268,15 @@ def case_set(tx: Tx, unit_id: UUID, *, scope: Literal["visible", "full"]) -> Cas
     "visible" is what an agent may see, and reads nothing else. "full" adds the
     held-back cases and the traps, for the judge; with a guest's key it raises
     NotAllowed. For a guest, case_set_hash is a stand-in that only its own runs
-    can use."""
+    can use. source_hash is that of the source whose answers the cases are, so
+    after a change that was not recorded yet no run of them counts."""
     if scope not in ("visible", "full"):
         raise ValueError(f"unknown scope {scope!r}")
     source = _read_cases(False) + (" union all " + _read_cases(True) if scope == "full" else "")
     # One statement, so one snapshot. The cases come as JSON inside it, which
     # keeps their text exactly.
     found = tx.row(
-        "select u.source_hash, codecalc.case_set_version(u.id) as case_set_hash, u.float_rule, p.rules_version, "  # noqa: S608
+        "select coalesce(u.cases_source_hash, u.source_hash) as source_hash, codecalc.case_set_version(u.id) as case_set_hash, u.float_rule, p.rules_version, "  # noqa: S608
         "coalesce((select json_agg(json_build_object('id', c.id, 'input', c.input, 'expected', c.expected, "
         "'origin', c.origin, 'hash', c.hash, 'hidden', c.hidden) order by c.hash collate \"C\") "
         f"from ({source}) c where c.unit_id = u.id), '[]') as cases "

@@ -54,6 +54,7 @@ from .database import Address, Database, Row, Tx, migrate, to_json
 from .errors import (
     AddressInvalid,
     Conflict,
+    ConstraintBroken,
     NotAllowed,
     NotFound,
     NotSetUp,
@@ -322,9 +323,14 @@ def _files(folder: Path) -> Iterator[tuple[UUID, Path]]:
 
 
 def _remove_files(folder: Path, project_id: UUID, keep: str = "") -> bool:
-    gone = [path.unlink(missing_ok=True) for found, path in _files(folder)
-            if found == project_id and path.name != keep]
-    return bool(gone)
+    """Whether this call removed one. Somebody may have been quicker."""
+    gone = False
+    for found, path in _files(folder):
+        if found == project_id and path.name != keep:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+                gone = True
+    return gone
 
 
 def save(project_id: UUID, address: Address) -> str | None:
@@ -623,7 +629,7 @@ def _close_this_process() -> None:
 # ---- guest logins ----------------------------------------------------------
 
 #: What a guest is granted. Left out on purpose: units.case_set_hash and
-#: unexercised, runs.case_set_hash, members.db_role, writing
+#: unexercised, reading runs.case_set_hash and built_on, members.db_role, writing
 #: jobs.matched_run_id, and doc_notes.saved_at. tests/test_project_guests.py fails when a
 #: table gains a column that nobody decided about.
 GRANTS = (
@@ -633,19 +639,19 @@ GRANTS = (
     ("select (id, project_id, name, kind, access, system, codecalc_version, languages, joined_at, last_seen_at), "
     "update (system, codecalc_version, languages, last_seen_at) on codecalc.members"),
     ("select (id, project_id, name, params, returns, float_rule, file_path, git_commit, source_hash, position, "
-    "not_recordable_reason, created_at, updated_at) on codecalc.units"),
+    "cases_source_hash, not_recordable_reason, created_at, updated_at) on codecalc.units"),
     "update (status, holder, lease_until, claim_number, tries_used, empty_claims, needs_person_reason, updated_at) on codecalc.jobs",
-    ("insert (id, job_id, member_id, claim_number, try_number, route, model, file_path, git_commit, code_hash, "
+    ("insert (id, job_id, member_id, claim_number, try_number, outcome, route, model, file_path, git_commit, code_hash, "
     "tokens, cost_usd) on codecalc.attempts"),
     ("select (id, attempt_id, member_id, scope, verdict, system, language_version, codecalc_version, source_hash, "
     "float_rule, rules_version, cases_total, cases_matched, cases_mismatched, output_cut, trap_caught, "
     "first_mismatch, finished_at, created_at), "
     "insert (id, attempt_id, member_id, scope, verdict, system, language_version, codecalc_version, source_hash, "
-    "case_set_hash, float_rule, rules_version, cases_total, cases_matched, cases_mismatched, output_cut, "
+    "case_set_hash, float_rule, rules_version, built_on, cases_total, cases_matched, cases_mismatched, output_cut, "
     "trap_caught, first_mismatch, finished_at) on codecalc.runs"),
     "select, insert (project_id, library, version, topic, note, source_url, licence, saved_by, expires_at) on codecalc.doc_notes",
     ("execute on function codecalc.is_guest(), codecalc.guest_projects(), codecalc.is_own_member(uuid), "
-    "codecalc.case_set_version(uuid), codecalc.delete_ended_notes()"),
+    "codecalc.case_set_version(uuid), codecalc.delete_ended_notes(), codecalc.not_free(codecalc.jobs, boolean)"),
 )
 
 
@@ -663,13 +669,25 @@ class Guest:
 
 def create_guest(tx: Tx, address: Address, project_id: UUID, name: str, *,
                  languages: Mapping[str, str] | None = None) -> Guest:
-    """A login for somebody else's machine, and its member. `address` is the
-    owner's, for the host and database. NotAllowed if this login may not make
+    """A login for somebody else's machine, and its member. A guest that was removed
+    keeps its member, so inviting it again under its name gives that one a new
+    login; without `languages` it has those it had. ConstraintBroken if the name is
+    in use. `address` is the owner's, for the host and database. NotAllowed if this login may not make
     others, or if the server would write the password down."""
     if tx.row("select id from codecalc.projects where id = %s", project_id) is None:
         raise NotFound(f"no project {project_id}")
     if not tx.value("select rolsuper or rolcreaterole from pg_roles where rolname = current_user"):
         raise NotAllowed("this login may not create other logins (CREATEROLE), so it cannot invite a guest")
+    # Locked, and then looked at again: another invitation may have been first.
+    tx.execute("select 1 from codecalc.members where project_id = %s and name = %s for update", project_id, name)
+    known = tx.row("select m.id, m.access, exists (select 1 from pg_roles r where r.rolname = m.db_role) as has_login "
+                   "from codecalc.members m where m.project_id = %s and m.name = %s", project_id, name)
+    if known and known["access"] != "guest":
+        raise ConstraintBroken(f"the project has a member called {name}, and it is not a guest: choose another name",
+                               constraint="members_name_unique")
+    if known and known["has_login"]:
+        raise ConstraintBroken(f"the guest {name} still has a login: take that away first, with remove_guests",
+                               constraint="members_name_unique")
     role, password = f"codecalc_guest_{secrets.token_hex(8)}", Secret(secrets.token_urlsafe(32))
     guest = replace(address, user=role, password=password)
     notes: tuple[str, ...] = ()
@@ -690,7 +708,14 @@ def create_guest(tx: Tx, address: Address, project_id: UUID, name: str, *,
                    "end $do$")
     for grant in GRANTS:
         tx.execute(f"grant {grant} to {role}")
-    member_id = uuid4()
+    member_id = known["id"] if known else uuid4()
+    if known:
+        # `remove_guests` frees these. Somebody may have dropped the login without it.
+        tx.execute(_FREE_CLAIMS + "holder = %s", member_id)
+        tx.execute("update codecalc.members set db_role = %s, system = 'unknown', codecalc_version = 'unknown', "
+                   "languages = coalesce(%s::jsonb, languages), last_seen_at = now() where id = %s",
+                   role, None if languages is None else to_json(dict(languages)), member_id)
+        return Guest(member_id, role, guest, notes)
     tx.execute("insert into codecalc.members (id, project_id, name, kind, access, db_role, system, codecalc_version, "
                "languages) values (%s, %s, %s, 'machine', 'guest', %s, 'unknown', 'unknown', %s::jsonb)",
                member_id, project_id, name, role, to_json(dict(languages or {})))
@@ -916,12 +941,14 @@ def _shut_out(db: Database, role: str) -> None:
         time.sleep(0.05)
 
 
+_FREE_CLAIMS = "update codecalc.jobs set status = 'open', holder = null, lease_until = null, updated_at = now() where "
+
+
 def _drop(db: Database, role: str) -> None:
     """Free its claims, then remove the login and all it owns or was granted,
     in every database of the server that this login may connect to."""
     with db.transaction() as tx:
-        tx.execute("update codecalc.jobs set status = 'open', holder = null, lease_until = null, updated_at = now() "
-                   "where holder in (select id from codecalc.members where db_role = %s)", role)
+        tx.execute(_FREE_CLAIMS + "holder in (select id from codecalc.members where db_role = %s)", role)  # noqa: S608 - no value in it
         others = [row["datname"] for row in tx.rows(
             "select distinct d.datname::text from pg_shdepend s join pg_database d on d.oid = s.dbid "
             "where s.refclassid = 'pg_authid'::regclass and s.refobjid = %s::regrole "

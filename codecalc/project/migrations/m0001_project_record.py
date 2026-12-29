@@ -60,6 +60,7 @@ create table codecalc.units (
     file_path             text not null,
     git_commit            text not null constraint units_commit_hex check (git_commit ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'),
     source_hash           text not null constraint units_source_hash_form check (source_hash ~ '^sha256:[0-9a-f]{64}$'),
+    cases_source_hash     text constraint units_cases_source_hash_form check (cases_source_hash ~ '^sha256:[0-9a-f]{64}$'),
     position              integer not null default 0,
     not_recordable_reason text,
     unexercised           jsonb constraint units_unexercised_array check (jsonb_typeof(unexercised) = 'array'),
@@ -72,6 +73,8 @@ create table codecalc.units (
 );
 comment on column codecalc.units.params is 'type names in the words of function_check.FunctionSpec, e.g. ["int", "list[str]"]';
 comment on column codecalc.units.float_rule is 'how close two floats must be: asdict(function_check.FloatRule()), e.g. {"ulps": 0}';
+comment on column codecalc.units.cases_source_hash is
+    'the source whose answers the cases are; null when none were recorded. Another one than source_hash: record them again';
 comment on column codecalc.units.position is 'dependencies have a lower one';
 comment on column codecalc.units.not_recordable_reason is 'why it cannot be recorded (time, randomness, network); null means it can';
 comment on column codecalc.units.unexercised is 'line ranges no case reaches, [[12, 14]]; null means not measured';
@@ -133,8 +136,8 @@ create table codecalc.jobs (
     tries_used          integer not null default 0 constraint jobs_tries_not_negative check (tries_used >= 0),
     empty_claims        integer not null default 0 constraint jobs_empty_claims_not_negative check (empty_claims >= 0),
     tries_at_claim      integer not null default 0,
-    checks_since        timestamptz,
     matched_run_id      uuid,
+    reopened_at         timestamptz,
     needs_person_reason text,
     created_at          timestamptz not null default now(),
     updated_at          timestamptz not null default now(),
@@ -146,11 +149,11 @@ create table codecalc.jobs (
     constraint jobs_run_when_matched check (status <> 'matched' or matched_run_id is not null)
 );
 comment on column codecalc.jobs.empty_claims is
-    'claims in a row that ended without a stored result; at 10 the job needs a person';
+    'claims in a row that ended without a stored result; from 10 on the job needs a person (not_free)';
+comment on column codecalc.jobs.reopened_at is
+    'when an owner last gave it new tries; full runs from before contradict no later one';
 comment on column codecalc.jobs.tries_at_claim is
     'tries_used less the numbered attempts of the present claim; below 0 when the tries started again during it';
-comment on column codecalc.jobs.checks_since is
-    'full runs from before it were made with other ports below; they contradict no later one';
 create index jobs_to_hand_out on codecalc.jobs (project_id, status, language);
 create index jobs_held on codecalc.jobs (holder) where holder is not null;
 
@@ -160,6 +163,8 @@ create table codecalc.attempts (
     member_id    uuid references codecalc.members on delete set null,
     claim_number bigint not null,
     try_number   integer constraint attempts_try_positive check (try_number > 0),
+    outcome      text not null constraint attempts_outcome_known
+                 check (outcome in ('counted', 'judge_again', 'claim_lost')),
     route        text not null constraint attempts_route_known
                  check (route in ('direct', 'description', 'middle_language', 'team')),
     model        text,
@@ -169,10 +174,12 @@ create table codecalc.attempts (
     tokens       bigint constraint attempts_tokens_not_negative check (tokens >= 0),
     cost_usd     numeric(12, 6) constraint attempts_cost_not_negative check (cost_usd >= 0),
     created_at   timestamptz not null default now(),
-    constraint attempts_try_unique unique (job_id, try_number)
+    constraint attempts_try_unique unique (job_id, try_number),
+    constraint attempts_counted_is_a_try check ((outcome = 'counted') = (try_number is not null))
 );
 comment on column codecalc.attempts.id is 'made on the machine, so that sending an attempt twice stores it once';
 comment on column codecalc.attempts.try_number is 'null when it arrived under an old claim number: evidence, not a try';
+comment on column codecalc.attempts.outcome is 'what its machine was told, and is told again when it asks again';
 comment on column codecalc.attempts.cost_usd is 'as the agent reported it; null means unknown, not zero';
 
 create table codecalc.runs (
@@ -188,6 +195,7 @@ create table codecalc.runs (
     case_set_hash    text not null,
     float_rule       jsonb not null,
     rules_version    integer not null,
+    built_on         text constraint runs_built_on_form check (built_on ~ '^sha256:[0-9a-f]{64}$'),
     cases_total      integer not null,
     cases_matched    integer not null,
     cases_mismatched integer not null,
@@ -195,16 +203,20 @@ create table codecalc.runs (
     trap_caught      boolean,
     first_mismatch   jsonb,
     finished_at      timestamptz,
-    created_at       timestamptz not null default now(),
+    -- Not now(), which is when the transaction began: see jobs.reopened_at.
+    created_at       timestamptz not null default clock_timestamp(),
     constraint runs_counts_add_up check (cases_matched >= 0 and cases_mismatched >= 0
                                          and cases_matched + cases_mismatched <= cases_total),
     constraint runs_pass_is_whole check (verdict <> 'passed'
                                          or (cases_total > 0 and cases_matched = cases_total and not output_cut)),
+    constraint runs_full_says_on_what check ((scope = 'full') = (built_on is not null)),
     constraint runs_full_keeps_no_detail check (scope <> 'full' or first_mismatch is null),
     constraint runs_full_pass_caught_the_trap check (verdict <> 'passed' or scope <> 'full'
                                                      or coalesce(trap_caught, false))
 );
 create index runs_by_attempt on codecalc.runs (attempt_id);
+comment on column codecalc.runs.built_on is
+    'the ports below it that a full run ran with: ports_below, as it was when they were fetched';
 comment on column codecalc.runs.cases_total is 'without the trap cases, which trap_caught covers';
 comment on column codecalc.runs.first_mismatch is
     'of a visible run; that of a full run goes into full_run_mismatches';
@@ -406,8 +418,9 @@ create trigger jobs_hold_no_hidden_case before insert or update on codecalc.jobs
     execute function codecalc.job_holds_no_hidden_case();
 
 -- What was tried before it was tried on something else, so the tries start again:
--- a stale job's when it is claimed, the others' here. A job in needs_person or
--- differs waits for a person, who gives it new ones.
+-- a stale job's when it is claimed, the others' here. So do the claims that came
+-- to nothing, but for the present one. A job in needs_person or differs waits for
+-- a person, who gives it new ones.
 
 create function codecalc.judge_afresh(units uuid[]) returns void language sql as $fn$
     update codecalc.jobs
@@ -415,8 +428,10 @@ create function codecalc.judge_afresh(units uuid[]) returns void language sql as
            matched_run_id = case when status <> 'matched' then matched_run_id end,
            tries_used = case status when 'matched' then tries_used else 0 end,
            tries_at_claim = case status when 'claimed' then tries_at_claim - tries_used else tries_at_claim end,
+           empty_claims = case status when 'claimed' then least(empty_claims, 1) else 0 end,
            updated_at = now()
-     where unit_id = any(units) and (status = 'matched' or (status in ('open', 'claimed', 'checking') and tries_used > 0))
+     where unit_id = any(units) and (status = 'matched' or (status in ('open', 'claimed', 'checking', 'stale')
+           and (tries_used > 0 or empty_claims > case status when 'claimed' then 1 else 0 end)))
 $fn$;
 
 create function codecalc.unit_changed() returns trigger language plpgsql as $fn$
@@ -447,6 +462,12 @@ create trigger projects_stale after update on codecalc.projects for each row
 -- What this job's function calls that is not matched in the same language; one
 -- name, or null. Not a function that calls back to it: neither could be first.
 
+create function codecalc.call_in_loop(caller uuid, called uuid) returns boolean language sql stable as $fn$
+    with recursive below(id) as (
+        select called union select x.depends_on from codecalc.unit_dependencies x join below b on x.unit_id = b.id)
+    select exists (select 1 from below where id = caller)
+$fn$;
+
 create function codecalc.waits_for(job uuid) returns text language sql stable as $fn$
     select n.name
       from codecalc.jobs j
@@ -455,12 +476,90 @@ create function codecalc.waits_for(job uuid) returns text language sql stable as
      where j.id = job
        and not exists (select 1 from codecalc.jobs m
                         where m.unit_id = d.depends_on and m.language = j.language and m.status = 'matched')
-       and not exists (with recursive below(id) as (
-                           select d.depends_on
-                           union select x.depends_on from codecalc.unit_dependencies x join below b on x.unit_id = b.id)
-                       select 1 from below where below.id = j.unit_id)
+       and not codecalc.call_in_loop(j.unit_id, d.depends_on)
      order by n.name limit 1
 $fn$;
+
+-- Which ports lie below one of this function in this language, however far down:
+-- the code of the latest try of each. A full run counts only while this is what it
+-- was when the ports were fetched for it.
+
+create function codecalc.ports_below(unit uuid, lang text) returns text language sql stable as $fn$
+    with recursive below(id) as (
+        select depends_on from codecalc.unit_dependencies where unit_id = unit
+        union select x.depends_on from codecalc.unit_dependencies x join below b on x.unit_id = b.id)
+    select 'sha256:' || encode(sha256(convert_to(coalesce(string_agg(concat_ws(' ', b.id, (
+               select a.code_hash from codecalc.jobs j join codecalc.attempts a on a.job_id = j.id
+                where j.unit_id = b.id and j.language = lang and a.try_number is not null
+                order by a.try_number desc limit 1)), ',' order by b.id), ''), 'UTF8')), 'hex')
+      from below b where b.id <> unit
+$fn$;
+
+-- WHEN A JOB MAY BE HANDED OUT: when this returns no row. The only place that
+-- says so. The claim, the guard on a guest that writes a claim by hand (migration
+-- 0002), the outbox's advice, reopening, and the list of what is stuck all ask
+-- here. Each row is one thing in the way:
+--
+--   held            somebody has it, it is done, or it waits for a person or an
+--                   owner. Nothing more is said then, but of a job in `checking`
+--   claims, tries   claimed too often for nothing; no try left. A stale job's
+--                   tries do not count, they were for something else
+--   not_recordable, no_cases, old_cases
+--                   there is nothing to judge a port by, or only what an older
+--                   source answered
+--   calls           it calls `needs`, which has not passed the visible cases, as
+--                   they are now, in the same language
+--
+-- An owner's check may be days away, so a call does not have to be matched. With
+-- loops_too, one inside a loop does not count, since neither could be first.
+--
+-- With the owner's rights, because a guest cannot read which cases a run judged.
+
+create function codecalc.not_free(j codecalc.jobs, loops_too boolean) returns table (why text, needs uuid)
+    language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $fn$
+declare
+    u codecalc.units;
+    p codecalc.projects;
+begin
+    if j.status not in ('open', 'stale') and not (j.status = 'claimed' and j.lease_until <= clock_timestamp()) then
+        why := 'held';
+        return next;
+        if j.status <> 'checking' then
+            return;
+        end if;
+    end if;
+    select * into u from codecalc.units where id = j.unit_id;
+    select * into p from codecalc.projects where id = j.project_id;
+    if j.empty_claims >= 10 then
+        why := 'claims';
+        return next;
+    end if;
+    if j.status <> 'stale' and j.tries_used >= p.tries_per_job then
+        why := 'tries';
+        return next;
+    end if;
+    why := case when u.not_recordable_reason is not null then 'not_recordable'
+                when not exists (select 1 from codecalc.cases c where c.unit_id = u.id) then 'no_cases'
+                when u.cases_source_hash is distinct from u.source_hash then 'old_cases' end;
+    if why is not null then
+        return next;
+    end if;
+    return query
+        select 'calls'::text, d.depends_on
+          from codecalc.unit_dependencies d join codecalc.units n on n.id = d.depends_on
+         where d.unit_id = u.id
+           and not exists (
+               select 1 from codecalc.jobs m
+                where m.unit_id = n.id and m.language = j.language
+                  and (m.status = 'matched' or (m.status = 'checking' and n.cases_source_hash = n.source_hash and exists (
+                       select 1 from codecalc.runs r
+                        where r.attempt_id = (select a.id from codecalc.attempts a
+                                               where a.job_id = m.id and a.try_number is not null
+                                               order by a.try_number desc limit 1)
+                          and r.verdict = 'passed' and r.source_hash = n.source_hash and r.case_set_hash = n.case_set_hash
+                          and r.float_rule = n.float_rule and r.rules_version = p.rules_version))))
+           and not (loops_too and codecalc.call_in_loop(u.id, n.id));
+end $fn$;
 
 -- A port is built on the ports of what it calls. When two systems disagree about
 -- one of those, nothing above it stands, however far up, and whoever is working
@@ -496,11 +595,23 @@ end $fn$;
 create trigger jobs_callers_go_back after update on codecalc.jobs for each row
     when (new.status = 'differs' and old.status <> 'differs') execute function codecalc.take_back_callers();
 
--- A JOB IS MATCHED ONLY WHILE EVERYTHING IT CALLS IS. This is the place that
--- keeps it so; match_is_current below sees to it that it starts so. Whatever
--- ended the match of a called job, a matched one above it goes back to
--- `checking`, however far up, with its tries: its own code may be right, and has
--- to be judged again. After take_back_callers there is none left to send.
+-- WHAT IS TRUE OF EVERY MATCHED JOB: what it calls is matched, but for a call
+-- inside a loop, and its run was made with the ports that lie below it now. (One
+-- in a loop may still be worked on while its caller is matched. Its new port
+-- counts from the moment that it matches, not from every try.)
+-- match_is_current sees to it that this is so at the start. Afterwards:
+--   - when a match ends, those above it go back to `checking`, however far up,
+--     with their tries: their own code may be right, and has to be judged again.
+--     After take_back_callers there is none left to send;
+--   - when a job matches, or a call is added or taken away, those above it whose
+--     run is outdated go back (send_outdated_to_check). Only those. In a loop the
+--     job that has just matched is above itself, and sending all of them back would
+--     never end. This ends: a check does not change a port, so nobody whose check
+--     was made with the present ones goes back again.
+--
+-- ONE AT A TIME IN A PROJECT: whoever matches a job or changes calls holds the row
+-- of the project (claims._lock, record.put_unit). Two matches in one loop would
+-- otherwise not see each other, or wait for each other. A guest cannot lock it.
 
 create function codecalc.send_to_check(called uuid[], languages text[]) returns void language plpgsql as $fn$
 declare
@@ -516,50 +627,81 @@ begin
     end if;
     -- As in take_back_callers: one may be becoming matched right now.
     perform 1 from codecalc.jobs where id = any(built) order by id for update;
-    update codecalc.jobs set status = 'checking', matched_run_id = null, checks_since = clock_timestamp(), updated_at = now()
+    update codecalc.jobs set status = 'checking', matched_run_id = null, updated_at = now()
      where id = any(built) and status = 'matched';
 end $fn$;
 
-create function codecalc.match_ended() returns trigger language plpgsql as $fn$
+create function codecalc.send_outdated_to_check(changed uuid[], languages text[]) returns void language plpgsql as $fn$
+declare
+    built uuid[];
+begin
+    -- In two steps, or Postgres looks through all jobs for each one above: a
+    -- second, and not ten milliseconds, with 5,000 functions.
+    with recursive above(id, language) as (
+        select l.unit_id, l.language from unnest(changed, languages) l(unit_id, language)
+        union select d.unit_id, a.language from codecalc.unit_dependencies d join above a on d.depends_on = a.id)
+    select array_agg(a.id) into built from above a
+     where exists (select 1 from codecalc.jobs j where j.unit_id = a.id and j.language = a.language and j.status = 'matched');
+    if built is null then
+        return;
+    end if;
+    update codecalc.jobs j set status = 'checking', matched_run_id = null, updated_at = now()
+     where j.unit_id = any(built) and j.language = any(languages) and j.status = 'matched'
+       and ((select r.built_on from codecalc.runs r where r.id = j.matched_run_id)
+            is distinct from codecalc.ports_below(j.unit_id, j.language) or codecalc.waits_for(j.id) is not null);
+end $fn$;
+
+create function codecalc.matches_changed() returns trigger language plpgsql as $fn$
 declare
     called    uuid[];
     languages text[];
 begin
+    -- Every claim and renewal comes by here, a guest's too, who may not call the others.
     select array_agg(was.unit_id), array_agg(was.language) into called, languages
       from was left join codecalc.jobs j on j.id = was.id
-     where was.status = 'matched' and j.status is distinct from 'matched';
-    -- Every claim and renewal comes by here, a guest's too, who may not call the other.
+     where was.status = 'matched' and (j.id is null or j.status not in ('matched', 'checking'));
     if called is not null then
         perform codecalc.send_to_check(called, languages);
     end if;
+    -- Matched just now; or sent back by one of these two, which does not end the
+    -- match of another one in the same loop.
+    select array_agg(was.unit_id), array_agg(was.language) into called, languages
+      from was join codecalc.jobs j on j.id = was.id
+     where (was.status = 'matched' and j.status = 'checking')
+        or (j.status = 'matched' and was.matched_run_id is distinct from j.matched_run_id);
+    if called is not null then
+        perform codecalc.send_outdated_to_check(called, languages);
+    end if;
     return null;
 end $fn$;
-create trigger jobs_match_ended after update on codecalc.jobs
-    referencing old table as was for each statement execute function codecalc.match_ended();
+create trigger jobs_matches_changed after update on codecalc.jobs
+    referencing old table as was for each statement execute function codecalc.matches_changed();
 create trigger jobs_match_deleted after delete on codecalc.jobs
-    referencing old table as was for each statement execute function codecalc.match_ended();
+    referencing old table as was for each statement execute function codecalc.matches_changed();
 
-create function codecalc.call_added() returns trigger language plpgsql as $fn$
+create function codecalc.calls_changed() returns trigger language plpgsql as $fn$
 declare
-    broken uuid[];
+    callers   uuid[];
+    languages text[];
 begin
     -- Wait for a match below that is ending right now, and let none end before
     -- this call can be seen. What is called first, then what calls it, which is
     -- the order of send_to_check and take_back_callers. record.put_unit takes
     -- the first of these locks before it touches the unit, for the same reason.
-    perform 1 from codecalc.jobs where unit_id in (select depends_on from added) order by id for share;
-    perform 1 from codecalc.jobs where unit_id in (select unit_id from added) order by id for no key update;
-    -- A statement of its own, so that it sees what the locks waited for.
-    broken := array(select j.id from codecalc.jobs j
-                     where j.unit_id in (select unit_id from added) and j.status = 'matched'
-                       and codecalc.waits_for(j.id) is not null);
-    -- Those above them follow by the trigger above.
-    update codecalc.jobs set status = 'checking', matched_run_id = null, checks_since = clock_timestamp(), updated_at = now()
-     where id = any(broken);
+    perform 1 from codecalc.jobs where unit_id in (select depends_on from changed) order by id for share;
+    perform 1 from codecalc.jobs where unit_id in (select unit_id from changed) order by id for no key update;
+    -- Statements of their own, so that they see what the locks waited for.
+    select array_agg(j.unit_id), array_agg(j.language) into callers, languages
+      from codecalc.jobs j where j.unit_id in (select unit_id from changed);
+    if callers is not null then
+        perform codecalc.send_outdated_to_check(callers, languages);
+    end if;
     return null;
 end $fn$;
 create trigger unit_dependencies_added after insert on codecalc.unit_dependencies
-    referencing new table as added for each statement execute function codecalc.call_added();
+    referencing new table as changed for each statement execute function codecalc.calls_changed();
+create trigger unit_dependencies_removed after delete on codecalc.unit_dependencies
+    referencing old table as changed for each statement execute function codecalc.calls_changed();
 
 create function codecalc.match_is_current() returns trigger language plpgsql as $fn$
 declare
@@ -567,17 +709,24 @@ declare
     p codecalc.projects;
     r record;
 begin
+    -- One match at a time: see above send_to_check.
+    select * into p from codecalc.projects where id = new.project_id for no key update;
     select * into u from codecalc.units where id = new.unit_id for share;
-    select * into p from codecalc.projects where id = new.project_id for share;
     select runs.*, attempts.job_id into r
       from codecalc.runs join codecalc.attempts on attempts.id = runs.attempt_id
      where runs.id = new.matched_run_id;
     if r.id is null or r.job_id <> new.id or r.verdict <> 'passed' or r.scope <> 'full' then
         raise exception 'only a full, passed run of this job can mark it as matched' using errcode = 'CC001';
     end if;
+    if u.cases_source_hash is distinct from u.source_hash then
+        raise exception 'the cases are those of an older source; record them again' using errcode = 'CC001';
+    end if;
     if r.source_hash <> u.source_hash or r.case_set_hash <> u.case_set_hash
        or r.float_rule <> u.float_rule or r.rules_version <> p.rules_version then
         raise exception 'the source, the cases or the rules changed since this run' using errcode = 'CC001';
+    end if;
+    if r.built_on <> codecalc.ports_below(new.unit_id, new.language) then
+        raise exception 'a port that this one is built on changed since this run' using errcode = 'CC001';
     end if;
     if r.cases_total <> (select count(*) from codecalc.cases c where c.unit_id = u.id)
                       + (select count(*) from codecalc.hidden_cases h where h.unit_id = u.id and h.origin <> 'trap')

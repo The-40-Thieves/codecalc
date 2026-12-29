@@ -251,6 +251,11 @@ def _visible(value: Any) -> str:
     return value
 
 
+def _nothing(value: Any) -> None:
+    if value is not None:
+        raise ValueError("only a full run says which ports it ran with")
+
+
 def _maybe(read: Callable[[Any], Any]) -> Callable[[Any], Any]:
     return lambda value: None if value is None else read(value)
 
@@ -280,7 +285,8 @@ _READ_RUN = _made(Run, {
     "codecalc_version": _up_to(claims.MAX_TEXT), "source_hash": _text,
     "case_set_hash": _text, "float_rule": _object, "rules_version": _whole(32), "cases_total": _whole(32),
     "cases_matched": _whole(32), "cases_mismatched": _whole(32), "output_cut": _flag,
-    "trap_caught": _maybe(_flag), "first_mismatch": _maybe(_object), "finished_at": _maybe(_moment)})
+    "trap_caught": _maybe(_flag), "first_mismatch": _maybe(_object), "finished_at": _maybe(_moment),
+    "built_on": _nothing})
 _READ_RESULT = _made(Result, {
     "member_id": _uuid, "job_id": _uuid, "claim_number": _whole(64), "attempt": _READ_ATTEMPT, "run": _READ_RUN})
 _READ_ANSWER = _made(Answer, {
@@ -742,14 +748,8 @@ def _run_to_an_answer(db: Database, work: Callable[[Tx], Any]) -> Any:
 
 def _claimable(tx: Tx, job_id: UUID) -> bool:
     """Whether the job can be handed out, as `claims.claim` sees it."""
-    return bool(tx.value(
-        "select j.empty_claims < %s and (j.status = 'stale' or (j.tries_used < p.tries_per_job and (j.status = 'open' "
-        "or (j.status = 'claimed' and j.lease_until <= clock_timestamp())))) "
-        "and not exists (select 1 from codecalc.unit_dependencies d join codecalc.jobs needed "
-        "  on needed.unit_id = d.depends_on and needed.language = j.language and needed.status = 'differs' "
-        "  where d.unit_id = j.unit_id) "
-        "from codecalc.jobs j join codecalc.projects p on p.id = j.project_id where j.id = %s",
-        claims.MAX_EMPTY_CLAIMS, job_id))
+    return bool(tx.value("select not exists (select 1 from codecalc.not_free(j, true)) from codecalc.jobs j "
+                         "where j.id = %s", job_id))
 
 
 def _id_is_used(db: Database, result: Result) -> bool:

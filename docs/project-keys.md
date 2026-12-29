@@ -9,9 +9,9 @@ A shared project is a Postgres database. Two kinds of key open it.
 | | Guest key | Full key |
 |---|---|---|
 | Who has it | every machine that takes part, the owner's too | the project's owner, a person |
-| Where it is kept | `~/.codecalc/keys/<project>.key`, for this user only | nowhere in codecalc. Keep it in a password manager |
+| Where it is kept | `~/.codecalc/keys/<project>.key`, for this user only (macOS: with an exception, see below) | nowhere in codecalc. Keep it in a password manager |
 | How codecalc gets it | at a prompt, from a file or a variable, once, when the machine joins | typed or piped in, for each owner command. Never as an argument, in a file, a setting or a variable |
-| Used by | the server and its tools | owner commands only: create or migrate a project, add or remove a guest, set or read hidden cases, add or change functions and jobs, reopen a job, see what waits for a check, adopt new comparison rules |
+| Used by | the server and its tools | owner commands only: create or migrate a project, add or remove a guest, record cases, set or read hidden ones, add or change functions and jobs, reopen a job, see what waits for a check, adopt new comparison rules |
 | Can see | functions, visible cases, jobs, results of visible runs, library notes | everything, hidden and trap cases included |
 | Can do | take jobs, send results, add a library note, change its own password | everything |
 | Ends | when an owner removes the guest. It does not expire | when its password is changed at the database |
@@ -27,7 +27,7 @@ can remove it. codecalc asks the database whose key it was given, and refuses a 
   to other programs of the same user, but not the terminal it asks at, nor the pipe the key comes through: such a
   program can read along there. On Windows and macOS its memory is open as well.
 - Whoever copies a guest key can change its password. The machine it came from is then refused, until an owner removes
-  that guest and makes a new one.
+  that guest and invites it again. It can have the same name, and keeps what it did.
 - A guest can find out how many hidden cases there are, from the database's own statistics. It cannot see what is in
   them.
 - On macOS, codecalc checks a key file's mode, and not an access list that somebody added to it or to its folder with

@@ -36,15 +36,18 @@ which it is.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import importlib
 import json
 import os
 import pathlib
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -54,6 +57,17 @@ sys.path.insert(0, str(REPO_ROOT / "tests"))
 # says where languages are installed and turns nothing on.
 for _var in [v for v in os.environ if v.startswith("CODECALC_") and v != "CODECALC_RUNTIME_PATH"]:
     del os.environ[_var]
+
+# Sessions, run records and the audit log go into the home folder, and not into
+# the real one. The grammars that somebody downloaded are looked for where they are.
+_GRAMMARS = subprocess.run(
+    [sys.executable, "-c", "from codecalc import prefetch; print(prefetch.cache_dir() or '')"], capture_output=True,
+    text=True, cwd=REPO_ROOT, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)}, timeout=60).stdout.strip()  # fmt: skip
+# The pack is told the folder above its own.
+_GRAMMARS = _GRAMMARS.partition("tree-sitter-language-pack")[0]
+_HOME = tempfile.mkdtemp(prefix="codecalc-home-")
+atexit.register(shutil.rmtree, _HOME, ignore_errors=True)
+os.environ["HOME"] = os.environ["USERPROFILE"] = _HOME
 
 FAILS: list[str] = []
 
@@ -244,6 +258,14 @@ STARTED = {"session_start": {"language": "python3"},
            "run_submit": {"language": "python3", "code": "print(42)"}}
 
 
+async def call(client, tool: str, args: dict) -> tuple[bool, object]:
+    """Whether it did its work, and what it said. A tool can say no in its answer,
+    and the protocol can say it for the tool."""
+    result = await client.call_tool(tool, args)
+    r = data(result)
+    return not (result.is_error or (isinstance(r, dict) and r.get("ok") is False)), r
+
+
 async def main() -> None:
     async with in_process() as client:
         served = {t.name for t in (await client.list_tools()).tools}
@@ -253,20 +275,30 @@ async def main() -> None:
                                 f"listed but not served: {sorted(listed - served)}")
         check("starting a client opens no socket", not (e := drain()), f"-> {e[:3]}")
 
+        refused, _ = await call(client, "percentage", {"part": []})
+        check("CONTROL: a call that the protocol refuses is not taken for one that worked", not refused)
+        drain()
+
         ids = {}
         for tool, field, key in (("session_start", "session_id", "{sid}"),
                                  ("run_submit", "run_id", "{run}")):
-            r = data(await client.call_tool(tool, STARTED[tool]))
-            ids[key] = r.get(field, "")
+            worked, r = await call(client, tool, STARTED[tool])
+            ids[key] = r.get(field, "") if worked else ""
             check(f"{tool} works and opens no socket", bool(ids[key]) and not (e := drain()),
                   f"-> {r if not ids[key] else e[:3]}")
+        # run_cancel says no to a run that is still going, so let it end first.
+        until, state = time.monotonic() + 60, None
+        while state not in ("finished", "cleaned") and time.monotonic() < until:
+            _, r = await call(client, "run_inspect", {"run_id": ids["{run}"]})
+            state = r.get("state")
+            await asyncio.sleep(0.05)
+        check("the submitted run ends", state in ("finished", "cleaned"), f"-> {r}")
 
         # A tool that was refused proves nothing about what it does when it
         # works, so each call must succeed as well.
         for tool, args in BASIC.items():
             args = {k: ids.get(v, v) if isinstance(v, str) else v for k, v in args.items()}
-            r = data(await client.call_tool(tool, args))
-            worked = not (isinstance(r, dict) and r.get("ok") is False)
+            worked, r = await call(client, tool, args)
             e = drain()
             check(f"{tool} works and opens no socket", worked and not e,
                   f"-> {e[:3] if e else ('' if worked else str(r)[:300])}")
@@ -338,7 +370,7 @@ if optional.have("tree_sitter_language_pack"):
     check("with an empty cache, analyze_complexity connects to nothing", not asked, f"-> {asked}")
     check("  ...and still answers",
           r.get("ok") is True and r.get("analysis") == "regex-fallback", f"-> {r}")
-    r, asked = analyse(None)
+    r, asked = analyse(_GRAMMARS)
     if r.get("analysis") == "tree-sitter":
         check("with the grammar cached, analyze_complexity connects to nothing",
               not asked, f"-> {asked}")

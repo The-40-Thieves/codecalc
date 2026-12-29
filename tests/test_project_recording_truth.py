@@ -13,9 +13,11 @@ import sys
 import uuid
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT))
+sys.path[:0] = [str(REPO_ROOT / "tests"), str(REPO_ROOT)]
 
-from codecalc import executor
+from _project_db import stop_after
+
+from codecalc import executor, registry
 from codecalc import function_check as fc
 from codecalc.function_check import FunctionSpec
 from codecalc.project import record as rows
@@ -24,6 +26,7 @@ from codecalc.project.recording import Input, Unit
 
 FAILS = []
 COUNT = [0]
+stop_after()
 sys.stdout.reconfigure(errors="backslashreplace")
 
 
@@ -54,11 +57,14 @@ def warned(label, language, code, name, **options):
 
 
 def installed(language, constant):
-    spec = FunctionSpec(language, constant, "f", ("int",), "int")
-    if fc.verify_function(spec, spec, [[1]], timeout=120)["passed"]:
-        return True
-    print(f"SKIP {language}: not usable here")
-    return False
+    """Only a language that is not there is left out. One that is there and does
+    not work is a failure."""
+    if not registry.which({"rust": "rustc"}.get(language, language)):
+        print(f"SKIP {language}: not installed")
+        return False
+    raw = fc.verify_function(*[FunctionSpec(language, constant, "f", ("int",), "int")] * 2, [[1]], timeout=120)
+    check(f"{language} is installed, and works here", raw["passed"], raw["reason"])
+    return raw["passed"]
 
 
 print(f"backend: {executor.backend()}")
@@ -143,6 +149,19 @@ if os.environ.get("CODECALC_TEST_COMPILED", "1") == "1":
         check("go, refused every time: the order of a map of two", not missed, missed)
         refused("local time", "go", 'import "time"\nfunc f(a int64) int64 { return int64(time.Unix(a*86400, 0).Hour()) }', says=MACHINE)
         refused("HOME", "go", 'import "os"\nfunc f(a int64) int64 { return a + int64(len(os.Getenv("HOME"))) }', says=MACHINE)
+        for label, code in {
+            "a variable": 'import (\n\t"os" // the env\n)\n\nvar home = os.Getenv("HOME")\n',
+            "init": 'import "strings"\nimport "os"; var home string\nfunc init() { home = strings.Clone(os.Getenv("HOME")) }\n',
+            "a variable before its helper": 'import "os"\nvar home = read()\nfunc read() string { return os.Getenv("HOME") }\n',
+        }.items():
+            refused(f"HOME, kept from the start of the program in {label}", "go",
+                    code + "func f(a int64) int64 { return a + int64(len(home)) }", says=MACHINE)  # fmt: skip
+        refused("the working folder, kept from the start", "go",
+                'import "os"\nvar at, _ = os.Getwd()\nfunc f(a int64) int64 { return a + int64(len(at)) }')  # fmt: skip
+        plan = plan_of("go", 'package port\n\nimport "strings"\n\nvar table = strings.Fields("a b c")\n'
+                       "func f(a int64) int64 { return a + int64(len(table)) }", (1, 2))  # fmt: skip
+        check("go: a value that does not depend on the machine may be kept from the start",
+              [c.expected for c in plan.cases[:2]] == ['["i","4"]', '["i","5"]'], (plan.not_recordable_reason, plan.left_out))
         warned("CPU count", "go", 'import "runtime"\nfunc f(a int64) int64 { return a + 0*int64(runtime.NumCPU()) }', "runtime")
     if installed("rust", "fn f(a: i64) -> i64 { a }"):
         refused("HOME", "rust", 'fn f(a: i64) -> i64 { a + std::env::var("HOME").unwrap().len() as i64 }', says=MACHINE)

@@ -35,9 +35,9 @@ from urllib.parse import urlsplit, urlunsplit
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from _project_db import has_pooler, new_database, query, require_postgres
+from _project_db import cases_follow_source, has_pooler, new_database, query, require_postgres
 
-from codecalc.project import claims, keys, record
+from codecalc.project import claims, keys, outbox, record
 from codecalc.project.claims import Attempt, ClaimLost, IncompleteRun, Run
 from codecalc.project.database import Address, Database, Tx
 from codecalc.project.errors import (
@@ -84,6 +84,7 @@ HASH = "'sha256:' || encode(sha256(convert_to({}, 'UTF8')), 'hex')"
 
 
 def make_project(url: str, tries: int = 5) -> uuid.UUID:
+    cases_follow_source(url)
     return query(url, "insert into codecalc.projects (name, source_language, rules_version, tries_per_job) "
                       f"values ('p', 'python', 1, {tries}) returning id")[0][0]
 
@@ -138,20 +139,22 @@ def an_attempt() -> Attempt:
     return Attempt(id=uuid.uuid4(), route="direct", code_hash="sha256:" + uuid.uuid4().hex * 2)
 
 
-def a_run(db: Database, unit: uuid.UUID, verdict: str = "passed", scope: str = "full") -> Run:
+def a_run(db: Database, unit: uuid.UUID, verdict: str = "passed", scope: str = "full",
+          language: str = "node") -> Run:
     with db.transaction() as tx:
         given = record.case_set(tx, unit, scope=scope)
+        built_on = claims.ports_below(tx, unit, language) if scope == "full" else None
     total = sum(case["origin"] != "trap" for case in given.cases)
     good = total if verdict == "passed" else 1
     return Run(id=uuid.uuid4(), scope=scope, verdict=verdict, system="linux", language_version="22",
                codecalc_version="0", source_hash=given.source_hash, case_set_hash=given.case_set_hash,
                float_rule=given.float_rule, rules_version=given.rules_version, cases_total=total, cases_matched=good,
-               cases_mismatched=total - good, output_cut=False, trap_caught=scope == "full" or None)
+               cases_mismatched=total - good, output_cut=False, trap_caught=scope == "full" or None, built_on=built_on)
 
 
 def send(db: Database, member: uuid.UUID, claim: claims.Claim, verdict: str = "passed",
          scope: str = "full") -> claims.Submission:
-    attempt, run = an_attempt(), a_run(db, claim.unit_id, verdict, scope)
+    attempt, run = an_attempt(), a_run(db, claim.unit_id, verdict, scope, claim.language)
     return db.run(lambda tx: claims.submit(tx, member, claim.job_id, claim.claim_number, attempt, run))
 
 
@@ -189,7 +192,7 @@ def many(url: str, members: list[str]) -> None:
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(60)
 
 
 def one(url: str, member: str, lease_s: str, clock_off_s: str) -> None:
@@ -848,7 +851,7 @@ owners = [threading.Thread(target=race, args=(m,)) for m in (ann, bob)]
 for t in owners:
     t.start()
 for t in owners:
-    t.join()
+    t.join(60)
 check("two owners at once: one settles it, the other is too late, both runs are kept",
       sorted((x.outcome, x.job_status) for x, _ in results) == [("settled", "matched"), ("too_late", "matched")],
       results)
@@ -913,7 +916,7 @@ changer = threading.Thread(target=change)
 changer.start()
 going.wait(10)
 answers.append(db.run(lambda tx: claims.submit(tx, ann, only, mine.claim_number, an_attempt(), ready)))
-changer.join()
+changer.join(60)
 check("a match waits for a change of source and then sees it", answers[0].outcome == "judge_again", answers)
 
 
@@ -926,7 +929,8 @@ ann = make_member(url, project, "ann")
 unit = make_unit(url, project, "u")
 only = make_job(url, project, unit)
 got = claims.claim_next(db, ann)
-old, out = a_run(db, unit, "failed"), []
+# Of the visible cases: a full run holds the unit still, and then the change waits.
+old, out = a_run(db, unit, "failed", "visible"), []
 with db.transaction() as tx:
     tx.execute("select 1 from codecalc.jobs where id = %s for update", only)
     sender = threading.Thread(target=lambda: out.append(Database(Address.parse(url)).run(
@@ -935,7 +939,7 @@ with db.transaction() as tx:
     time.sleep(1)
     with Database(Address.parse(url)).transaction() as other:
         other.execute("update codecalc.units set source_hash = %s where id = %s", "sha256:" + "c" * 64, unit)
-sender.join()
+sender.join(60)
 check("a source that changed while the result waited for the job is seen", out and out[0].outcome == "judge_again"
       and job(url, only)["tries_used"] == 0, out)
 
@@ -1321,7 +1325,7 @@ with other_guest.transaction() as tx:
     checker = threading.Thread(target=lambda: answers.append(full_check("base", "failed", bob)))
     checker.start()
     time.sleep(1)
-checker.join()
+checker.join(60)
 check("a claim that is being saved at that moment is not missed", got and got.job_id == jobs["mid"]
       and answers[0].job_status == "differs" and states()["mid"] == ("open", 1), (got, answers, states()))
 # One that slipped through all the same is caught when its result comes.
@@ -1479,7 +1483,7 @@ with owner.transaction() as tx:
     checker = threading.Thread(target=lambda: answers.append(full_check("mid")))
     checker.start()
     time.sleep(1)
-checker.join()
+checker.join(60)
 check("a match that is being made at that moment is not missed", answers[0].outcome == "waits"
       and states()["mid"] == ("checking", 1), (answers, states()))
 query(url, "update codecalc.projects set rules_version = 2")
@@ -1492,6 +1496,487 @@ query(url, "update codecalc.projects set rules_version = 1")
 for each in (guest, other_guest):
     each.close()
 keys.remove_guests(owner, project)
+
+
+# ---- when a job is free ----------------------------------------------------
+# One rule, in the database (codecalc.not_free). Four places go by it: the claim,
+# the guard on a guest who writes the claim by hand, the outbox's advice, and `stuck`.
+
+url = new_database(pooled=POOLED)
+owner = Database(Address.parse(url))
+with owner.transaction() as tx:
+    project = record.create_project(tx, name="free", source_language="python", tries_per_job=3)
+    ann = record.join(tx, project, name="ann", kind="machine", languages={"node": "22"})
+    invited = keys.create_guest(tx, Address.parse(url), project, "gus", languages={"node": "22"})
+guest, gus = Database(invited.address), invited.member_id
+jobs, units = {}, {}
+
+
+def put(name: str, text: str, *after: str) -> None:
+    """The function as a new look at the original finds it. Records nothing."""
+    units[name] = owner.run(lambda tx: record.put_unit(
+        tx, project, name=name, params=["int"], returns="int", float_rule=FloatRule(), file_path="a.py", git_commit="a" * 40,
+        source_hash=record.source_hash(text), position=len(after), depends_on=[units[a] for a in after]))
+    jobs[name] = owner.run(lambda tx: record.add_job(tx, units[name], "node"))
+
+
+def record_again(name: str, answer: int) -> None:
+    """As recording.save does it: these cases and no others."""
+    def work(tx: Tx) -> None:
+        record._delete_cases_besides(tx, units[name], [])
+        record._insert_cases(tx, units[name], [
+            record.NewCase([1], answer, "edge"), record.NewCase([2], answer, "edge"),
+            record.NewCase([777], answer + 1, "edge", held_back=True), record.NewCase([1], answer + 5, "trap")])
+    owner.run(work)
+
+
+def by_hand(name: str) -> bool:
+    """Whether a guest gets the job by writing the claim itself, past claims.py."""
+    try:
+        with guest.transaction() as tx:
+            tx.execute("update codecalc.jobs set status = 'claimed', holder = %s, claim_number = claim_number + 1, "
+                       "tries_used = case when status = 'stale' then 0 else tries_used end, empty_claims = empty_claims + 1, "
+                       "lease_until = clock_timestamp() + interval '9 min', updated_at = now() where id = %s", gus, jobs[name])
+            raise LookupError       # so that nothing is kept
+    except LookupError:
+        return True
+    except NotAllowed:
+        return False
+
+
+def free(name: str) -> bool | dict:
+    """Whether the job is free, if everybody agrees; else what each one says."""
+    said = {"by hand": by_hand(name), "the outbox": guest.run(lambda tx: outbox._claimable(tx, jobs[name]))}
+    with owner.transaction() as aside:
+        # A claim passes over what is locked, so it can only get this one.
+        aside.execute("select 1 from codecalc.jobs where id <> %s for update", jobs[name])
+        try:
+            with guest.transaction() as tx:
+                said["the claim"] = claims.claim(tx, gus) is not None
+                raise LookupError
+        except LookupError:
+            pass        # nothing was kept
+    return next(iter(said.values())) if len(set(said.values())) == 1 else said
+
+
+def why_stuck(name: str) -> str:
+    return " / ".join(s.reason for s in guest.run(lambda tx: claims.stuck(tx, project)) if s.unit == name)
+
+
+def visible_pass(name: str) -> str:
+    got = guest.run(lambda tx: claims.claim(tx, gus))
+    assert got and got.job_id == jobs[name], (name, got)
+    return send(guest, gus, got, "passed", "visible").job_status
+
+
+def checked(name: str, verdict: str = "passed") -> claims.CheckResult:
+    todo = owner.run(lambda tx: claims.next_check(tx, ann))
+    assert todo and todo.job_id == jobs[name], (name, todo)
+    ready = a_run(owner, units[name], verdict)
+    return owner.run(lambda tx: claims.submit_check(tx, ann, todo.job_id, todo.attempt_id, todo.code_hash, ready))
+
+
+put("low", "low 1")
+put("high", "high 1", "low")
+check("without a recorded case there is nothing to judge by, so no job", free("low") is False
+      and "no visible case" in why_stuck("low"), (free("low"), why_stuck("low")))
+owner.run(lambda tx: record._insert_cases(tx, units["low"], [record.NewCase([777], 1, "edge", held_back=True)]))
+check("... nor with hidden ones only", free("low") is False, free("low"))
+record_again("low", 1)
+record_again("high", 1)
+check("with visible cases it is free", free("low") is True and why_stuck("low") == "", (free("low"), why_stuck("low")))
+check("what calls it is not, and that is nothing to report", free("high") is False and why_stuck("high") == "",
+      (free("high"), why_stuck("high")))
+visible_pass("low")
+check("a pass of the visible cases is enough for the caller", free("high") is True, free("high"))
+owner.run(lambda tx: record._insert_cases(tx, units["low"], [record.NewCase([3], 1, "edge")]))
+check("a pass of what the cases were before is not", free("high") is False and "an owner" in why_stuck("high")
+      and "low" in why_stuck("high"), (free("high"), why_stuck("high")))
+check("... until an owner's check of the port with the new ones", checked("low").job_status == "matched"
+      and free("high") is True, free("high"))
+
+put("low", "low 2")
+check("a new source with the cases of the old one is not handed out", free("low") is False
+      and "record them again" in why_stuck("low"), (free("low"), why_stuck("low")))
+check("... nor what calls it", free("high") is False and "low" in why_stuck("high"), (free("high"), why_stuck("high")))
+put("low", "low 1")
+check("... the old source back again has its cases", free("low") is True and why_stuck("low") == "", free("low"))
+got = guest.run(lambda tx: claims.claim(tx, gus))
+put("low", "low 3")
+answer = send(guest, gus, got, "passed", "visible")
+check("a port that passes the old cases is no pass of the new source", (answer.outcome, answer.job_status)
+      == ("judge_again", "claimed"), answer)
+told = dataclasses.replace(a_run(guest, units["low"], "passed", "visible"), source_hash=record.source_hash("low 3"))
+answer = guest.run(lambda tx: claims.submit(tx, gus, got.job_id, got.claim_number, an_attempt(), told))
+check("... also when the run names the new source", (answer.outcome, answer.job_status) == ("judge_again", "claimed"), answer)
+record_again("low", 2)
+if job(url, jobs["low"])["status"] == "claimed":
+    check("... and after recording again it can pass", send(guest, gus, got, "passed", "visible").job_status == "checking")
+put("low", "low 4")
+check("an owner is not offered a check against old cases", owner.run(lambda tx: claims.next_check(tx, ann)) is None
+      and "record them again" in why_stuck("low"), why_stuck("low"))
+made = query(url, f"select id, code_hash from codecalc.attempts where job_id = '{jobs['low']}' and try_number is not null "
+                  "order by try_number desc limit 1")[0]
+told = dataclasses.replace(a_run(owner, units["low"]), source_hash=record.source_hash("low 4"))
+answer = owner.run(lambda tx: claims.submit_check(tx, ann, jobs["low"], *made, told))
+check("... and cannot settle one", (answer.outcome, answer.job_status) == ("judge_again", "checking"), answer)
+answer = raised_by(lambda: owner.run(lambda tx: tx.execute(
+    "update codecalc.jobs set status = 'matched', matched_run_id = %s where id = %s", told.id, jobs["low"])))
+check("... nor write the match by hand", isinstance(answer, NotCurrent), answer)
+query(url, f"update codecalc.jobs set status = 'checking', matched_run_id = null where id = '{jobs['low']}'")
+record_again("low", 3)
+check("recorded again, it is offered", checked("low").job_status == "matched" and free("high") is True, free("high"))
+
+query(url, f"update codecalc.units set not_recordable_reason = 'reads the time' where id = '{units['high']}'")
+check("what cannot be recorded is not free", free("high") is False and "reads the time" in why_stuck("high"), free("high"))
+query(url, f"update codecalc.units set not_recordable_reason = null where id = '{units['high']}'")
+
+
+def reopened(name: str) -> bool:
+    return owner.run(lambda tx: claims.reopen(tx, ann, jobs[name]))
+
+
+for column, most, words in (("empty_claims", 10, "10 times"), ("tries_used", 3, "3 of 3")):
+    query(url, f"update codecalc.jobs set {column} = {most} where id = '{jobs['high']}'")
+    check(f"nor one with {column} used up", free("high") is False and words in why_stuck("high"), (free("high"), why_stuck("high")))
+    check("... and an owner who reads that can reopen it at once", reopened("high") and free("high") is True
+          and why_stuck("high") == "", (free("high"), why_stuck("high")))
+    query(url, f"update codecalc.jobs set {column} = 0 where id = '{jobs['high']}'")
+query(url, f"update codecalc.jobs set status = 'stale', tries_used = 3, empty_claims = 10 where id = '{jobs['high']}'")
+check("a stale job's tries do not count, so the reason is the claims", why_stuck("high").startswith("claimed 10 times"),
+      why_stuck("high"))
+check("... and it can be reopened", reopened("high") and free("high") is True, free("high"))
+check("a free one is not reopened", reopened("high") is False)
+query(url, f"update codecalc.jobs set status = 'open', tries_used = 0, empty_claims = 10 where id = '{jobs['high']}'")
+put("high", "high 2", "low")
+record_again("high", 1)
+check("claims that came to nothing were for the older source", free("high") is True
+      and job(url, jobs["high"])["empty_claims"] == 0, (free("high"), job(url, jobs["high"])))
+
+query(url, f"update codecalc.jobs set status = 'open', empty_claims = 0 where id = '{jobs['high']}'")
+got = guest.run(lambda tx: claims.claim(tx, gus))
+end_lease(url, jobs["high"])
+check("a claim that has ended is free", got.job_id == jobs["high"] and free("high") is True, free("high"))
+put("low", "low 5")
+check("... and is reported like the others when it cannot go on", "low" in why_stuck("high"), why_stuck("high"))
+
+# All is well when the claim is chosen, and not any more when the guard looks.
+record_again("low", 5)
+query(url, f"update codecalc.jobs set status = 'needs_person', holder = null, lease_until = null where id = '{jobs['high']}'")
+visible_pass("low")
+reopened("high")
+quick, answers = claims._CLAIM, []
+claims._CLAIM = quick.replace("updated_at = now()", "updated_at = case when pg_sleep(1.5)::text = 'x' then null else now() end", 1)
+taker = threading.Thread(target=lambda: answers.append(raised_by(lambda: answers.append(
+    guest.run(lambda tx: claims.claim(tx, gus))))))
+taker.start()
+time.sleep(0.5)
+query(url, f"update codecalc.jobs set status = 'needs_person' where id = '{jobs['low']}'")
+taker.join(30)
+claims._CLAIM = quick
+check("a claim beside a change below it is not a refusal: there is nothing to do", answers == [None, None], answers)
+# An owner's check counts for the ports that it ran against. The low port is replaced
+# while a check of the high one runs, and the replacement matches first.
+query(url, f"update codecalc.jobs set status = 'open', holder = null, lease_until = null, empty_claims = 0 where id = '{jobs['high']}'")
+
+
+def replace_low(answer: int) -> None:
+    query(url, f"update codecalc.jobs set status = 'open', matched_run_id = null where id = '{jobs['low']}'")
+    record_again("low", answer)
+    visible_pass("low")
+    checked("low")
+
+
+replace_low(6)
+visible_pass("high")
+begun = owner.run(lambda tx: claims.next_check(tx, ann))
+assert begun.job_id == jobs["high"], begun
+
+
+def finish_check(verdict: str, **more) -> claims.CheckResult:
+    ready = dataclasses.replace(a_run(owner, units["high"], verdict), built_on=begun.built_on, **more)
+    return owner.run(lambda tx: claims.submit_check(tx, ann, begun.job_id, begun.attempt_id, begun.code_hash, ready))
+
+
+replace_low(7)
+answer = finish_check("passed")
+check("a check that ran with a port that was replaced meanwhile does not match the caller", (answer.outcome, answer.job_status)
+      == ("judge_again", "checking") and job(url, jobs["high"])["status"] == "checking", answer)
+check("... nor does it give the job back", finish_check("failed").outcome == "judge_again"
+      and job(url, jobs["high"])["status"] == "checking")
+answer = raised_by(lambda: owner.run(lambda tx: tx.execute(
+    "update codecalc.jobs set status = 'matched', matched_run_id = (select r.id from codecalc.runs r where r.attempt_id = %s "
+    "and r.verdict = 'passed' and r.scope = 'full' limit 1) where id = %s", begun.attempt_id, jobs["high"])))
+check("... and the database refuses the match as well", isinstance(answer, NotCurrent), answer)
+answer = checked("high")
+check("a check with the present ones settles it, and what the old ones said contradicts nothing",
+      (answer.outcome, answer.job_status) == ("settled", "matched"), answer)
+check("a full run that does not say what it ran against is refused", raises(ValueError, lambda: owner.run(
+    lambda tx: claims.submit_check(tx, ann, begun.job_id, begun.attempt_id, begun.code_hash,
+                                   dataclasses.replace(a_run(owner, units["high"]), built_on=None)))))
+
+# The same for an owner that ports it and judges it in one go.
+record_again("high", 2)
+got = owner.run(lambda tx: claims.claim(tx, ann))
+ready = a_run(owner, got.unit_id)
+replace_low(8)
+answer = owner.run(lambda tx: claims.submit(tx, ann, got.job_id, got.claim_number, an_attempt(), ready))
+check("nor does an owner's own full run of a port", (answer.outcome, answer.job_status) == ("judge_again", "claimed"), answer)
+
+# Whatever the answer was, a retry hears the same one, however late it comes.
+first = (an_attempt(), dataclasses.replace(a_run(owner, got.unit_id, "failed", "visible"), source_hash="sha256:" + "0" * 64))
+
+
+def resend(what=first) -> tuple:
+    answer = owner.run(lambda tx: claims.submit(tx, ann, got.job_id, got.claim_number, *what))
+    return answer.outcome, answer.already_saved
+
+
+said = [resend(), resend()]
+end_lease(url, got.job_id)
+said.append(resend())
+check("`judge_again` stays that after the lease has ended", said == [("judge_again", False)] + 2 * [("judge_again", True)], said)
+late = (an_attempt(), a_run(owner, got.unit_id, "failed", "visible"))
+said = [resend(late)]
+query(url, f"update codecalc.jobs set lease_until = clock_timestamp() + interval '9 min' where id = '{got.job_id}'")
+said.append(resend(late))
+check("... and `claim_lost` stays that as well", said == [("claim_lost", False), ("claim_lost", True)], said)
+guest.close()
+keys.remove_guests(owner, project)
+
+
+# ---- when something below changes ------------------------------------------
+# A job is matched only while its deciding run was made with the ports that lie
+# below it now. Here with functions that call each other, where one matches before
+# what it calls, and with calls that are added and taken away.
+
+def new_world(*names: str) -> None:
+    """The names that `put`, `record_again` and the others work with, for a new project."""
+    global url, owner, project, ann, bob, guest, gus, jobs, units
+    url = new_database(pooled=POOLED)
+    owner = Database(Address.parse(url))
+    with owner.transaction() as tx:
+        project = record.create_project(tx, name="below", source_language="python", tries_per_job=50)
+        ann = record.join(tx, project, name="ann", kind="machine", languages={"node": "22"})
+        bob = record.join(tx, project, name="bob", kind="machine", languages={"node": "22"})
+        invited = keys.create_guest(tx, Address.parse(url), project, "gus", languages={"node": "22"})
+    guest, gus = Database(invited.address), invited.member_id
+    jobs, units = {}, {}
+    for name in names:
+        put(name, name)
+        record_again(name, 1)
+
+
+def calls(name: str, *called: str) -> None:
+    put(name, name, *called)
+
+
+def port(name: str, code: str) -> claims.Submission:
+    """A guest claims this one and hands in this code, which passes the visible cases."""
+    with owner.transaction() as aside:
+        aside.execute("select 1 from codecalc.jobs where id <> %s for update", jobs[name])
+        got = guest.run(lambda tx: claims.claim(tx, gus))
+    assert got and got.job_id == jobs[name], (name, got, job(url, jobs[name]))
+    attempt = dataclasses.replace(an_attempt(), code_hash=record.source_hash(code))
+    run = a_run(guest, units[name], "passed", "visible")
+    return guest.run(lambda tx: claims.submit(tx, gus, got.job_id, got.claim_number, attempt, run))
+
+
+def full(name: str, verdict: str = "passed", member: uuid.UUID | None = None) -> str:
+    """An owner's check of the latest try, with everything as it is now."""
+    made = query(url, f"select id, code_hash from codecalc.attempts where job_id = '{jobs[name]}' and try_number is not null "
+                      "order by try_number desc limit 1")[0]
+    ready = a_run(owner, units[name], verdict)
+    answer = owner.run(lambda tx: claims.submit_check(tx, member or ann, jobs[name], *made, ready))
+    return f"{answer.outcome} {answer.job_status}"
+
+
+def settle_all(most: int = 40) -> list[str]:
+    """An owner checks what is offered until nothing is, and everything passes."""
+    done = []
+    while len(done) < most and (todo := owner.run(lambda tx: claims.next_check(tx, ann))):
+        name = next(n for n, ident in jobs.items() if ident == todo.job_id)
+        full(name)
+        done.append(name)
+    return done
+
+
+def statuses() -> dict[str, str]:
+    return {name: job(url, ident)["status"] for name, ident in jobs.items()}
+
+
+def wrongly_matched() -> list[tuple]:
+    return query(url, "select u.name from codecalc.jobs j join codecalc.units u on u.id = j.unit_id "
+                      "join codecalc.runs r on r.id = j.matched_run_id where j.status = 'matched' "
+                      "and (r.built_on <> codecalc.ports_below(j.unit_id, j.language) or codecalc.waits_for(j.id) is not null)")
+
+
+for size in (2, 3):
+    ring = [f"r{i}" for i in range(size)]
+    new_world(*ring, "out", "top")
+    for i, name in enumerate(ring):
+        calls(name, ring[(i + 1) % size])
+    calls("out", "r0")
+    calls("top", "out")
+    for name in (*ring, "out", "top"):
+        port(name, f"{name} 1")
+    said = [full("r0"), full("r1", "failed")]
+    check(f"loop of {size}: one matches before what it calls", said == ["settled matched", "settled open"], said)
+    port("r1", "r1 2")
+    said = full("r1")
+    check(f"loop of {size}: ... and goes back when that matches with another port", said == "settled matched"
+          and statuses()["r0"] == "checking" and statuses()["r1"] == "matched" and not wrongly_matched(), (said, statuses()))
+    order = settle_all()
+    check(f"loop of {size}: ... and it ends, with one check of each", sorted(order) == sorted(set(order))
+          and set(statuses().values()) == {"matched"} and not wrongly_matched(), (order, statuses()))
+    # Again with everything matched, also what calls the loop from outside.
+    query(url, f"update codecalc.jobs set status = 'open', matched_run_id = null where id = '{jobs['r1']}'")
+    order = [name for name in (*ring, "out", "top") if statuses()[name] == "checking"]
+    full("r0")
+    full("out")
+    port("r1", "r1 3")
+    full("r1")
+    check(f"loop of {size}: a caller outside it goes back as well", statuses()["out"] == "checking"
+          and statuses()["top"] == "checking" and not wrongly_matched(), (order, statuses()))
+    order = settle_all()
+    check(f"loop of {size}: ... and all of it settles, with one check of each", len(order) == len(set(order))
+          and set(statuses().values()) == {"matched"} and not wrongly_matched(), (order, statuses()))
+    check(f"loop of {size}: a check that changes no port sends nobody back", full("r1", member=bob) == "too_late matched"
+          and set(statuses().values()) == {"matched"}, statuses())
+    guest.close()
+
+new_world("low", "high", "top", "other")
+calls("top", "high")
+for name in jobs:
+    port(name, f"{name} 1")
+settle_all()
+for what, called in (("added", ("low",)), ("taken away", ())):
+    assert set(statuses().values()) == {"matched"}, statuses()
+    calls("high", *called)
+    check(f"a call that is {what} sends the function and what is above it back", statuses()
+          == {"low": "matched", "high": "checking", "top": "checking", "other": "matched"} and not wrongly_matched(), statuses())
+    check(f"... the check with a call {what} settles them", settle_all() == ["high", "top"], statuses())
+calls("high")
+check("the same calls again change nothing", set(statuses().values()) == {"matched"}, statuses())
+# Whatever a trigger may miss: a failure of what the record holds now is never too late.
+query(url, "alter table codecalc.unit_dependencies disable trigger user")
+query(url, f"insert into codecalc.unit_dependencies values ('{units['high']}', '{units['other']}')")
+query(url, "alter table codecalc.unit_dependencies enable trigger user")
+said = full("high", "failed")
+check("a real mismatch takes a match away, also one that rests on other ports", said == "settled open"
+      and statuses()["high"] == "open" and statuses()["top"] == "checking", (said, statuses()))
+guest.close()
+
+# The same code again is the same port, whoever sends it.
+new_world("one")
+port("one", "X")
+said = [full("one", "failed"), port("one", "X").job_status, full("one", member=bob)]
+check("a failure is not retried away with the same code", said == ["settled open", "checking", "settled differs"], said)
+check("... only an owner's reopening starts afresh", owner.run(lambda tx: claims.reopen(tx, ann, jobs["one"])))
+said = [port("one", "X").job_status, full("one")]
+check("... and then the same code may pass", said == ["checking", "settled matched"], said)
+query(url, f"update codecalc.jobs set status = 'open', matched_run_id = null where id = '{jobs['one']}'")
+port("one", "Y")
+said = [full("one", "failed"), port("one", "Z").job_status, full("one")]
+check("other code is another port", said == ["settled open", "checking", "settled matched"], said)
+query(url, f"update codecalc.jobs set status = 'open', matched_run_id = null where id = '{jobs['one']}'")
+got = owner.run(lambda tx: claims.claim(tx, ann))
+said = []
+for verdict in ("failed", "passed"):
+    mine = dataclasses.replace(an_attempt(), code_hash=record.source_hash("W"))
+    ready = a_run(owner, units["one"], verdict)
+    said.append(owner.run(lambda tx, m=mine, r=ready: claims.submit(tx, ann, got.job_id, got.claim_number, m, r)).job_status)
+check("... also when an owner ports and judges in one go", said == ["claimed", "differs"], said)
+guest.close()
+
+# Nothing to judge a port by any more: nobody is offered the check, and somebody hears why.
+new_world("gone", "bare")
+for name in ("gone", "bare"):
+    port(name, name)
+    owner.run(lambda tx, n=name: record._delete_cases_besides(tx, units[n], []))
+    owner.run(lambda tx, n=name: record._insert_cases(tx, units[n], []))
+query(url, f"update codecalc.units set not_recordable_reason = 'reads the time' where id = '{units['gone']}'")
+check("a port that nothing can judge is not offered to an owner", owner.run(lambda tx: claims.next_check(tx, ann)) is None)
+check("... and is listed with the reason", "reads the time" in why_stuck("gone") and "no visible case" in why_stuck("bare"),
+      (why_stuck("gone"), why_stuck("bare")))
+guest.close()
+
+# All of it at once, with a loop in it: no deadlock, and nothing stays matched wrongly.
+new_world("r0", "r1", "r2", "out", "top")
+for i in range(3):
+    calls(f"r{i}", f"r{(i + 1) % 3}")
+calls("out", "r0")
+calls("top", "out")
+for name in jobs:
+    port(name, name)
+before = query(url, "select deadlocks from pg_stat_database where datname = current_database()")
+until, trouble, finished = time.monotonic() + 8, [], collections.Counter()
+
+
+def busy(what: str, step) -> None:
+    db = Database(Address.parse(url), lock_timeout_s=20)
+    draw = random.Random(what)  # noqa: S311 -- not a secret
+    while time.monotonic() < until:
+        try:
+            finished[what] += bool(step(db, draw))
+        except ProjectError as exc:
+            trouble.append((what, repr(exc)[:200]))
+    db.close()
+
+
+def checks(db: Database, draw: random.Random) -> bool:
+    todo = db.run(lambda tx: claims.next_check(tx, ann))
+    if todo:
+        ready = dataclasses.replace(a_run(db, todo.unit_id, draw.choice(("passed", "inconclusive"))),
+                                    built_on=todo.built_on)
+        db.run(lambda tx: claims.submit_check(tx, ann, todo.job_id, todo.attempt_id, todo.code_hash, ready))
+    return bool(todo)
+
+
+def ports(db: Database, draw: random.Random) -> bool:
+    got = claims.claim_next(db, bob)
+    if got:
+        mine = an_attempt()
+        run = a_run(db, got.unit_id, draw.choice(("passed", "passed", "failed")), "visible")
+        time.sleep(draw.uniform(0, 0.02))
+        db.run(lambda tx: claims.submit(tx, bob, got.job_id, got.claim_number, mine, run))
+        db.run(lambda tx: claims.release(tx, bob, got.job_id, got.claim_number))
+    return bool(got)
+
+
+def edits(db: Database, draw: random.Random) -> bool:
+    name, called = draw.choice((("top", ["out"]), ("top", ["out", "r1"]), ("out", ["r0"]), ("out", ["r0", "r2"])))
+    db.run(lambda tx: record.put_unit(
+        tx, project, name=name, params=["int"], returns="int", float_rule=FloatRule(), file_path="a.py", git_commit="a" * 40,
+        source_hash=record.source_hash(name), depends_on=[units[c] for c in called]))
+    time.sleep(draw.uniform(0, 0.4))
+    return True
+
+
+crew = [threading.Thread(target=busy, args=(f"{kind.__name__} {n}", kind)) for kind, many_of in ((checks, 3), (ports, 3), (edits, 1))
+        for n in range(many_of)]
+for t in crew:
+    t.start()
+for t in crew:
+    t.join(60)
+time.sleep(1.2)     # the server's counters come late
+after = query(url, "select deadlocks from pg_stat_database where datname = current_database()")
+check("checks, ports and edits at the same moment: nobody is refused, and nobody waits for each other", not trouble
+      and before == after, (trouble[:4], before, after))
+did = collections.Counter()
+for who, times in finished.items():
+    did[who.split()[0]] += times
+check("... they did work", min(did[kind] for kind in ("checks", "ports", "edits")) >= 3, did)
+query(url, "update codecalc.jobs set status = 'open', tries_used = 0, empty_claims = 0, needs_person_reason = null "
+           "where status = 'needs_person'")
+order = []
+while (got := claims.claim_next(owner, bob)) is not None:
+    send(owner, bob, got, "passed", "visible")
+    order += settle_all()
+order += settle_all()
+check("... and afterwards all of it settles, with no job matched on ports that are gone", set(statuses().values()) == {"matched"}
+      and not wrongly_matched() and len(order) < 40, (order, statuses(), wrongly_matched()))
+guest.close()
 
 
 # ---- clocks that are wrong -------------------------------------------------

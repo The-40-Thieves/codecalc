@@ -25,7 +25,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from codecalc import executor
+from _project_db import stop_after
+
+from codecalc import executor, registry
 from codecalc import function_check as fc
 from codecalc.function_check import FunctionSpec
 from codecalc.project import record as rows
@@ -35,6 +37,7 @@ from codecalc.values import ErrorValue, FloatRule, decode, encode
 
 FAILS = []
 COUNT = [0]
+stop_after()
 sys.stdout.reconfigure(errors="backslashreplace")
 
 
@@ -76,9 +79,13 @@ def shown(plan, origin="real"):
 
 
 def installed(language):
+    """Only a language that is not there is left out. One that is there and does
+    not work is a failure."""
+    if not registry.which({"rust": "rustc"}.get(language, language)):
+        print(f"SKIP {language}: not installed")
+        return False
     raw = fc.verify_function(*[FunctionSpec(language, CONSTANT[language], "f", ("int",), "int")] * 2, [[1]], timeout=120)
-    if not raw["passed"]:
-        print(f"SKIP {language}: {raw['reason']}")
+    check(f"{language} is installed, and works here", raw["passed"], raw["reason"])
     return raw["passed"]
 
 
@@ -245,6 +252,52 @@ every = frozenset(rec._shown_key(UNIT, text) for text in inputs)
 again = rec.record(unit("def f(a):\n    return a * 2"), given, held_back=0.9, saved=SavedSplit(UNIT, every, ()))
 check("an input that was visible is never held back", all(c.made for c in again.cases if c.held_back)
       and any("fewer than asked" in w for w in again.warnings) is (sum(c.held_back for c in again.cases) < 18), again.cases)  # fmt: skip
+# An input that was held back once stays that, whatever share is asked for now.
+DOUBLE = unit("def f(a):\n    return a * 2")
+
+
+def visible_in(plan):
+    return {c.input for c in plan.cases if not c.held_back and c.origin != "trap"}
+
+
+promised = {c.input for c in held if not c.made}
+for share in (0, 0.2):
+    again = rec.record(DOUBLE, given, held_back=share, saved=SavedSplit(UNIT, seen, hidden))
+    check(f"what was held back stays so with a share of {share}", promised and not promised & visible_in(again), visible_in(again))
+earlier = SavedSplit(UNIT, frozenset(), (), frozenset(rec._shown_key(UNIT, text) for text in promised))
+again = rec.record(DOUBLE, given, held_back=0, saved=earlier)
+check("... also when it is not among the cases any more", not promised & visible_in(again), visible_in(again))
+both = SavedSplit(UNIT, earlier.held, (), earlier.held)
+check("... unless it was visible as well", promised <= visible_in(rec.record(DOUBLE, given, held_back=0, saved=both)))
+only = [Input(decode(text), "real") for text in sorted(promised)]
+check("a plan of nothing else is refused, and says what is missing", raises(
+    rec.PlanRefused, lambda: rec.record(DOUBLE, only, held_back=0, saved=earlier), "show_held_back"))
+told = rec.record(DOUBLE, only, held_back=0, saved=earlier, show_held_back=True)
+check("... or made when the owner says so, with a warning", visible_in(told) == promised
+      and any("held back before" in w for w in told.warnings), (told.cases, told.warnings))
+check("... and what is confirmed names each of them, but not to an agent",
+      set(told.preview()["sent"]["shown_after_held_back"]) == promised
+      and "held" not in json.dumps(told.agent_view()), told.preview()["sent"])
+check("a plan that shows none says so", again.preview()["sent"]["shown_after_held_back"] == [])
+unknown = rec.record(DOUBLE, only, held_back=0, show_held_back=True)
+check("a plan that was not told what was held back names nothing, so saving it cannot show any",
+      unknown.preview()["sent"]["shown_after_held_back"] == [] and not any("held back before" in w for w in unknown.warnings))
+seen_ids = [c.id for c in split.cases if not c.held_back and c.origin != "trap"]
+check("dropping the last visible case does not show a held-back one", raises(
+    rec.PlanRefused, lambda: drop_cases(split, seen_ids), "show_held_back"))
+told = drop_cases(split, seen_ids, show_held_back=True)
+check("... unless the owner says so, and then only one", len(visible_in(told)) == 1
+      and any("held back before" in w for w in told.warnings)
+      and set(told.preview()["sent"]["shown_after_held_back"]) == visible_in(told), told.warnings)
+later = drop_cases(told, [c.id for c in told.cases if c.held_back][:1])
+check("... and what the owner agreed to stays agreed when the plan is edited again", visible_in(later) == visible_in(told), later.cases)
+rest = [c.id for c in told.cases if not c.held_back and c.origin != "trap"]
+check("... and nothing more than that", raises(rec.PlanRefused, lambda: drop_cases(told, rest), "show_held_back"))
+alike = record(DOUBLE, real([1], [2], [3]))
+alike = dataclasses.replace(alike, cases=tuple(dataclasses.replace(c, held_back=c.id == 1) for c in alike.cases if c.origin != "trap"))
+met = mask_field(alike, (0,), 1, ids=[2])
+check("a visible case that is masked into a held-back one goes, not the other way round",
+      {c.id: c.held_back for c in met.cases if c.origin != "trap"} == {1: True, 3: False}, met.cases)  # fmt: skip
 raised_hash = raises(ValueError, lambda: record(dataclasses.replace(unit(SPEC.code), source_hash="sha256:" + "a" * 64), real([1])), "source_hash")
 check("a source hash of other code is refused", raised_hash)
 
@@ -366,6 +419,26 @@ check("inputs come out of a test file without running it",
       [i.args for i in found.inputs] == [[1.0, "x"], [2.0, "y"], [4.0, "p"], [5.0, "p"], [4.0, "q"], [5.0, "q"]]
       or sorted(map(repr, (i.args for i in found.inputs)))
       == sorted(map(repr, [[1.0, "x"], [2.0, "y"], [4.0, "p"], [5.0, "p"], [4.0, "q"], [5.0, "q"]])), found.inputs)  # fmt: skip
+ONE = """import pytest
+@pytest.mark.parametrize("x,", [(1,), (2,)])
+def test_a(x): f(x)
+@pytest.mark.parametrize(["x"], [(3,), pytest.param(4)])
+def test_b(x): f(x)
+@pytest.mark.parametrize(("x",), [[5]])
+def test_c(x): f(x)
+@pytest.mark.parametrize("x", [6, 7])
+def test_d(x): f(x)
+"""
+one = FunctionSpec("python3", "def f(a):\n    return a", "f", ("int",), "int")
+apart = rec.inputs_from_tests(ONE, one)
+check("one name in a list, or with a comma, takes the row apart",
+      ([i.args for i in apart.inputs], apart.skipped) == ([[n] for n in range(1, 8)], []), apart)
+LISTS = """import pytest
+@pytest.mark.parametrize("x", [(1,), (2, 3)])
+def test_a(x): f(x)
+"""
+apart = rec.inputs_from_tests(LISTS, dataclasses.replace(one, params=("list[int]",)))
+check("... and one name alone takes it whole", [i.args for i in apart.inputs] == [[[1]], [[2, 3]]], apart)
 check("...as real ones, of the declared types", all(i.origin == "real" and type(i.args[0]) is float for i in found.inputs))
 check("...and what could not be read is listed", [line for line, _ in found.skipped] == [7, 9, 10, 14], found.skipped)
 check("...only for Python", raises(ValueError, lambda: rec.inputs_from_tests("", unit("", language="go").spec), "pass them"))
@@ -423,8 +496,8 @@ check("a replacement of one's own", true_to_original(fixed, mail) and fixed.unex
 visible = {c.input for c in after.cases if not c.held_back and c.origin != "trap"}
 check("no held-back case equals a visible one", not visible & {c.input for c in after.cases if c.held_back})
 
-same = mask_field(mask_field(before, (0, "email"), "z"), (0, "id"), "1")
-check("cases that become the same are one, and it is the visible one",
+same = mask_field(mask_field(before, (0, "email"), "z"), (0, "id"), "1", show_held_back=True)
+check("cases that become the same are one, and a visible one",
       len(shown(same)) == 1 and not any(c.held_back for c in same.cases)
       and sum("same as another" in i.reason for i in same.left_out) == 6, same)  # fmt: skip
 
@@ -647,7 +720,7 @@ def on_postgres(url, db, query):
     check("saving it again changes nothing", put(plan) == rec.Saved(saved.unit_id, 0, 0))
     with db.transaction() as tx:
         job = rows.add_job(tx, saved.unit_id, "node")
-        with contextlib.suppress(rec.ExistingCases):
+        with contextlib.suppress(rec.ExistingCases, rec.HeldBackBefore):
             save(tx, confirm(after_rule, after_rule.digest))
     check("a refused save leaves nothing behind, even when the caller goes on",
           query(url, "select float_rule from codecalc.units") == [({"ulps": 2},)] and job, "")  # fmt: skip
@@ -662,6 +735,40 @@ def on_postgres(url, db, query):
     put(drop_cases(plan, [c.id for c in plan.cases if c.origin != "trap" and not c.held_back][:1]), replace_existing=True)
     check("...even after the visible case was deleted", raises(rec.AlreadyShown, lambda: put(swapped, replace_existing=True)))
     put(plan, replace_existing=True)
+    # The other way round: held back once, and now visible in a plan that does not know it.
+    hidden_one = [Input(decode(next(c.input for c in plan.cases if c.held_back and not c.made)), "real")]
+    blind = record(mine, hidden_one, float_rule=FloatRule(2))
+    check("showing what was held back is refused", raises(
+        rec.HeldBackBefore, lambda: put(blind, replace_existing=True), "show_held_back"))
+    none_held = dataclasses.replace(plan, _settings=dataclasses.replace(plan._settings, held_back=0))
+    put(drop_cases(none_held, [c.id for c in plan.cases if c.held_back]), replace_existing=True)
+    check("...even after the held-back case was deleted", raises(rec.HeldBackBefore, lambda: put(blind, replace_existing=True)))
+    with db.transaction() as tx:
+        split = saved_split(tx, mine)
+    check("...and the next plan knows it", not split.hidden and raises(
+        rec.PlanRefused, lambda: record(mine, hidden_one, float_rule=FloatRule(2), saved=split), "show_held_back"))
+    blanket = record(mine, hidden_one, float_rule=FloatRule(2), show_held_back=True)
+    check("...the flag does not help a plan that does not know what it shows", raises(
+        rec.HeldBackBefore, lambda: put(blanket, replace_existing=True), "saved_split"))
+    another = dict(hidden_one[0].args[0], id="late")
+    told = record(mine, [*hidden_one, Input([another, "hi"], "real")], float_rule=FloatRule(2), saved=split, show_held_back=True)
+    key = rec._shown_key(saved.unit_id, encode([another, "hi"]))
+    query(url, f"insert into codecalc.held_inputs (unit_id, hash) select id, '{key}' from codecalc.units returning 1")  # noqa: S608
+    check("...nor for an input that was held back after the plan was made", raises(
+        rec.HeldBackBefore, lambda: put(told, replace_existing=True), "1 visible"))
+    query(url, f"delete from codecalc.held_inputs where hash = '{key}' returning 1")  # noqa: S608
+    told = record(mine, hidden_one, float_rule=FloatRule(2), saved=split, show_held_back=True)
+    put(told, replace_existing=True)
+    with db.transaction() as tx:
+        split = saved_split(tx, mine)
+    check("...unless the owner says so, and from then on it was visible", split.was_shown(encode(hidden_one[0].args))
+          and not split.was_held(encode(hidden_one[0].args)))
+    file = "src/three.py"
+    fresh = record(dataclasses.replace(mine, file_path=file), people, float_rule=FloatRule(2), held_back=0.3)
+    mine, plan = dataclasses.replace(mine, file_path=file), fresh
+    query(url, "delete from codecalc.units returning 1")
+    put(plan)
+    stored = query(url, "select input, expected, origin, false from codecalc.cases union all select input, expected, origin, origin <> 'trap' from codecalc.hidden_cases")
     masked = mask_field(plan, (0, "email"))
     check("other cases are kept unless told", raises(rec.ExistingCases, lambda: put(masked)))
     check("...untouched", sorted(query(url, "select input, expected, origin, false from codecalc.cases union all select input, expected, origin, origin <> 'trap' from codecalc.hidden_cases")) == sorted(stored))
@@ -679,7 +786,7 @@ def on_postgres(url, db, query):
     first_in, outcomes = threading.Barrier(2), []
 
     def machine(plan):
-        first_in.wait()
+        first_in.wait(60)
         try:
             outcomes.append(db.run(lambda tx: save(tx, confirm(plan, plan.digest))).added)
         except rec.ExistingCases:
@@ -689,7 +796,7 @@ def on_postgres(url, db, query):
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(60)
     held = query(url, "select (select count(*) from codecalc.cases c where c.unit_id = u.id) + (select count(*) from "
                  "codecalc.hidden_cases c where c.unit_id = u.id) from codecalc.units u where u.file_path = 'src/two.py'")
     check("two first saves at once: one is told, and the sets do not mix",
