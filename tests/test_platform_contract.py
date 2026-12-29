@@ -1070,15 +1070,20 @@ else:
             try:
                 _case = translation.verify_translation(
                     "python3", "print(42)", "lua", "print(42)", [""])["cases"][0]
-                _slow = translation.verify_translation(
-                    "python3", "import time; time.sleep(5)", "python3",
-                    "import sys; sys.exit('runtime unavailable')", [""], timeout=1)["cases"][0]
             finally:
-                executor._rust = _saved_rust
                 if _SAVED_RUNTIME_PATH is None:
                     os.environ.pop("CODECALC_RUNTIME_PATH", None)
                 else:
                     os.environ["CODECALC_RUNTIME_PATH"] = _SAVED_RUNTIME_PATH
+            # With the normal runtime path: on Windows the scratch folder has a
+            # python.exe without its DLL, which ends at once and never times out.
+            # 5 s, so that a slow start does not time out the side that fails.
+            try:
+                _slow = translation.verify_translation(
+                    "python3", "import time; time.sleep(60)", "python3",
+                    "import sys; sys.exit('runtime unavailable')", [""], timeout=5)["cases"][0]
+            finally:
+                executor._rust = _saved_rust
             _tgt = _case["target"]
             check(f"{_backend_name}: a verify_translation side with no runtime is runtime_unavailable",
                   _tgt.get("code") == errors.RUNTIME_UNAVAILABLE and bool(_tgt.get("error"))
@@ -1088,7 +1093,8 @@ else:
             check(f"{_backend_name}: a side that timed out is classified timeout",
                   _slow["source"].get("code") == errors.TIMEOUT, f"-> {_slow['source']}")
             check(f"{_backend_name}: a side whose program failed carries no code",
-                  _slow["target"]["ok"] is False and "code" not in _slow["target"],
+                  _slow["target"]["ok"] is False and "code" not in _slow["target"]
+                  and _slow["target"]["stderr"].strip() == "runtime unavailable",  # it really ran
                   f"-> {_slow['target']}")
     finally:
         shutil.rmtree(_ROW_SCRATCH, ignore_errors=True)
