@@ -495,6 +495,23 @@ def _best_plausible(fit: dict) -> dict | None:
     return next(iter(_plausible_scores(fit)), fit.get("best_score"))
 
 
+#: Two sizes closer than this say too little about growth to judge a stretch by.
+MIN_STRETCH = 1.25
+
+
+def _least_growth(in_order: list[tuple[int, float]], start: int) -> float:
+    """The slowest growth per doubling over any stretch from size `start` on.
+
+    A stretch need not be an exact doubling: 8 to 12 at the same time is growth
+    of 1.0 and rules an exponential out as surely as 8 to 16 would. A real
+    exponential only gets steeper, so it passes wherever its doublings do.
+    """
+    later = [(n, t) for n, t in in_order if n >= start]
+    return min(((tb / ta) ** (1 / math.log2(nb / na))
+                for i, (na, ta) in enumerate(later) for nb, tb in later[i + 1:]
+                if nb >= MIN_STRETCH * na and ta > 0), default=math.inf)
+
+
 def _ratios_describe_data(label: str, ratios: list[float], fit: dict,
                           raw_ratios: list[float], resolved: list[bool]) -> bool:
     """Does the class from the ratio median hold up against the measurements?
@@ -516,7 +533,8 @@ def _ratios_describe_data(label: str, ratios: list[float], fit: dict,
 
 
 def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
-                     resolved: list[bool] | None = None) -> tuple[str, str]:
+                     resolved: list[bool] | None = None,
+                     growth: tuple[float, float] = (math.inf, math.inf)) -> tuple[str, str]:
     """Pick the growth-class estimate and say which estimator actually produced it.
 
     This is the exact decision GH #327 found broken: the old
@@ -559,11 +577,16 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
     size's work was at least as long as the start-up time; without it every pair
     counts as resolved. A ratio median that the measurements contradict is
     refused (`_ratios_describe_data`), and then only a close curve fit is used.
+
+    `growth` is the slowest growth per doubling (`_least_growth`) from the first
+    pair on, and from the end of the last pair on. An exponential has to keep
+    growing at sizes that are nobody's double, too.
     """
     if (len(ratios) >= MIN_STRONG_EXPONENTIAL_RATIOS
             and len(raw_ratios) == len(ratios)
             and all(r >= STRONG_EXPONENTIAL_RATIO for r in ratios)
-            and all(r >= STRONG_EXPONENTIAL_RATIO for r in raw_ratios)):
+            and all(r >= STRONG_EXPONENTIAL_RATIO for r in raw_ratios)
+            and growth[0] >= STRONG_EXPONENTIAL_RATIO):
         return "O(c^n) (exponential or worse)", "ratio-median"
 
     refused = None
@@ -571,7 +594,8 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
         resolved = [True] * len(ratios)
     if len(ratios) >= MIN_ROBUST_RATIOS:
         label = _classify_by_ratio(ratios)
-        if _ratios_describe_data(label, ratios, fit, raw_ratios, resolved):
+        goes_on = label in _CLASSES or _classify_by_ratio([growth[1]]) == label
+        if goes_on and _ratios_describe_data(label, ratios, fit, raw_ratios, resolved):
             return label, "ratio-median"
         refused = label
     best = _best_plausible(fit)
@@ -848,13 +872,18 @@ def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000
     for n, raw in zip(sizes_n, times):
         best_at[n] = min(raw, best_at.get(n, raw))
     in_order = sorted(best_at.items())
+    first_start = last_end = None
     for (na, tra), (nb, trb) in itertools.pairwise(in_order):
         ta, tb = tra - baseline, trb - baseline
         if nb == 2 * na and ta > 3.0:  # ignore ratios from sub-noise baselines
             ratios.append(round(tb / ta, 2))
             raw_ratios.append(round(trb / tra, 2))
             resolved.append(ta >= baseline)
-    estimate, estimate_basis = _decide_estimate(ratios, fit, raw_ratios, resolved)
+            first_start = na if first_start is None else first_start
+            last_end = nb
+    growth = ((_least_growth(in_order, first_start), _least_growth(in_order, last_end))
+              if ratios else (math.inf, math.inf))
+    estimate, estimate_basis = _decide_estimate(ratios, fit, raw_ratios, resolved, growth)
 
     return {
         "ok": True,
