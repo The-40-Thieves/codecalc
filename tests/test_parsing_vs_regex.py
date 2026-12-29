@@ -320,13 +320,13 @@ _SHAPES = (
     ("two for clauses, filter between", "python3",
      "r = {\n    x + y\n    for x in a\n    if x\n    for y in b\n}\n", 2, 2, _BOTH),
     ("two comprehensions over lines", "python3",
-     "f(\n    [x for x in a],\n    [y for y in b],\n)\n", 2, 1, _TS),
+     "f(\n    [x for x in a],\n    [y for y in b],\n)\n", 2, 1, _BOTH),
     ("comprehension in the body", "python3",
      "r = [[y for y in row] for row in m]\n", 2, 2, _BOTH),
     ("comprehension as the iterable", "python3",
-     "r = [x for x in [y for y in a]]\n", 2, 1, _TS),
+     "r = [x for x in [y for y in a]]\n", 2, 1, _BOTH),
     ("comprehension in the filter", "python3",
-     "r = [x for x in a if x in [y for y in b]]\n", 2, 2, _TS),
+     "r = [x for x in a if x in [y for y in b]]\n", 2, 2, _BOTH),
     ("comprehension inside a for", "python3",
      "for i in a:\n    r = [x for x in b]\n", 2, 2, _BOTH),
     ("ruby for", "ruby", "for i in a\n  puts i\nend\n", 1, 1, _BOTH),
@@ -432,6 +432,94 @@ for _lbl, _src, _lang, _want in (
 ):
     check(f"fallback: {_lbl}", complexity._count_loops(_src, _lang) == _want,
           f"-> {complexity._count_loops(_src, _lang)}")
+# ── 19. Bash and Python without a grammar: a scanner, not patterns (THE-2221) ─
+# What a `#`, a quote or a `for` means there depends on everything still open.
+# (label, source, answer, the parser's answer or None where the parser is wrong)
+for _lbl, _src, _want, _ts in (
+    ("a loop in an expansion, and one after it",
+     "out=${msg#$(for i in a b; do :; done)}; for j in a b; do :; done", (2, 1), None),
+    ("# inside a word", "echo word#while", (0, 0), (0, 0)),
+    ("a quoted ${, then # after a bracket", "echo '${'; (cd x)# while", (0, 0), (0, 0)),
+    ("# after $( ) is no comment", "echo $(x)#a; for i in a; do :; done", (1, 1), (1, 1)),
+    ("loop words as arguments", "echo wait for it, while done", (0, 0), (0, 0)),
+    ("two loops on one line", "for i in a; do :; done; while x; do :; done", (2, 1), (2, 1)),
+    ("nested on one line", "for i in a; do for j in b; do :; done done", (2, 2), (2, 2)),
+    ("a loop in a condition", "while $(for i in a; do x; done); do y; done", (2, 2), (2, 2)),
+    ("loops with braces", "for ((i=0;i<3;i++)) { a; }; for ((;;)) { b; }", (2, 1), (2, 1)),
+    ("quotes nested in a string", 'echo "$(echo "a # b")"; for i in a; do :; done', (1, 1), (1, 1)),
+    ("a loop in a string, as the parser", 'x="$(for i in a; do :; done)"', (0, 0), (0, 0)),
+    ("a quoted quote in an expansion", "x=\"${a//'\"'/b}\"; for i in a; do :; done", (1, 1), (1, 1)),
+    ("an apostrophe in a default", "x=\"${a:-it's}\"; for i in a; do :; done", (1, 1), None),
+    ("a string over lines", "echo 'a\nfor b\nwhile'\n", (0, 0), (0, 0)),
+    ("a here-document", "cat <<EOF\nfor it's $(for i in a; do :; done)\nEOF\nuntil x; do :; done",
+     (2, 1), (2, 1)),
+    ("a quoted here-document", "cat <<'EOF'\nwhile $( \" ` for\nEOF\nfor i in a; do :; done",
+     (1, 1), (1, 1)),
+    ("two here-documents", "cat <<'A' <<-B\nfor\nA\n\twhile\n\tB\nfor i in a; do :; done", (1, 1), None),
+    ("a here-document that starts after $( )", "cat <<E $(x\ny)\nit's\nE\nfor i in a; do :; done",
+     (1, 1), None),
+    ("a here-document that never ends", "cat <<E\nfor i in a; do :; done", (1, 1), None),
+    ("a shift is no here-document", "x=$((1<<2))\nfor i in a; do :; done\n2", (1, 1), (1, 1)),
+    ("words of an array", "a=(\nfor\nwhile\n)", (0, 0), (0, 0)),
+    ("case patterns", "for i in a; do case $1 in\n done) x;;\n for) y;; esac; done; while x; do :; done",
+     (2, 1), (2, 1)),
+    ("a substitution as the word of a case",
+     "case <(a; while x; do :; done) in (a) for i in a; do :; done;; esac", (2, 1), (2, 1)),
+    ("backticks", "a=`for i in a; do echo '#'; done`; select x in a; do :; done", (2, 1), (2, 1)),
+    ("commands in $((", "x=$((cd a; for i in b; do :; done); y); while x; do :; done", (2, 1), None),
+    ("a comment and a loop after a subshell in $((",
+     "x=$((cd a; b)# while\n:\nfor i in b; do :; done); while x; do :; done", (2, 1), None),
+    ("two subshells opened as ((", "((cd a; for i in b; do :; done)\n:)\nwhile x; do :; done", (2, 1), None),
+    ("a function in a loop", "for i in a; do function f { while y; do :; done; }; done", (2, 2), (2, 2)),
+    ("CRLF", "for i in a\r\ndo\r\n  :\r\ndone\r\nwhile x; do :; done\r\n", (2, 1), None),
+):
+    _r = _regex_only(_src, "bash")
+    check(f"THE-2221 bash: {_lbl}", (_r["loops"], _r["max_nesting"]) == _want,
+          f"-> {_r['loops'], _r['max_nesting']}")
+    if _ts:
+        _f = parsing.analyse(_src, "bash")
+        check(f"THE-2221 bash: {_lbl} [tree-sitter]", (_f.loops, _f.max_loop_depth) == _ts,
+              f"-> {_f.loops, _f.max_loop_depth}")
+for _lbl, _src, _want in (
+    ("later clauses after a bracket",
+     "r = {x: y for x in xs for y in (\n    ys\n) for z in zs\nfor w in ws}", (4, 4)),
+    ("a third clause", "r = [x\n  for x in (\n    xs\n  )\n  for y in ys\n  for z in zs]", (3, 3)),
+    ("two comprehensions on one line", "f([x for x in a], [y for y in b])", (2, 1)),
+    ("a comprehension as an iterable", "for i in [x for x in a]:\n    pass", (2, 2)),
+    ("a loop in the else of a loop",
+     "for i in a:\n    pass\nelse:\n    while b:\n        pass\nwhile c:\n    pass", (3, 2)),
+    ("loop words that are names", "loop = repeat(until, xs.map(f))", (0, 0)),
+    ("strings", "x = 'for'\ny = \"\"\"\nwhile \\\"\"\" for\n\"\"\"\nz = f'{x} for y in z'", (0, 0)),
+    ("siblings after a nested pair",
+     "for i in a:\n    while b:\n        pass\nasync def f():\n    async for c in d:\n        pass", (3, 2)),
+):
+    _f = parsing.analyse(_src, "python3")
+    # The last line makes the same source one that `ast` refuses.
+    for _how, _s in (("parses", _src), ("does not parse", _src + "\nx = = 1\n")):
+        _r = _regex_only(_s, "python3")
+        check(f"THE-2221 python: {_lbl} [{_how}]",
+              (_r["loops"], _r["max_nesting"]) == _want == (_f.loops, _f.max_loop_depth),
+              f"-> {_r['loops'], _r['max_nesting']}, parser {_f.loops, _f.max_loop_depth}")
+_src = "x = f(\ndef g():\n    for i in a:\n        pass\n    for j in a:\n        pass\n"
+check("THE-2221 python: a bracket left open ends at the next statement",
+      complexity._count_loops(_src, "python") == (2, 1), f"-> {complexity._count_loops(_src, 'python')}")
+_slow, _raised = (0.0, "", ""), []
+for _unit in ("$(", "${", "$((", "(", "`", '"', "'", '"$(', '"${x#', "${a[", "<<A ", "<<A\n", "$(<<A\n",
+              "case x in a) ", "for x in ", "while ", "} ", "a=(", "\\", "#", "[", '"""\\"', "'''a'",
+              "[x for x in ", "(\nfor ", "f'{", "1+", "a.", "not ", "\0", "\ud800", "\n"):
+    for _lang in ("bash", "python"):
+        for _tail in ("", ")", "A\n"):
+            _half = _fill(_unit)[:_LIMIT // 2]
+            _src = _half + (_tail * (_LIMIT // 2 // len(_tail)) if _tail else _half)
+            _started = time.perf_counter()
+            try:
+                complexity._count_loops(_src, _lang)
+            except Exception as exc:
+                _raised.append((_lang, _unit, _tail, type(exc).__name__))
+            _slow = max(_slow, (time.perf_counter() - _started, _lang, _unit + _tail))
+check("THE-2221 hostile sources at the size limit: nothing raises", not _raised, f"-> {_raised[:5]}")
+check("THE-2221 ...and none takes long", _slow[0] < 3.0, f"-> {_slow}")
+
 check("a name at the end of a body and a bracket below it are no recursive call",
       complexity._detect_recursion("def f():\n    return f\n(1)\n") == (False, "")
       and complexity._detect_recursion("def f():\n    return f\\\n    (1)\n")[0] is False

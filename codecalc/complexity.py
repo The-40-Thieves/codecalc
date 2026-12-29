@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_left, bisect_right
 
-from . import errors, parsing
+from . import errors, loopscan, parsing
 
 #: The most the regex analyser reads. Its time grows with the length of the
 #: source, and this keeps the slowest shapes well inside the tool's deadline.
@@ -85,8 +85,6 @@ _DASH_COMMENTS = ("lua", "haskell", "sql")
 _SLASH_COMMENTS = ("c", "cpp", "csharp", "gleam", "go", "java", "javascript", "kotlin",
                    "php", "rust", "swift", "typescript", "zig", None)
 _HASKELL_BLOCK_RE = re.compile(r"\{-|-\}")
-_BASH_EXPANSION_RE = re.compile(r"\$\{[^{}\n]*\}")
-_CLAUSE_RE = re.compile(r"\s*(?:async\s+)?for\b")
 _LUA_LONG_RE = re.compile(r"(?:--)?\[(=*)\[")
 
 
@@ -101,9 +99,6 @@ def _strip_strings_and_comments(code: str, grammar: str | None = None) -> str:
         if grammar == "lua" and code[i] in "-[" and (m := _LUA_LONG_RE.match(code, i)):
             blk, i = _scan_block_comment(code, i, f"]{m.group(1)}]")
             out.append(blk)
-        elif grammar == "bash" and code[i] == "$" and (m := _BASH_EXPANSION_RE.match(code, i)):
-            out.append(" " * len(m.group()))  # text to replace, or `#`, is no code
-            i = m.end()
         elif grammar == "haskell" and code.startswith("{-", i):
             depth = 0
             for m in _HASKELL_BLOCK_RE.finditer(code, i):  # these comments nest
@@ -164,42 +159,14 @@ def _collapse_iterator_chains(text: str) -> str:
     return "".join(out)
 
 
-def _join_clause_lines(cleaned: str) -> str:
-    """Join a `for`/`if` line inside brackets to the line its clauses began on.
-
-    Python only: the scan below reads nesting from indentation, and the clauses of
-    one comprehension are written at the same indent, so they read as siblings.
-    """
-    out: list[list[str]] = []
-    homes = [0]  # per open bracket: the line in `out` that its text belongs to
-    for line in cleaned.split("\n"):
-        text = line.lstrip()
-        if len(homes) > 1 and not text:
-            continue  # blank, or only a comment: the clauses around it still nest
-        if len(homes) > 1 and text.startswith(("for ", "async for ", "if ")):
-            row = homes[-1]
-            out[row].append(text)
-        else:
-            row = len(out)
-            out.append([line])
-            if text[:1] not in (")", "]", "}"):  # those end what began further up
-                homes[-1] = row
-        for i, ch in enumerate(text):
-            if ch in "([{":
-                homes.append(row)
-            elif ch in ")]}" and len(homes) > 1:
-                homes.pop()
-                if _CLAUSE_RE.match(text, i + 1):
-                    homes[-1] = row  # the first clause starts here, not further up
-    return "\n".join(" ".join(parts) for parts in out)
-
-
 def _count_loops(code: str, grammar: str | None = None) -> tuple[int, int]:
     """Return (loop_count, max_nesting_depth) via brace- and indentation-aware scan."""
-    cleaned = _strip_strings_and_comments(code, grammar)
+    if grammar == "bash":
+        return loopscan.bash_loops(code)
     if grammar in ("python", "mojo"):
-        cleaned = _join_clause_lines(cleaned)
-    elif grammar == "lua":
+        return loopscan.python_loops(code)
+    cleaned = _strip_strings_and_comments(code, grammar)
+    if grammar == "lua":
         # `until` closes a `repeat`, which is already counted.
         cleaned = re.sub(r"\buntil\b", "", cleaned)
     stack: list[tuple[int, int]] = []  # (indent, brace_depth)
@@ -355,6 +322,8 @@ def _find_recursion_cycle(graph: dict[str, dict[str, None]]) -> str:
 
 def _detect_recursion(code: str, grammar: str | None = None) -> tuple[bool, str]:
     """Detect direct or mutual recursion across declarations, lambdas, and arrows."""
+    if grammar == "bash":
+        return False, ""  # a shell call has no brackets, so `f(` is never one
     hit = _find_recursion_cycle(_call_graph(_strip_strings_and_comments(code, grammar)))
     return (True, hit) if hit else (False, "")
 

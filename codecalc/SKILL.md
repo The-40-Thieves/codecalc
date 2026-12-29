@@ -101,5 +101,5 @@ a result's shape is exactly as unreliable as confidence about arithmetic.
   module's generator at import.
 - `analyze_complexity` reads structure. It cannot see work hidden inside a
   library call, and it does not evaluate loop bounds: `range(10)` reports O(n).
-  Its `regex-fallback` can count two sibling comprehensions on one line as
-  nested.
+  Outside Python and Bash, its `regex-fallback` can count two sibling loops on
+  one line as nested.
