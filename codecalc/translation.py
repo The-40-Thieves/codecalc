@@ -172,7 +172,13 @@ def _limited(run: dict) -> bool:
             or code in (-9, -24, -25)  # SIGKILL, SIGXCPU, SIGXFSZ
             or text.rstrip().endswith("signal: killed")  # `go run`, of the program
             or (code == 1 and _NO_MEMORY_EXIT.search(text) is not None)
-            or (code is not None and code < 0 and _NO_MEMORY_SIGNAL.search(text) is not None))
+            or (_aborted(code) and _NO_MEMORY_SIGNAL.search(text) is not None))
+
+
+def _aborted(code: int | None) -> bool:
+    """Did a program abort? A signal is below 0, or 134 where a shell or Node says
+    it. Windows has a status from 0x80000000, or 3 from the C library's `abort`."""
+    return code is not None and (code < 0 or code in (3, 134) or code >= 0x80000000)
 
 
 def _printed_all(run: dict) -> bool:
@@ -263,7 +269,8 @@ def classify_case(a: dict, b: dict) -> tuple[str, str]:
     # Only the first part of a cut output exists, so agreement on it says
     # nothing about the rest. A difference inside what both kept is certain.
     if a.get("output_truncated") or b.get("output_truncated"):
-        if a_ok == b_ok and _kept_parts_differ(a, b):
+        # what a limit ended was looked at above: its stdout can be a start only
+        if ((a_ok and b_ok) or not (a_ok or b_ok or _limited(a) or _limited(b))) and _kept_parts_differ(a, b):
             return "mismatch", (f"both {'ran' if a_ok else 'programs failed'}; "
                                 "stdout differs in the part that was kept")
         if a_ok == b_ok:
@@ -835,7 +842,7 @@ def _verify(source: str, source_code: str, target: str, target_code: str,
     canary = None if canary_code is None else {
         "caught": None, "input": None,
         "detail": "it was never compared: no input gave a result to compare"}
-    try_canary = canary_code is not None
+    try_canary, tried = canary_code is not None, 0  # and on how many inputs it was
     started = time.monotonic()
     for position, stdin in enumerate([*given, *(extra or [])]):
         generated = position >= len(given)
@@ -926,11 +933,17 @@ def _verify(source: str, source_code: str, target: str, target_code: str,
             agree = nothing or difference is not None
             unfinished += _port_alone(*last) or not (generated or agree)
         cut = cut and not generated
-        if try_canary and _ran(a):
+        if try_canary and _ran(a) and tried and time.monotonic() - started >= _GENERATED_SECONDS:
+            # one that hangs takes the whole time limit on every input
+            try_canary = False
+            if canary["caught"] is False:
+                canary.update(caught=None, detail=(
+                    f"not certain: the first {tried} input(s) do not tell it from the source, "
+                    "and there was no time to try it on the others"))
+        elif try_canary and _ran(a):
+            tried += 1
             try_canary = _try_canary(canary, target, canary_code, stdin, a, timeout, rules,
                                      lambda text=stdin: _run(source, source_code, text, timeout))
-            # one that hangs takes the whole time limit on every input
-            try_canary = try_canary and time.monotonic() - started < _GENERATED_SECONDS
         truncated += cut  # once per input, whichever run was cut
         outcomes.append((outcome, reason))
         if outcome == "match":
@@ -957,8 +970,8 @@ def _try_canary(canary: dict, language: str, code: str, stdin: str, source_run: 
 
     Only a canary that runs, finishes and prints something else is caught, and
     only where the source gives its own output again: a program that prints the
-    time would be told from itself. One
-    that does not even run would be told from anything, by any input.
+    time would be told from itself. One that does not even run would be told from
+    anything, by any input.
     """
     run = _run(language, code, stdin, timeout)
     if vanished_output_side(source_run, run) == "target":  # printed nothing, or it was lost

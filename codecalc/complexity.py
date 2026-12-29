@@ -85,20 +85,9 @@ _DASH_COMMENTS = ("lua", "haskell", "sql")
 _SLASH_COMMENTS = ("c", "cpp", "csharp", "gleam", "go", "java", "javascript", "kotlin",
                    "php", "rust", "swift", "typescript", "zig", None)
 _HASKELL_BLOCK_RE = re.compile(r"\{-|-\}")
-_BASH_EXPANSION_RE = re.compile(r"\$\{(?:(?!\$\()[^{}`\n])*\}")  # with no command in it
+_BASH_EXPANSION_RE = re.compile(r"\$\{[^{}\n]*\}")
 _CLAUSE_RE = re.compile(r"\s*(?:async\s+)?for\b")
-_CLOSED_CLAUSE_RE = re.compile(r"([)\]}]+)\s*(?:async\s+)?for\b")
 _LUA_LONG_RE = re.compile(r"(?:--)?\[(=*)\[")
-
-
-def _starts_bash_word(code: str, at: int) -> bool:
-    """Bash reads `#` as a comment only where a word can start. A `)` ends one,
-    unless it closes a command inside `${...}`, which then goes on."""
-    before = code[at - 1] if at else "\n"
-    if before == ")":
-        line = code[code.rfind("\n", 0, at) + 1:at]
-        return line.count("${") <= line.count("}")
-    return before in " \t\n;&|(<>"
 
 
 def _strip_strings_and_comments(code: str, grammar: str | None = None) -> str:
@@ -130,9 +119,6 @@ def _strip_strings_and_comments(code: str, grammar: str | None = None) -> str:
         elif code[i] in ('"', "'", "`"):
             blk, i = _scan_quoted(code, i, code[i])
             out.append(blk)
-        elif grammar == "bash" and code[i] == "#" and not _starts_bash_word(code, i):
-            out.append(" ")  # `$#`, `a#b` or `${a#b}`
-            i += 1
         elif (code.startswith("--", i) if dashes
               else code[i] == "#" or (slashes and code.startswith("//", i))):
             end = code.find("\n", i)
@@ -190,14 +176,7 @@ def _join_clause_lines(cleaned: str) -> str:
         text = line.lstrip()
         if len(homes) > 1 and not text:
             continue  # blank, or only a comment: the clauses around it still nest
-        closed = _CLOSED_CLAUSE_RE.match(text)
-        above = homes[-1 - len(closed[1])] if closed and len(homes) > len(closed[1]) else None
-        if (above is not None and re.search(r"\bfor\b", " ".join(out[above]))
-                # a loop in that iterable would seem to be inside this clause
-                and not any(re.search(r"\bfor\b", " ".join(parts)) for parts in out[above + 1:])):
-            row = above  # it ends the iterable of one clause and starts the next
-            out[row].append(text)
-        elif len(homes) > 1 and text.startswith(("for ", "async for ", "if ")):
+        if len(homes) > 1 and text.startswith(("for ", "async for ", "if ")):
             row = homes[-1]
             out[row].append(text)
         else:

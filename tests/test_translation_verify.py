@@ -3728,6 +3728,9 @@ for _name, _a, _b, _want in (
         ("the source failed by itself after x, the port was stopped after xyz", rte(stdout="x"), tle(stdout="xyz"), "mismatch"),
         ("the port failed by itself after x, the source was stopped after xyz", tle(stdout="xyz"), rte(stdout="x"), "mismatch"),
         ("the source failed by itself after xyz, the port was stopped after x", rte(stdout="xyz"), tle(stdout="x"), "inconclusive"),
+        ("the source ran out of memory after x, the port failed by itself after xyz with a cut stderr",
+         rte(stdout="x", verdict="MLE", exit_code=-9), rte(stdout="xyz", **_long_err), "inconclusive"),
+        ("the same with other text", rte(stdout="a", verdict="MLE", exit_code=-9), rte(stdout="xyz", **_long_err), "mismatch"),
         ("the source was killed by a signal after x, which can lose the rest", rte(stdout="x", exit_code=-11), tle(stdout="xyz"), "inconclusive")):
     check(f"limit: {_name}: {_want}", classify_case(_a, _b)[0] == _want, f"-> {classify_case(_a, _b)}")
 
@@ -3744,6 +3747,10 @@ for _name, _run, _want in (
         ("Node's heap", rte("\n<--- Last few GCs --->\n\nFATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n", exit_code=-6), True),
         ("C++", rte("terminate called after throwing an instance of 'std::bad_alloc'\n  what():  std::bad_alloc\n", exit_code=-6), True),
         ("Rust", rte("memory allocation of 8589934592 bytes failed\n", exit_code=-6), True),
+        ("Rust on Windows", rte("memory allocation of 8589934592 bytes failed\n", exit_code=0xC0000409), True),
+        ("C++ on Windows", rte("terminate called after throwing an instance of 'std::bad_alloc'\n", exit_code=3), True),
+        ("Node on Windows", rte("FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n", exit_code=134), True),
+        ("Rust's text and an ordinary exit", rte("memory allocation of 8589934592 bytes failed\n"), False),
         ("Go", rte("fatal error: runtime: out of memory\n\ngoroutine 1 [running]:\nmain.main()\nexit status 2\n"), True),
         ("Java", rte('Exception in thread "main" java.lang.OutOfMemoryError: Java heap space\n\tat Main.main(Main.java:3)\n'), True),
         ("the executor's own verdict", rte(verdict="MLE", exit_code=-11), True)):
@@ -3767,6 +3774,15 @@ try:
 finally:
     translation.time, executor.execute = _real, _run_real
 check("  ...but the time budget does", 0 < len(_calls) < 10 and _r["passed"] is True, f"-> {len(_calls)}")
+for _step, _caught, _say in ((20, None, "no time to try it on the others"), (0, False, "too weak")):
+    _clock = iter(range(0, 10 ** 6, _step)) if _step else itertools.repeat(0)
+    _real, translation.time = translation.time, types.SimpleNamespace(monotonic=_clock.__next__)
+    try:
+        _got = _canary(*[ok(str(n)) for n in range(10)])
+    finally:
+        translation.time = _real
+    check(f"canary: right on every input it was tried on, {_say!r}",
+          _got["caught"] is _caught and _say in _got["detail"], f"-> {_got}")
 _seen: dict = {}
 
 
