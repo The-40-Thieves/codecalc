@@ -288,6 +288,221 @@ _r = complexity.analyze(
 check("THE-2134: a loop after a nested pair leaves O(n^2)",
       _r.get("estimate") == "O(n^2)", f"-> {_r.get('estimate')!r}")
 
+# ── 16. comprehensions, Ruby `for`, Lua `do` blocks (THE-2204) ──────────────
+# A comprehension was counted AND its `for` clause inside it, so one was O(n^2);
+# dict and set comprehensions were not counted and their clauses are siblings, so
+# two were O(n). Ruby's `for` node is plain `for`; Lua's `do ... end` is a block.
+def _regex_only(src: str, lang: str) -> dict:
+    """analyze() with no grammar for `lang`: the real fallback path."""
+    saved = parsing.parser_for
+    parsing.parser_for = lambda _language: None
+    try:
+        return complexity.analyze(src, lang)
+    finally:
+        parsing.parser_for = saved
+
+
+_BOTH = ("tree-sitter", "regex-fallback")
+_TS = ("tree-sitter",)
+#: (label, language, source, loops, depth, which analysers)
+_SHAPES = (
+    ("list comprehension", "python3", "r = [x for x in a]\n", 1, 1, _BOTH),
+    ("generator expression", "python3", "r = sum(x for x in a)\n", 1, 1, _BOTH),
+    ("set comprehension", "python3", "r = {x for x in a}\n", 1, 1, _BOTH),
+    ("dict comprehension", "python3", "r = {x: 1 for x in a}\n", 1, 1, _BOTH),
+    ("comprehension over lines", "python3",
+     "r = [\n    x\n    for x in a\n]\n", 1, 1, _BOTH),
+    ("list, two for clauses", "python3", "r = [x for x in a for y in b]\n", 2, 2, _BOTH),
+    ("set, two for clauses", "python3", "r = {x + y for x in a for y in b}\n", 2, 2, _BOTH),
+    ("dict, two for clauses", "python3", "r = {x: y for x in a for y in b}\n", 2, 2, _BOTH),
+    ("two for clauses over lines", "python3",
+     "r = [\n    x + y\n    for x in a\n    for y in b\n]\n", 2, 2, _BOTH),
+    ("two for clauses, filter between", "python3",
+     "r = {\n    x + y\n    for x in a\n    if x\n    for y in b\n}\n", 2, 2, _BOTH),
+    ("two comprehensions over lines", "python3",
+     "f(\n    [x for x in a],\n    [y for y in b],\n)\n", 2, 1, _TS),
+    ("comprehension in the body", "python3",
+     "r = [[y for y in row] for row in m]\n", 2, 2, _BOTH),
+    ("comprehension as the iterable", "python3",
+     "r = [x for x in [y for y in a]]\n", 2, 1, _TS),
+    ("comprehension in the filter", "python3",
+     "r = [x for x in a if x in [y for y in b]]\n", 2, 2, _TS),
+    ("comprehension inside a for", "python3",
+     "for i in a:\n    r = [x for x in b]\n", 2, 2, _BOTH),
+    ("ruby for", "ruby", "for i in a\n  puts i\nend\n", 1, 1, _BOTH),
+    ("ruby nested for", "ruby",
+     "for i in a\n  for j in a\n    puts j\n  end\nend\n", 2, 2, _BOTH),
+    ("lua do block", "lua", "do\n  local x = 1\nend\n", 0, 0, _BOTH),
+    ("lua for inside do", "lua",
+     "do\n  for i = 1, n do\n    print(i)\n  end\nend\n", 1, 1, _BOTH),
+    ("c do-while is still a loop", "c", "void f(){ do { x--; } while (x); }\n", 1, 1, _TS),
+    ("ruby while modifier", "ruby", "x += 1 while y\n", 1, 1, _BOTH),
+    ("ruby until modifier", "ruby", "x += 1 until y\n", 1, 1, _BOTH),
+    ("ruby modifier inside for", "ruby",
+     "for i in a\n  x -= 1 while x > 0\nend\n", 2, 2, _BOTH),
+    ("ruby trailing if is no loop", "ruby", "x = 1 if y\n", 0, 0, _BOTH),
+    ("lua repeat", "lua", "repeat\n  x = x - 1\nuntil x == 0\n", 1, 1, _BOTH),
+    ("lua repeat on one line", "lua", "repeat x = x - 1 until x == 0\n", 1, 1, _BOTH),
+    ("lua nested repeat", "lua",
+     "repeat\n  repeat y = 1 until y\nuntil x\n", 2, 2, _BOTH),
+    ("swift do/catch", "swift",
+     "do {\n  try f()\n} catch {\n  g()\n}\n", 0, 0, _BOTH),
+    ("swift repeat-while is still a loop", "swift",
+     "repeat {\n  x -= 1\n} while x > 0\n", 1, 1, _TS),
+    # Constant bounds are read as any other loop: the analyser does not evaluate them.
+    ("constant bound stays linear", "python3",
+     "for i in range(10):\n    pass\n", 1, 1, _BOTH),
+)
+for _lbl, _lang, _src, _loops, _depth, _which in _SHAPES:
+    for _how in _which:
+        _r = (complexity.analyze if _how == "tree-sitter" else _regex_only)(_src, _lang)
+        _got = (_r.get("analysis"), _r.get("loops"), _r.get("max_nesting"))
+        check(f"THE-2204 {_lbl} [{_how}]", _got == (_how, _loops, _depth),
+              f"-> {_got} (want loops={_loops} depth={_depth}) {_r.get('estimate')!r}")
+
+# ── 18. the fallback takes any input without failing or stalling ────────────
+# It is what answers when no grammar is downloaded, so it gets the same inputs
+# the parser does. It recursed once per nested `.map(` and once per function in a
+# call chain, and searched every function body for every name.
+import time
+
+_N = 3000
+_CHAIN = "".join(f"def f{i}():\n    f{i + 1}()\n" for i in range(_N))
+_LIMIT = complexity.MAX_FALLBACK_CHARS
+
+
+def _fill(unit: str) -> str:
+    return (unit * (_LIMIT // len(unit) + 1))[:_LIMIT]
+
+
+_HOSTILE = (
+    ("nested .map(", "x" + ".map(" * _N + ")" * _N),
+    ("chain of functions", _CHAIN),
+    ("cycle of functions", _CHAIN + f"def f{_N}():\n    f0()\n"),
+    ("nested .map( at the limit", _fill(".map(")),
+    ("defs on one line", _fill("def f(a): ")),
+    ("unclosed defs", _fill("def f(\n")),
+    ("public at the limit", _fill("public f(")),
+    ("open brackets", _fill("(\n")),
+    ("continuation lines", "[\n" + _fill("for x in a\n")[:_LIMIT - 2]),
+    ("braces and loops", _fill("for(;;){")),
+    ("ever deeper indent", "".join(" " * i + "def f():\n" for i in range(600))),
+    ("many functions, many calls",
+     "".join(f"def g{i}():\n" for i in range(4000)) + "    g0()\n" * 4000),
+    ("unterminated comment and strings", _fill("/* ' \" ` # ")),
+    ("long whitespace", _fill("for" + " " * 5000)),
+)
+for _lbl, _src in _HOSTILE:
+    _started = time.perf_counter()
+    try:
+        _r = _regex_only(_src[:_LIMIT], "python3")
+        _err = None
+    except Exception as exc:
+        _r, _err = {}, type(exc).__name__
+    _took = time.perf_counter() - _started
+    check(f"fallback {_lbl}: answers in time", _err is None and _r.get("ok") is True
+          and _took < 3.0, f"-> {_err or _r.get('estimate')} {_took:.2f}s")
+
+_src = "a.forEach(function (r) {\n  f(r);\n});\nb.filter(g);\n"
+check("a callback left open on its line keeps its brace: the next loop is not nested",
+      complexity._count_loops(_src) == (2, 1), f"-> {complexity._count_loops(_src)}")
+check("fallback finds the cycle through every function",
+      _regex_only(_CHAIN + f"def f{_N}():\n    f0()\n", "python3")["recursion"] is True)
+check("...and none in the chain without it",
+      _regex_only(_CHAIN, "python3")["recursion"] is False)
+_r = _regex_only("x = 1\n" * _LIMIT, "python3")
+check("fallback over its size limit: a coded refusal that says why",
+      _r.get("ok") is False and _r.get("code") == errors.RESOURCE_EXHAUSTED
+      and str(_LIMIT) in str(_r) and "tree-sitter grammar" in str(_r),
+      f"-> {str(_r)[:300]}")
+
+# ── 17. an empty grammar cache opens no connection (THE-2206) ───────────────
+# `get_language`/`parser` DOWNLOAD a grammar that is not cached, so the first
+# analysis of a language reached the network. Run in a child with an empty cache
+# and the pack's manifest URL pointed at a listener here: any download attempt,
+# on any OS, arrives there and nowhere else.
+_CHILD = r'''
+import json, os, pathlib, shutil, socket, sys, threading
+import tree_sitter_language_pack as pack_module
+
+warm_dir = pathlib.Path(sys.argv[2])
+server = socket.socket()
+server.bind(("127.0.0.1", 0))
+server.listen(64)
+hits = []
+
+def serve():
+    while True:
+        conn, _ = server.accept()
+        hits.append(1)
+        conn.close()
+
+threading.Thread(target=serve, daemon=True).start()
+os.environ["TREE_SITTER_LANGUAGE_PACK_MANIFEST_URL"] = (
+    f"http://127.0.0.1:{server.getsockname()[1]}/parsers.json")
+os.environ["TREE_SITTER_LANGUAGE_PACK_CACHE_DIR"] = sys.argv[1]
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"
+
+from codecalc import complexity, parsing, prefetch, registry
+
+SOURCE = "for i in a:\\n    pass\\n"
+results = {lang: complexity.analyze(SOURCE, lang) for lang in registry.LANGUAGES}
+out = {
+    "analysis": sorted({r["analysis"] for r in results.values()}),
+    "notes": results["python3"]["notes"],
+    "supported": parsing.supported_languages(),
+    "hits_analysis": len(hits),
+}
+prefetch.ATTEMPTS = 1
+sys.stdout, real = sys.stderr, sys.stdout
+prefetch.main([])
+sys.stdout = real
+out["hits_prefetch"] = len(hits) - out["hits_analysis"]
+# A grammar that arrives later is used without restarting the process.
+cache = pathlib.Path(pack_module.Pack.default().cache_dir())
+cache.mkdir(parents=True, exist_ok=True)
+# The pack refuses a cache directory that others can write (a umask of 002).
+for d in (cache, *cache.parents[:2]):
+    d.chmod(0o700)
+for f in warm_dir.glob("*tree_sitter_python*"):
+    shutil.copy(f, cache / f.name)
+out["after_warm"] = complexity.analyze(SOURCE, "python3")["analysis"]
+print(json.dumps(out))
+'''
+import json
+import os
+import subprocess
+import tempfile
+
+import tree_sitter_language_pack
+
+_warm = str(tree_sitter_language_pack.Pack.default().cache_dir())
+with tempfile.TemporaryDirectory() as _empty:
+    _proc = subprocess.run(
+        [sys.executable, "-c", _CHILD, _empty, _warm], capture_output=True, text=True,
+        cwd=REPO_ROOT, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)}, timeout=240,
+        # Windows cannot delete a grammar the child still has loaded, so the
+        # child has exited before the directory is removed.
+    )
+try:
+    _o = json.loads(_proc.stdout.strip().splitlines()[-1])
+except (IndexError, ValueError):
+    _o = {}
+    check("THE-2206 child ran", False, f"-> rc={_proc.returncode} {_proc.stderr[-800:]!r}")
+check("THE-2206 empty cache: analysing every language opens no connection",
+      _o.get("hits_analysis") == 0, f"-> {_o.get('hits_analysis')}")
+check("THE-2206 empty cache: the regex analyser answers, and is named",
+      _o.get("analysis") == ["regex-fallback"] and _o.get("supported") == [],
+      f"-> {_o.get('analysis')} supported={_o.get('supported')}")
+check("THE-2206 ...and the result says why and which command gets the parser",
+      any("not downloaded" in n and f'"{sys.executable}" -m codecalc.prefetch' in n
+          for n in _o.get("notes", [])),
+      f"-> {_o.get('notes')}")
+check("THE-2206 prefetch is still what downloads (and the listener would see it)",
+      _o.get("hits_prefetch", 0) > 0, f"-> {_o.get('hits_prefetch')}")
+check("THE-2206 a grammar cached later is used without a restart",
+      _o.get("after_warm") == "tree-sitter", f"-> {_o.get('after_warm')}")
+
 print(f"\n=== {len(FAILS)} FAILURE(S) ===" if FAILS else
       "\n=== TREE-SITTER BEATS THE REGEX ON EVERY DIVERGENT CASE ===")
 sys.exit(1 if FAILS else 0)

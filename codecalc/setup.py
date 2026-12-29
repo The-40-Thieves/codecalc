@@ -626,9 +626,18 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
     # here — see step 6 below, which runs it only after the client config
     # and skill are already on disk (GH #339, THE-1096).
     gc = rep["grammar_cache"]
-    if gc["extra_installed"] and not gc["cached"]:
-        p("⚠ grammar cache: COLD — first analyze_complexity call per "
-          "language will download a grammar")
+    # One cached grammar is not a warm cache: a tool call downloads nothing, so
+    # whatever is missing stays missing until prefetch runs (THE-2206).
+    missing: list[str] = []
+    if gc["extra_installed"]:
+        from . import prefetch
+        missing = prefetch.missing_grammars()
+    incomplete = gc["extra_installed"] and (bool(missing) or not gc["cached"])
+    if incomplete:
+        state = ("COLD" if not gc["cached"]
+                 else f"INCOMPLETE, {len(missing)} grammar(s) not downloaded")
+        p(f"⚠ grammar cache: {state} — analyze_complexity uses the regex "
+          "fallback for a grammar that is not downloaded")
         p("  warm it: codecalc-prefetch-grammars  (or, from source: "
           "python scripts/prefetch_grammars.py)")
     elif gc["extra_installed"]:
@@ -690,7 +699,7 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
     # skill are already safely on disk (steps 4-5): neither depends on the
     # grammar cache, so a slow or failing prefetch must never be the reason
     # `setup --write` leaves a fresh install unconfigured (GH #339, THE-1096).
-    if do_write and gc["extra_installed"] and not gc["cached"]:
+    if do_write and incomplete:
         from . import prefetch
         p("\n  running codecalc-prefetch-grammars (--write)...")
         try:

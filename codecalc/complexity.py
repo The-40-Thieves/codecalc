@@ -16,8 +16,13 @@ was always the product.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left, bisect_right
 
 from . import errors, parsing
+
+#: The most the regex analyser reads. Its time grows with the length of the
+#: source, and this keeps the slowest shapes well inside the tool's deadline.
+MAX_FALLBACK_CHARS = 200_000
 
 LOOP_RE = re.compile(
     r"\b(?:for|while|foreach|until|loop|repeat)\b(?!\s*=[^=])"
@@ -98,52 +103,63 @@ def _strip_strings_and_comments(code: str) -> str:
     return "".join(out)
 
 
-def _skip_parens(text: str, open_idx: int) -> int:
-    """Return index just after the ')' matching text[open_idx]."""
-    depth = 1
-    i = open_idx + 1
-    while i < len(text) and depth > 0:
-        if text[i] == "(":
-            depth += 1
-        elif text[i] == ")":
-            depth -= 1
-        i += 1
-    return i
+def _closers(text: str, opener: str, closer: str) -> dict[int, int]:
+    """Position of each matched `opener` -> position of its `closer`."""
+    pairs: dict[int, int] = {}
+    stack: list[int] = []
+    for i, ch in enumerate(text):
+        if ch == opener:
+            stack.append(i)
+        elif ch == closer and stack:
+            pairs[stack.pop()] = i
+    return pairs
 
 
 def _collapse_iterator_chains(text: str) -> str:
-    """Collapse fluent .map().filter().reduce() chains into one marker while keeping inner calls."""
+    """Drop the method name of every link after the first in .map().filter().reduce()."""
+    links = list(_ITER_METHOD_RE.finditer(text))
+    if not links:
+        return text
+    closers = _closers(text, "(", ")")
+    ends = {closers[m.end() - 1] + 1 for m in links if m.end() - 1 in closers}
     out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        m = _ITER_METHOD_RE.search(text, i)
-        if not m:
-            out.append(text[i:])
-            break
-        out.append(text[i : m.start()])
-        end = _skip_parens(text, m.end() - 1)
-        inner = _collapse_iterator_chains(text[m.end() : end - 1])
-        out.append(".map(" + inner + ")")
-        j = end
-        while j < n:
-            while j < n and text[j] in " \t":
-                j += 1
-            nxt = _ITER_METHOD_RE.match(text, j)
-            if not nxt:
-                break
-            nxt_end = _skip_parens(text, nxt.end() - 1)
-            nxt_inner = _collapse_iterator_chains(text[nxt.end() : nxt_end - 1])
-            if nxt_inner.strip():
-                out.append("(" + nxt_inner + ")")
-            j = nxt_end
-        i = j
+    copied = 0
+    for m in links:
+        before = m.start()
+        while before > copied and text[before - 1] in " \t":
+            before -= 1
+        if before in ends:
+            out.append(text[copied:before])
+            copied = m.end() - 1
+    out.append(text[copied:])
     return "".join(out)
 
 
-def _count_loops(code: str) -> tuple[int, int]:
+def _join_clause_lines(cleaned: str) -> str:
+    """Join a `for`/`if` line that continues a bracketed expression to the line above.
+
+    Python only: the scan below reads nesting from indentation, and the clauses of
+    one comprehension are written at the same indent, so they read as siblings.
+    """
+    out: list[list[str]] = []
+    open_brackets = 0
+    for line in cleaned.split("\n"):
+        if open_brackets > 0 and line.lstrip().startswith(("for ", "async for ", "if ")):
+            out[-1].append(line.lstrip())
+        else:
+            out.append([line])
+        open_brackets += sum(line.count(c) for c in "([{") - sum(line.count(c) for c in ")]}")
+    return "\n".join(" ".join(parts) for parts in out)
+
+
+def _count_loops(code: str, grammar: str | None = None) -> tuple[int, int]:
     """Return (loop_count, max_nesting_depth) via brace- and indentation-aware scan."""
     cleaned = _strip_strings_and_comments(code)
+    if grammar in ("python", "mojo"):
+        cleaned = _join_clause_lines(cleaned)
+    elif grammar == "lua":
+        # `until` closes a `repeat`, which is already counted.
+        cleaned = re.sub(r"\buntil\b", "", cleaned)
     stack: list[tuple[int, int]] = []  # (indent, brace_depth)
     loops = 0
     max_depth = 0
@@ -174,100 +190,128 @@ def _count_loops(code: str) -> tuple[int, int]:
     return loops, max_depth
 
 
-def _extract_brace_body(code: str, brace_idx: int) -> str:
-    """Return interior slice of the balanced {...} block starting at brace_idx."""
-    depth = 1
-    i = brace_idx + 1
-    while i < len(code) and depth > 0:
-        if code[i] == "{":
-            depth += 1
-        elif code[i] == "}":
-            depth -= 1
-        i += 1
-    return code[brace_idx + 1 : max(brace_idx + 1, i - 1)]
+def _indented_ends(lines: list[str], starts: list[int], size: int,
+                   queries: dict[int, list[tuple[int, int]]]) -> dict[int, int]:
+    """For each (indent, key) asked at a line: where the first later non-blank
+    line indented no deeper starts. One pass from the bottom."""
+    ends: dict[int, int] = {}
+    indents: list[int] = []  # rising; the nearest line is last
+    offsets: list[int] = []
+    for i in range(len(lines) - 1, -1, -1):
+        for indent, key in queries.get(i, ()):
+            at = bisect_right(indents, indent)
+            ends[key] = offsets[at - 1] if at else size
+        stripped = lines[i].lstrip()
+        if stripped:
+            indent = len(lines[i]) - len(stripped)
+            while indents and indents[-1] >= indent:
+                indents.pop()
+                offsets.pop()
+            indents.append(indent)
+            offsets.append(starts[i])
+    return ends
 
 
-def _extract_indented_body(code: str, sig_end: int, line_indent: int) -> str:
-    """Return lines below sig_end indented strictly deeper than line_indent."""
-    nl = code.find("\n", sig_end)
-    if nl == -1:
-        return code[sig_end:]
-    after = code[sig_end:nl].strip()
-    lines: list[str] = [after] if after and after != ":" else []
-    for raw in code[nl + 1 :].splitlines():
-        if not raw.strip():
-            lines.append(raw)
-            continue
-        ind = len(raw) - len(raw.lstrip())
-        if ind <= line_indent:
-            break
-        lines.append(raw)
-    return "\n".join(lines)
+def _function_spans(cleaned: str) -> tuple[list[tuple[str, int, int]], dict[int, list]]:
+    """Where each body is: (name, start, end) for defs and brace functions, and
+    the same per line number for lambdas and arrows. Offsets rather than
+    copies, so many functions cost no more than the text."""
+    lines = cleaned.split("\n")
+    starts = [0]
+    for line in lines[:-1]:
+        starts.append(starts[-1] + len(line) + 1)
+    parens = _closers(cleaned, "(", ")")
+    braces = _closers(cleaned, "{", "}")
+    opening = [i for i, ch in enumerate(cleaned) if ch == "{"]
 
-
-def _extract_functions(cleaned: str) -> list[tuple[str, str]]:
-    """Collect (name, body) pairs for defs, brace functions, lambdas, and arrows."""
-    funcs: list[tuple[str, str]] = []
+    funcs: list[tuple[str, int, int]] = []
+    indented: dict[int, list[tuple[int, int]]] = {}
     for m in RECURSION_RE.finditer(cleaned):
         name = m.group(2) or m.group(3)
-        if not name:
-            continue
-        ls = cleaned.rfind("\n", 0, m.start()) + 1
-        ind = len(cleaned[ls : m.start()]) - len(cleaned[ls : m.start()].lstrip())
-        sig_end = _skip_parens(cleaned, cleaned.find("(", m.start()) or m.end() - 1)
-        nl = cleaned.find("\n", sig_end)
-        hdr_tail = cleaned[sig_end : len(cleaned) if nl == -1 else nl]
-        if "{" in hdr_tail:
-            body = _extract_brace_body(cleaned, cleaned.find("{", sig_end))
+        close = parens.get(m.end() - 1)
+        sig_end = len(cleaned) if close is None else close + 1
+        row = bisect_right(starts, sig_end) - 1
+        at = bisect_left(opening, sig_end)
+        if at < len(opening) and opening[at] < starts[row] + len(lines[row]):
+            brace = opening[at]
+            funcs.append((name, brace + 1, braces.get(brace, len(cleaned))))
         else:
-            body = _extract_indented_body(cleaned, sig_end, ind)
-        funcs.append((name, body))
-    for raw in cleaned.splitlines():
+            head = lines[bisect_right(starts, m.start()) - 1]
+            indent = len(head) - len(head.lstrip())
+            indented.setdefault(row, []).append((indent, len(funcs)))
+            funcs.append((name, sig_end, len(cleaned)))
+    for key, end in _indented_ends(lines, starts, len(cleaned), indented).items():
+        funcs[key] = (funcs[key][0], funcs[key][1], end)
+
+    inline: dict[int, list[tuple[str, int, int]]] = {}
+    for row, line in enumerate(lines):
         for rx in (_LAMBDA_DECL_RE, _ARROW_DECL_RE):
-            lm = rx.match(raw)
-            if lm:
-                funcs.append((lm.group(1), raw[lm.end() :]))
-    return funcs
+            m = rx.match(line)
+            if m:
+                inline.setdefault(row, []).append(
+                    (m.group(1), starts[row] + m.end(), starts[row] + len(line)))
+    return funcs, inline
 
 
-def _find_recursion_cycle(graph: dict[str, set[str]]) -> str:
+def _call_graph(cleaned: str) -> dict[str, dict[str, None]]:
+    """Which declared functions each one calls.
+
+    A call counts for the innermost def around it. Outer defs still reach it:
+    the inner header, `inner(`, reads as a call from the one around it.
+    """
+    funcs, inline = _function_spans(cleaned)
+    graph: dict[str, dict[str, None]] = {name: {} for name, _, _ in funcs}
+    for found in inline.values():
+        graph.update({name: graph.get(name, {}) for name, _, _ in found})
+    funcs.sort(key=lambda f: f[1])
+    active: list[tuple[str, int, int]] = []
+    pending = 0
+    row = counted = 0
+    for m in CALL_RE.finditer(cleaned):
+        callee, pos = m.group(1), m.start()
+        if callee not in graph:
+            continue
+        while pending < len(funcs) and funcs[pending][1] <= pos:
+            active.append(funcs[pending])
+            pending += 1
+        while active and active[-1][2] <= pos:
+            active.pop()
+        if active:
+            graph[active[-1][0]][callee] = None
+        row += cleaned.count("\n", counted, pos)
+        counted = pos
+        for name, start, end in inline.get(row, ()):
+            if start <= pos < end:
+                graph[name][callee] = None
+    return graph
+
+
+def _find_recursion_cycle(graph: dict[str, dict[str, None]]) -> str:
     """Return the first function name involved in a direct or mutual call cycle."""
-    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
-
-    def dfs(node: str) -> str:
-        state[node] = 1
-        for nxt in graph.get(node, ()):
-            if state.get(nxt) == 1:
-                return nxt
-            if state.get(nxt, 0) == 0:
-                hit = dfs(nxt)
-                if hit:
-                    return hit
-        state[node] = 2
-        return ""
-
-    for fn in graph:
-        if state.get(fn, 0) == 0:
-            hit = dfs(fn)
-            if hit:
-                return hit
+    state: dict[str, int] = {}  # absent=unvisited, 1=visiting, 2=done
+    for root in graph:
+        if root in state:
+            continue
+        state[root] = 1
+        path = [(root, iter(graph[root]))]  # a stack of our own: chains are long
+        while path:
+            node, rest = path[-1]
+            for nxt in rest:
+                if state.get(nxt) == 1:
+                    return nxt
+                if nxt not in state:
+                    state[nxt] = 1
+                    path.append((nxt, iter(graph[nxt])))
+                    break
+            else:
+                state[node] = 2
+                path.pop()
     return ""
 
 
 def _detect_recursion(code: str) -> tuple[bool, str]:
     """Detect direct or mutual recursion across declarations, lambdas, and arrows."""
-    cleaned = _strip_strings_and_comments(code)
-    funcs = _extract_functions(cleaned)
-    if not funcs:
-        return False, ""
-    names = [fn for fn, _ in funcs]
-    graph: dict[str, set[str]] = {fn: set() for fn in names}
-    call_patterns = {callee: re.compile(rf"\b{re.escape(callee)}\s*\(") for callee in names}
-    for fn, body in funcs:
-        for callee, pat in call_patterns.items():
-            if pat.search(body):
-                graph[fn].add(callee)
-    hit = _find_recursion_cycle(graph)
+    hit = _find_recursion_cycle(_call_graph(_strip_strings_and_comments(code)))
     return (True, hit) if hit else (False, "")
 
 
@@ -305,10 +349,15 @@ def analyze(code: str, language: str = "python3") -> dict:
         recursive = bool(facts.recursive_functions)
         fn = facts.recursive_functions[0] if recursive else ""
         analysis = "tree-sitter"
+    elif len(code) > MAX_FALLBACK_CHARS:
+        return errors.error_result(
+            errors.RESOURCE_EXHAUSTED,
+            f"source is {len(code)} characters, over the {MAX_FALLBACK_CHARS} the "
+            f"regex analyser reads ({facts.reason})")
     else:
         # No grammar for this language, or the parser rejected the input. Say so
         # rather than reporting a heuristic as though it were a parse.
-        loops, depth = _count_loops(code)
+        loops, depth = _count_loops(code, facts.grammar)
         recursive, fn = _detect_recursion(code)
         analysis = "regex-fallback"
 

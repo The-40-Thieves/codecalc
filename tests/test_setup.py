@@ -761,6 +761,43 @@ check("...setup still reaches and prints its final verdict",
       "verdict:" in _out2, f"-> {_out2}")
 
 
+# ── a partly filled grammar cache is completed by `setup --write` (THE-2206) ──
+# A tool call no longer downloads a missing grammar, so setup cannot take one
+# cached grammar to mean the cache is warm.
+_saved_missing = prefetch.missing_grammars
+
+
+def _partly_filled_setup(missing: list[str]) -> tuple[list[int], str]:
+    calls: list[int] = []
+    saved_cache, saved_main = doctor._grammar_cache, prefetch.main
+    doctor._grammar_cache = lambda: {"extra_installed": True, "cached": True,
+                                     "path": "/nonexistent", "grammars": 3, "detail": None}
+    prefetch.main = lambda argv=None: calls.append(1) or 0
+    prefetch.missing_grammars = lambda: missing
+    try:
+        with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
+            buf = io.StringIO()
+            setup.run_setup(client="claude-code", do_write=True, out=buf,
+                            home=pathlib.Path(d), cwd=pathlib.Path(d), platform="linux")
+            return calls, buf.getvalue()
+    finally:
+        doctor._grammar_cache, prefetch.main = saved_cache, saved_main
+        prefetch.missing_grammars = _saved_missing
+
+
+_calls, _text = _partly_filled_setup(["python", "ruby"])
+check("setup --write with grammars missing from a partial cache prefetches",
+      _calls == [1], f"-> {_calls}")
+check("...and says how many are missing",
+      "2 grammar(s) not downloaded" in _text and "regex fallback" in _text, f"-> {_text}")
+_calls, _text = _partly_filled_setup([])
+check("setup --write with every grammar cached does not prefetch",
+      _calls == [] and "grammar cache: 3 cached" in _text, f"-> {_calls} {_text}")
+_, _out3, _, _ = _with_cold_cache_and_failing_prefetch(_raise_runtime_error)
+check("setup's cold-cache warning no longer promises a download on first call",
+      "will download" not in _out3 and "regex fallback" in _out3, f"-> {_out3}")
+
+
 # ── the --client hint: named right after the detected-client line ──────────
 # GH #339 observation 3: a machine with more than one client installed only
 # ever heard about the one auto-detected; `--client=NAME` was in `--help`
