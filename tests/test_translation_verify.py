@@ -1869,8 +1869,13 @@ _TGT_F = ("const t=require('fs').readFileSync(0,'utf8').trim();\n"
           "console.log(s.toFixed(1));")
 
 if executor.probe().get("node"):
+    # 60s, not the 15s default. Three hosted Windows runs reported the input ""
+    # as a difference, with nothing from Node. "" is the first input, so it is
+    # Node's first start on that runner, and those steps took 23 to 40 seconds
+    # longer than the usual 8: the start outlasted 15s, and a run that is stopped
+    # keeps no output. Inferred from the step times; the logs did not say `ok`.
     _full = translation.verify_translation("python3", _SRC_F, "node", _TGT_F,
-                                           translation.DEFAULT_EDGE_INPUTS)
+                                           translation.DEFAULT_EDGE_INPUTS, timeout=60)
     # The control is the deterministic property the regression concerns: the
     # old four-item slice omitted the discriminating float input. Executing the
     # slice again added no evidence and made this test depend on four extra
@@ -1882,10 +1887,13 @@ if executor.probe().get("node"):
           f"-> passed={_full.get('passed')} mismatched={_full.get('mismatched')} "
           f"inconclusive={_full.get('inconclusive')}")
     _bad = [c for c in _full.get("cases", []) if c.get("outcome") == "mismatch"]
-    # any mismatch: Node's output can be lost on another input too (#42)
     check("  ...and names the input that did it",
           any("0.1" in c.get("input", "") for c in _bad),
           f"-> {[c.get('input') for c in _bad]}" if _bad else "-> no mismatch recorded")
+    # The two programs agree on every other input. Kept apart from the check
+    # above so that a run Node lost (#42) is seen, with both sides of the case.
+    _wrong = [c for c in _bad if "0.1" not in c.get("input", "")]
+    check("  ...and no input on which the two agree", not _wrong, f"-> {_wrong}")
 else:
     print("SKIP float-divergence probe — node runtime not available")
 
