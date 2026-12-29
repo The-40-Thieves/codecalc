@@ -1101,8 +1101,16 @@ if os.name != "nt":
             dest.chmod(0o664)
             setup.write_skill(dest)
             replaced = dest.stat().st_mode & 0o777
+            dest.write_text("mine", encoding="utf-8")
+            dest.chmod(0o444)
+            refused = None if os.access(dest, os.W_OK) else setup.write_skill(dest)
         finally:
             os.umask(umask)
+        if refused is None:
+            print("SKIP read-only skill file — this user (root) writes everything")
+        else:
+            check("a read-only skill file is refused and left alone",
+                  refused["ok"] is False and dest.read_text(encoding="utf-8") == "mine", refused)
         check("a copied skill file is readable like any new file, and keeps its mode",
               (fresh, replaced) == (0o644, 0o664), f"-> {fresh:o} {replaced:o}")
 

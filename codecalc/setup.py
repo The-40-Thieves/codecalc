@@ -449,6 +449,10 @@ def _write_skill(dest: Path, written: dict[str, str]) -> dict:
                 "error": f"{src} does not exist in this install"}
     backup: Path | None = None
     if target.is_file():
+        # The replacement below needs only the folder, so ask the file itself:
+        # one made read-only is meant to stay as it is.
+        with target.open("r+b"):
+            pass
         backup = _sibling_backup_path(target)
         backup.write_bytes(target.read_bytes())
         written["backup"] = str(backup)
