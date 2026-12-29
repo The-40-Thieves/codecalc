@@ -8,6 +8,7 @@ empirical growth via doubling ratios + least-squares curve fitting.
 
 from __future__ import annotations
 
+import itertools
 import math
 import statistics
 import time
@@ -839,15 +840,17 @@ def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000
     # constant's docstring for the round-3 review repro).
     raw_ratios = []
     resolved = []
-    # Every size that was measured together with its double, by size and however
-    # the caller ordered them. The last ratio is the largest doubling, which
+    # Neighbouring sizes only, in order of size however the caller gave them, and
+    # the best time for a size given twice: the doublings are then separate
+    # stretches of the curve, and the last ratio is the largest of them, which
     # `_ratios_describe_data` relies on.
-    measured_at = {n: (t, raw) for n, t, raw in zip(sizes_n, corrected, times)}
-    for na in sorted(measured_at):
-        if 2 * na not in measured_at:
-            continue
-        (ta, tra), (tb, trb) = measured_at[na], measured_at[2 * na]
-        if ta > 3.0:  # ignore ratios from sub-noise baselines
+    best_at: dict[int, float] = {}
+    for n, raw in zip(sizes_n, times):
+        best_at[n] = min(raw, best_at.get(n, raw))
+    in_order = sorted(best_at.items())
+    for (na, tra), (nb, trb) in itertools.pairwise(in_order):
+        ta, tb = tra - baseline, trb - baseline
+        if nb == 2 * na and ta > 3.0:  # ignore ratios from sub-noise baselines
             ratios.append(round(tb / ta, 2))
             raw_ratios.append(round(trb / tra, 2))
             resolved.append(ta >= baseline)

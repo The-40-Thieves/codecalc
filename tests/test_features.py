@@ -712,12 +712,33 @@ _negative = _step([100.0, 104.0, 150.0, 180.0, 180.0])
 check("a fit that needs a start-up time below zero does not overrule the median",
       _negative.get("estimate", "").startswith("O(n)"),
       f"-> {_negative.get('estimate')!r} ratios={_negative.get('doubling_ratios')}")
-_by_size = {1: 12.0, 3: 16.0, 5: 27.0, 6: 37.0, 10: 197.0, 20: 23258.0}
-_orders = [_public_benchmark(order, _by_size)
-           for order in ("1,3,6,5,10,20", "5,10,20,1,3,6", "1,3,5,6,10,20")]
-check("the order in which sizes are given does not change the class",
-      all(o.get("estimate", "").startswith("O(c^n)") for o in _orders),
-      f"-> {[o.get('estimate') for o in _orders]}")
+
+
+def _in_orders(pairs):
+    """The estimates for the same measurements, given in several orders."""
+    seen = []
+    for given in (sorted(pairs), sorted(pairs, reverse=True), pairs[1::2] + pairs[::2]):
+        left = list(given)
+        orig, _tools._measure = _tools._measure, lambda lang, code, sizes, *a, _left=left, **k: (
+            [{"n": n, "duration_ms": t} for n, t in _left], None)
+        try:
+            seen.append(_tools.benchmark("stubbed", sizes=",".join(str(n) for n, _ in given)))
+        finally:
+            _tools._measure = orig
+    return [(r.get("estimate"), r.get("doubling_ratios")) for r in seen]
+
+
+for _what, _pairs, _class in (
+        ("exponential", list(zip(_STEP_SIZES, [120.0, 130.0, 160.0, 640.0, 40000.0])), "O(c^n)"),
+        ("one step crossed by two overlapping doublings",
+         [(1, 100.0), (5, 110.0), (6, 110.0), (10, 1500.0), (12, 1500.0), (14, 1500.0), (19, 1500.0)],
+         "inconclusive"),
+        ("a size of zero", [(0, 120.0), (1, 100.0), (2, 106.0), (4, 244.0), (8, 3556.0)], "inconclusive"),
+        ("a size given twice", [(1, 12.0), (3, 16.0), (6, 37.0), (5, 27.0), (10, 197.0), (21, 200.0),
+                                (20, 200.0), (20, 23258.0)], "inconclusive")):
+    _seen = _in_orders(_pairs)
+    check(f"{_what}: the same answer in every order of the sizes",
+          len({str(s) for s in _seen}) == 1 and str(_seen[0][0]).startswith(_class), f"-> {_seen}")
 _poor = _public_benchmark("100,1000,10000,100000",
                           {100: 20.0, 1000: 80.0, 10_000: 140.0, 100_000: 200.0})
 check("a poor fit does not step in for an impossible one",
