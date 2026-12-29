@@ -2664,14 +2664,16 @@ def session_run(session_id: Annotated[str, Field(description="Id of the session 
 
 @mcp.tool(group="calculator")
 def convert_units(value: Annotated[float, Field(description="Numeric quantity to convert, in `from_unit`")],
-                  from_unit: Annotated[str, Field(description="Source unit alias, e.g. 'mph', 'celsius', 'gb'; see list_units for all aliases")],
-                  to_unit: Annotated[str, Field(description="Target unit alias, e.g. 'km/h', 'fahrenheit', 'mib'; see list_units for all aliases")]) -> dict[str, Any]:
+                  from_unit: Annotated[str, Field(description="Source unit alias, e.g. 'mph', 'celsius', 'GB'; capitals matter; see list_units for all aliases")],
+                  to_unit: Annotated[str, Field(description="Target unit alias, e.g. 'km/h', 'fahrenheit', 'MiB'; capitals matter; see list_units for all aliases")]) -> dict[str, Any]:
     """Convert a value between units (dimensional analysis via sympy).
 
     Supports metric/imperial length, mass, time, speed, energy, power, force,
     pressure, temperature (°C/°F/K), volume, area, data sizes, frequency.
+    Capitals matter: mW is milliwatt and MW megawatt, MB megabyte and Mb
+    megabit. Another spelling is accepted only if it has one meaning.
     Examples: ('60','mph','km/h'), ('100','celsius','fahrenheit'),
-    ('1','gb','mib'). Use list_units for the full alias table.
+    ('1','GB','MiB'). Use list_units for the full alias table.
     """
     return units.convert(value, from_unit, to_unit)
 
