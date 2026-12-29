@@ -77,7 +77,7 @@ Python 3.13.5, `time.perf_counter()` around the call, solver process included:
 |---|---:|---:|
 | 100 steps in a chain | 0.5 ms | 0.5 to 0.9 |
 | 1,000 steps in a chain | 5.3 ms | 5.1 to 5.4 |
-| 1,000 steps, each after all before it (499,500 dependencies) | 702 ms | 679 to 716 |
+| 1,000 steps, each after all before it (499,500 dependencies), without costs | 702 ms | 679 to 716 |
 | 100 independent steps, 2 at a time | 4.1 ms | 4.0 to 4.2 |
 | 5 steps in a ring of exclusions (smallest that needs z3) | 82 ms | 72 to 440 |
 

@@ -6,8 +6,9 @@ capacity that were given. Whether those are the right ones is not checked.
 
 ONE SCHEDULE. Many schedules can have the fewest waves. The one returned puts
 the first step of the input as early as any of them does, then the second, and
-so on; `order` is its waves one after the other. So the same input always gives
-the same answer, however it was found.
+so on; `order` is its waves one after the other. So the same input never gives
+two different schedules, however they were found. Close to the time limit one
+call may find it and another give `unknown`.
 
 THREE WAYS TO FIND IT, cheapest first.
 
@@ -161,15 +162,17 @@ def _number(value: Fraction) -> int | float:
 
 
 def _critical_path(before: Links, after: Links, sequence: list[int],
-                   costs: list[Fraction]) -> tuple[list[int], Fraction, list[Fraction]]:
+                   exact_costs: list[Fraction]) -> tuple[list[int], Fraction, list[Fraction]]:
     """The longest path, its cost, and how much later each step could start without
     making it longer. `sequence` is any valid order."""
-    zero = Fraction(0)
-    start = [zero] * len(before)
+    # Whole multiples of one unit: adding fractions took most of the time.
+    unit = math.lcm(*(c.denominator for c in exact_costs))
+    costs = [c.numerator * (unit // c.denominator) for c in exact_costs]
+    start = [0] * len(before)
     for i in sequence:
-        start[i] = max((start[p] + costs[p] for p in before[i]), default=zero)
+        start[i] = max((start[p] + costs[p] for p in before[i]), default=0)
     total = max(start[i] + costs[i] for i in sequence)
-    latest = [zero] * len(before)
+    latest = [0] * len(before)
     for i in reversed(sequence):
         latest[i] = min((latest[j] for j in after[i]), default=total) - costs[i]
     slack = [late - early for late, early in zip(latest, start, strict=True)]
@@ -180,7 +183,7 @@ def _critical_path(before: Links, after: Links, sequence: list[int],
     while after[i]:
         i = min(j for j in after[i] if not slack[j] and start[j] == start[i] + costs[i])
         path.append(i)
-    return path, total, slack
+    return path, Fraction(total, unit), [Fraction(s, unit) for s in slack]
 
 
 # ── exclusions and capacity ─────────────────────────────────────────────────
@@ -398,7 +401,7 @@ def plan_order(steps: list[dict[str, Any]], max_parallel: int | None = None,
             waves = found.get("waves")
             if waves is None:
                 return _result("unknown", **timing, reason=(
-                    f"the solver did not finish within {timeout}s, so no schedule is given; "
+                    f"the solver did not finish within {timeout}s and its memory limit, so no schedule is given; "
                     "raise `timeout` (at most 120), or plan fewer steps or exclusions at a time"))
             if len(waves) > least:
                 proven_by = "solver"
