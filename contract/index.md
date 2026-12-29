@@ -1,8 +1,89 @@
 ---
 title: "The codecalc result contract"
 ---
-**Current version: `1.25.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/efb8bd895922be3147364004c87b5d86da3dc488/docs/contract/result-v1.schema.json) ·
-Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/efb8bd895922be3147364004c87b5d86da3dc488/codecalc/contract.py)
+**Current version: `1.26.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/b56d6ffe4e84cb0b51ab0942f6efc9acf9506936/docs/contract/result-v1.schema.json) ·
+Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/b56d6ffe4e84cb0b51ab0942f6efc9acf9506936/codecalc/contract.py)
+
+`1.26.0` is a MINOR bump over `1.25.0`, additively. For `verify_translation`, the
+`verification` inside a `verify_optimization` result, and `benchmark`:
+
+* **`self_check` (object, `passed` and `detail`)**: on every matched input
+  the source's output is changed in up to ten places, one at a time and none that
+  a mask covers, and the comparison has to notice every one.
+  When it does not, `self_check.passed` and the result's `passed` are false. It is
+  null when no input matched.
+* **`masks_applied` (array of patterns) and `tolerance_applied` (object `rel`,
+  `abs`, `why`, or null)**: what the caller asked the comparison to overlook.
+  Empty and null by default, and named in `grade_basis` when used. The tolerance is
+  for a number that stands alone and has a decimal point on both sides, so not
+  for a whole number, `1e5`, `python-3.10` or an address. With a mask,
+  `stdout` in a case is the text that was compared, with `<masked>` in it, and
+  `stdout_raw` is still what the program wrote.
+* **`proof` (`PROVEN`, `PARTLY` or `NOT`) and `proof_reasons`**: how much was
+  shown. `PROVEN` takes at least 10 different inputs (white space at the end does
+  not make one different) that matched, at least 2 different outputs among them, at least one of the caller's
+  own `test_inputs` (codecalc cannot know the program's input format, so without them
+  `proof` is `PARTLY` at best), none
+  inconclusive, and a passed self-check. It is about standard output on the inputs
+  that were run, up to line endings and blanks at the end of a line, and nothing else:
+  not other inputs, files, stderr or later runs, so a wrong threshold between two
+  tested numbers is not seen. `PARTLY` means that nothing differed but
+  less was shown, a mask or tolerance was used, or the canary was not caught. `NOT` means that something
+  differed or nothing matched. `passed` and `grade` do not change. It is not
+  called `verdict` because that key says how one run ended, and tells the
+  execution shapes apart.
+* **`generated_inputs` (object `inputs`, `set_aside`, `not_run`, `other_exit_code`, `no_output`, or null)**: the
+  inputs that `generate_inputs` added. One on which both programs fail after the
+  same stdout, or both succeed and print nothing (`no_output`), is an inconclusive
+  case, set aside: `proof_reasons` says how many there were. With any left out for
+  lack of time (`not_run`), `proof` is not `PROVEN`.
+* **`passed` and missing evidence, one rule**: missing evidence on a caller's input
+  means not passed; on a generated input it only costs `PROVEN`; a known difference in
+  standard output, or in whether a program succeeds, always fails. Evidence is missing where a time or memory limit ended the source
+  program or both, a program could not be started, output was cut, only partly read or
+  is not UTF-8, or the source program does not repeat its own output. A port that alone
+  runs out of time fails on any input, and so do one that runs out of memory where the
+  source program succeeds, and outputs that already differed before a limit. A memory
+  limit is recognised by the executor's verdict, or by how Python, Node, Java, Go, Rust
+  and C++ themselves end a program that got no memory; in another language such a run
+  counts as a failure of the program. Two programs that both end by themselves, both
+  failing after the same stdout or both printing nothing, are not missing evidence:
+  `passed` does not depend on them, also where their exit codes differ (`failed_differently`). The default inputs count as the caller's where `generate_inputs` is off.
+* **`failed_differently` (array of `difference`, `count`, `first_input`)**: how the
+  exit codes (on an input that the caller chose, also stderr) differ where both
+  programs fail after the same stdout. With any, `proof` is not `PROVEN`, and
+  `proof_reasons` names them. They do not change `passed`: whether a port has to keep
+  an exit code is for the caller to say. A generated input is not listed when the source
+  program appears to have crashed (an error that nothing caught, by what the language
+  prints then, in a program whose text names no way to exit; or a signal), since it did
+  not choose its exit code: `other_exit_code` counts it, and `proof` can be `PROVEN`.
+* **Equal output with bytes that are not UTF-8** is `inconclusive`: each such byte is
+  read as U+FFFD, so two different ones look alike. A `mask` can leave them out.
+* **A source program that is seen not to repeat its own output** makes a difference
+  `inconclusive`. It is run again on up to three differences, so one that prints
+  something else only rarely can go unnoticed.
+* **`input`** in a case, `inputs` and `first_input` show the first 60 characters of a
+  longer input, followed by its length.
+* **Two programs that both fail** after printing different stdout, all of it read,
+  are a `mismatch`, on any input. They were `inconclusive`.
+* **`canary` (object `caught`, `input`, `detail`, or null)**: whether any input
+  told the caller's deliberately broken port from the source. A canary that does not
+  run, finish and give another answer is invalid: `caught` is null and `detail` says why.
+  It counts as caught only where the source program repeats its own output.
+* **`error`, `code`, `remedy` and `code_inferred`** on `source` and `target` in a
+  `verify_translation` case (and in `verify_optimization`'s `verification`), when
+  that side failed for a request-level reason: no runtime, an unknown language or
+  a timeout. A language that runs through a shell script (`gleam`, `haskell`) is
+  the exception: a missing runtime shows there only as the shell's "not found" in
+  `stderr`, with no `code`. It is the rule `compare_execution`'s rows follow since `1.10.0`. A
+  program that ran and failed carries none of them.
+* **A thirteenth shape, `benchmark_result`,** for `benchmark`'s success result,
+  which was stamped with this version but matched no shape. The result itself is
+  unchanged. A refused or failed benchmark is `rejected`, as it was; a failed one
+  also carries `runs` and `detail`.
+
+The fields from `self_check` to `canary` are `required`, as in `1.22.0`: validate a
+stored result against the schema of its own `contract_version`.
 
 `1.25.0` is a MINOR bump over `1.24.0`. A run whose own input and output codecalc
 could not set up (a full disk, no free file descriptors) now reports `error`,
@@ -25,7 +106,7 @@ whether the languages printed the same thing:
   says why. An earlier version named the quickest run whatever it printed. Each
   row keeps `duration_ms`.
 
-`benchmark`, which this schema does not describe, gains the same two names:
+`benchmark`, which this schema did not describe before `1.26.0`, gains the same two names:
 `outputs_differ` for repeats of one size that printed different things, on the
 result and on each row of `runs`, and `output_truncated`, a count of sizes on
 the result and a boolean on each row.
@@ -741,7 +822,7 @@ it license to produce — measured on `execute_code`:
 ```
 
 — an object with no fields, no `required`, no enums. This document's schema
-(the twelve shapes, the 21 envelope fields, the verdict/code enumerations) is
+(the thirteen shapes, the 21 envelope fields, the verdict/code enumerations) is
 still the one worth validating against; it is just not the one a client reads
 back from `tools/list`. Getting the SDK to emit *this* schema verbatim would
 need a `TypedDict` (or `BaseModel`) per shape, one of which — `run_lifecycle` vs
@@ -758,10 +839,10 @@ still works exactly as before.
 
 ---
 
-## The twelve shapes
+## The thirteen shapes
 
 Every result carries `ok` and `contract_version`, and a client discriminates
-the twelve shapes in this order:
+the thirteen shapes in this order:
 
 | Shape | Discriminator | What it is |
 |---|---|---|
@@ -777,6 +858,7 @@ the twelve shapes in this order:
 | **comparison_rows** | `count`/`succeeded`/`fastest` present | `compare_execution`'s result: the same code run in N languages side by side, which was fastest, and any cross-language discrepancies noticed. |
 | **session_snapshot_result** | `action` present | `session_snapshot`'s result: archived or restored a session's workspace files. `action` (`save`/`restore`/`list`/`delete`) picks which of the four success shapes applies; see below. |
 | **branch_reachability** | `supported`/`dead_count`/`reachable_count`/`unknown_count` present, no `verdict`/`backend` | `branch_reachability`'s result (added `1.16.0`): every if/elif/else arm and while/for(range) loop in one python3 function, decided reachable/dead/unknown by z3. |
+| **benchmark_result** | `estimate_basis` present | `benchmark`'s success result (added `1.26.0`): one program timed at growing sizes, and the growth class that fits. |
 
 The first six are **execution** shapes — their discriminators only ever
 fire for something that ran code (or explicitly refused to). The next three,
@@ -1605,8 +1687,8 @@ identity is a byte encoding plus a digest over it:
 
 | Artifact | Where |
 |---|---|
-| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/efb8bd895922be3147364004c87b5d86da3dc488/docs/contract/computation-spec-v1.schema.json) |
-| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/efb8bd895922be3147364004c87b5d86da3dc488/docs/contract/computation-spec-v1.vectors.json) |
+| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/b56d6ffe4e84cb0b51ab0942f6efc9acf9506936/docs/contract/computation-spec-v1.schema.json) |
+| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/b56d6ffe4e84cb0b51ab0942f6efc9acf9506936/docs/contract/computation-spec-v1.vectors.json) |
 | Implementation | `codecalc/spec_identity.py` |
 | Version | `COMPUTATION_SPEC_VERSION` — **1.0.0** |
 
