@@ -713,7 +713,8 @@ check("a fit that needs a start-up time below zero does not overrule the median"
       _negative.get("estimate", "").startswith("O(n)"),
       f"-> {_negative.get('estimate')!r} ratios={_negative.get('doubling_ratios')}")
 _by_size = {1: 12.0, 3: 16.0, 5: 27.0, 6: 37.0, 10: 197.0, 20: 23258.0}
-_orders = [_public_benchmark(order, _by_size) for order in ("1,3,6,5,10,20", "5,10,20,1,3,6")]
+_orders = [_public_benchmark(order, _by_size)
+           for order in ("1,3,6,5,10,20", "5,10,20,1,3,6", "1,3,5,6,10,20")]
 check("the order in which sizes are given does not change the class",
       all(o.get("estimate", "").startswith("O(c^n)") for o in _orders),
       f"-> {[o.get('estimate') for o in _orders]}")

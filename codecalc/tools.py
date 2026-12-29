@@ -839,11 +839,15 @@ def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000
     # constant's docstring for the round-3 review repro).
     raw_ratios = []
     resolved = []
-    # By size, however the caller ordered them: the last ratio is the largest
-    # doubling, which `_ratios_describe_data` relies on.
-    for (na, ta, tra), (nb, tb, trb) in sorted(zip(
-            zip(sizes_n, corrected, times), zip(sizes_n[1:], corrected[1:], times[1:]))):
-        if nb == 2 * na and ta > 3.0:  # ignore ratios from sub-noise baselines
+    # Every size that was measured together with its double, by size and however
+    # the caller ordered them. The last ratio is the largest doubling, which
+    # `_ratios_describe_data` relies on.
+    measured_at = {n: (t, raw) for n, t, raw in zip(sizes_n, corrected, times)}
+    for na in sorted(measured_at):
+        if 2 * na not in measured_at:
+            continue
+        (ta, tra), (tb, trb) = measured_at[na], measured_at[2 * na]
+        if ta > 3.0:  # ignore ratios from sub-noise baselines
             ratios.append(round(tb / ta, 2))
             raw_ratios.append(round(trb / tra, 2))
             resolved.append(ta >= baseline)
