@@ -36,14 +36,22 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 # ("could not find any test case for any mutant"). During the stats run each script therefore
 # starts through this wrapper, which writes the child's hits to a file at exit; the test then adds
 # them to this process's state() before teardown. Mutant runs (any other value) are unchanged.
+# The guard forks once more for each evaluation and leaves with os._exit, which skips atexit, so
+# that is wrapped too: every process writes a file of its own.
 _STATS_CHILD = """\
-import atexit, json, runpy, sys
+import atexit, json, os, runpy, sys
 out, script = sys.argv[1], sys.argv[2]
 def _dump():
     from mutmut.state import state
-    with open(out, "w", encoding="utf-8") as f:
+    with open(os.path.join(out, f"{os.getpid()}.json"), "w", encoding="utf-8") as f:
         json.dump(sorted(state()._stats), f)
+def _exit(status, _leave=os._exit):
+    try:
+        _dump()
+    finally:
+        _leave(status)
 atexit.register(_dump)
+os._exit = _exit
 sys.argv = [script]
 runpy.run_path(script, run_name="__main__")
 """
@@ -86,16 +94,17 @@ def test_script_exits_clean(name):
     assert path.is_file(), f"missing script: {path}"
     collecting = os.environ.get("MUTANT_UNDER_TEST") == "stats"
     with tempfile.TemporaryDirectory() as tmp:
-        hits_file = pathlib.Path(tmp) / "hits.json"
         if collecting:
-            cmd = [sys.executable, "-c", _STATS_CHILD, str(hits_file), str(path)]
+            cmd = [sys.executable, "-c", _STATS_CHILD, tmp, str(path)]
         else:
             cmd = [sys.executable, str(path)]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False, env=_child_env())
         tail = (proc.stdout + proc.stderr)[-800:]
         assert proc.returncode == 0, f"{name} exited {proc.returncode}:\n{tail}"
         if collecting:
-            assert hits_file.is_file(), f"{name}: stats wrapper wrote no hits file:\n{tail}"
+            hits = list(pathlib.Path(tmp).glob("*.json"))
+            assert hits, f"{name}: stats wrapper wrote no hits file:\n{tail}"
             from mutmut.state import state
 
-            state()._stats.update(json.loads(hits_file.read_text(encoding="utf-8")))
+            for file in hits:
+                state()._stats.update(json.loads(file.read_text(encoding="utf-8")))

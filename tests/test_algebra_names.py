@@ -362,9 +362,11 @@ for expr, want in (
     ("abs**2(x)", "'abs' needs parentheses around its argument: abs(...), or (abs(...))**2"),
     ("abs x", "'abs' needs parentheses around its argument: abs(...)"),
     ("N(1-p)", safe_expr._N_IS_A_FUNCTION), ("x²", "'x²' is not a name; write a power as x**2"),
-    ("2×3", "the character '×' is not supported; use + - * / ** ( ) and names"),
 ):
     check(f"the whole refusal of {expr}", ev(expr).get("error") == want, f"-> {ev(expr).get('error')}")
+# Asked directly: Python 3.11's tokenizer does not take it for a name, so there the parser refuses it.
+got = safe_expr._unsupported_character("×")
+check("the whole refusal of ×", got == "the character '×' is not supported; use + - * / ** ( ) and names", f"-> {got}")
 
 for expr, ok in (("integrate(ab*x, (x, 0, b))", True), ("series(ab*x, x, 0, b - b + 3)", None),
                  ("diff(ab*x, x, 2)", True), ("diff(ax, (x))", False), ("solve((ax+b, y-1), (x, y))", False),
