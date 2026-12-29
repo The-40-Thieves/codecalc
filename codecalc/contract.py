@@ -51,7 +51,7 @@ from . import errors, grades
 #: each component is allowed to change — the short form is that MAJOR is the
 #: only one that may break a reader, and it carries a twelve-month deprecation
 #: window before anything is removed.
-CONTRACT_VERSION = "1.25.0"
+CONTRACT_VERSION = "1.26.0"
 
 # THE `$schema` AND `$id` URIs ARE NOT HERE ON PURPOSE.
 #
@@ -341,6 +341,21 @@ def _optimization_evidence_properties() -> dict:
     return properties
 
 
+def _benchmark_score() -> dict:
+    """One candidate curve of a `benchmark` result (`tools._fit_class`)."""
+    return {
+        "type": "object",
+        "required": ["class", "relative_error", "c", "coefficient", "intercept"],
+        "properties": {
+            "class": {"type": "string"},
+            "relative_error": {"type": "number"},
+            "c": {"type": "number", "description": "The same number as `coefficient`."},
+            "coefficient": {"type": "number"},
+            "intercept": {"type": "number", "description": "Fitted startup time in ms."},
+        },
+    }
+
+
 def _translation_side_properties() -> dict:
     """One side (`source` or `target`) of a `verify_translation` case.
 
@@ -361,6 +376,13 @@ def _translation_side_properties() -> dict:
     had nothing in the result a reader could use to notice. Both fields are
     always present, not only when they differ, so nobody has to guess
     whether normalization changed anything.
+
+    `error`/`code`/`remedy`/`code_inferred` (`ok` excluded, as in
+    `_comparison_row_properties`) are new in 1.26.0 and present only on a side
+    that failed for a REQUEST-level reason: no runtime, an unknown language, a
+    timeout. A program that ran and failed carries none of them, and nor does a
+    missing runtime behind a shell script (`registry.SHELL_WRAPPED`), which only
+    shows as the shell's exit code 127.
     """
     return {
         "type": "object",
@@ -377,6 +399,7 @@ def _translation_side_properties() -> dict:
             "stdout": {"type": "string"},
             "stdout_raw": {"type": "string"},
             "stderr": {"type": "string"},
+            **{k: v for k, v in _error_properties().items() if k != "ok"},
         },
     }
 
@@ -387,7 +410,8 @@ def _translation_side_properties() -> dict:
 #: two are not the same schema.
 TRANSLATION_EVIDENCE_KEYS = (
     "ok", "passed", "reason", "matched", "mismatched", "inconclusive", "total", "cases",
-    "output_truncated",
+    "output_truncated", "self_check", "masks_applied", "tolerance_applied",
+    "proof", "proof_reasons", "generated_inputs", "canary", "failed_differently",
 )
 
 
@@ -404,8 +428,8 @@ def _translation_evidence_properties() -> dict:
         calls `translation.verify_translation()` directly, the BARE function,
         never the graded/stamped tool wrapper, so that nested value carries
         none of the three grade keys and no `contract_version`. Measured:
-        `server.verify_optimization(...)["verification"]` has exactly these
-        eight keys, never more.
+        `server.verify_optimization(...)["verification"]` has exactly the
+        keys in `TRANSLATION_EVIDENCE_KEYS`, never more.
 
     `ok` here means "the tool completed and produced a real answer", never
     the verdict — `aggregate` sets it True on a mismatch exactly the same as
@@ -457,7 +481,11 @@ def _translation_evidence_properties() -> dict:
             "description": (
                 "True only when there is REAL evidence for equivalence: no "
                 "mismatch, and at least one case where both programs actually "
-                "ran and agreed. An all-inconclusive run is false."
+                "ran and agreed. An all-inconclusive run is false. So is one "
+                "with evidence missing (a time or memory limit, output that was "
+                "cut or is not UTF-8) on an input that `generate_inputs` did not add. "
+                "Two programs that both fail after the same stdout do not make it "
+                "false, even with different exit codes: see `failed_differently`."
             ),
         },
         "reason": {
@@ -473,8 +501,128 @@ def _translation_evidence_properties() -> dict:
             "type": "integer", "minimum": 0,
             "description": (
                 "How many test inputs had output over the cap on either side. "
-                "Any at all means passed is false."
+                "Any at all means passed is false. An input that `generate_inputs` "
+                "added is not counted."
             ),
+        },
+        "self_check": {
+            "type": "object",
+            "description": (
+                "New in 1.26.0. A check on the comparison itself: on every "
+                "matched input, the source's output was changed in several places, "
+                "one at a time and none that a mask covers, and the comparison had "
+                "to notice every one. `passed` is null when no "
+                "input matched. When it is false, the result's own `passed` is "
+                "false too: a comparison that misses a change proves nothing."
+            ),
+            "required": ["passed", "detail"],
+            "properties": {
+                "passed": {"type": ["boolean", "null"]},
+                "detail": {"type": "string"},
+            },
+        },
+        "proof": {
+            "type": "string", "enum": ["PROVEN", "PARTLY", "NOT"],
+            "description": (
+                "New in 1.26.0. How much was shown about standard output on the "
+                "inputs that were run, which `cases` lists. Not about other inputs, "
+                "files, stderr or later runs. PROVEN: at least 10 different inputs "
+                "matched, with at least 2 different outputs among them and at least "
+                "one input from the caller's `test_inputs`, none was "
+                "inconclusive (but for generated ones that were set aside) and the self-check "
+                "passed. PARTLY: nothing differed, but less was shown than that, "
+                "a mask or a tolerance was used, or the canary was not caught. NOT: something differed, or "
+                "nothing matched. Not a grade: `passed` and `grade` are as they "
+                "were, and a PARTLY can be either."
+            ),
+        },
+        "proof_reasons": {
+            "type": "array", "items": {"type": "string"}, "minItems": 1,
+            "description": "New in 1.26.0. Why `proof` says so, one sentence each. For people, not a branch target.",
+        },
+        "generated_inputs": {
+            "description": (
+                "New in 1.26.0. The inputs that `generate_inputs` added, null "
+                "when it was not asked for. `set_aside` counts those on "
+                "which both programs fail after the same stdout, or both succeed "
+                "and print nothing (`no_output` counts these): they are inconclusive cases, but do not weigh on `passed`, "
+                "nor on `proof` unless `failed_differently` lists them. "
+                "`not_run` counts those there "
+                "was no time for; with any, `proof` is not PROVEN. "
+                "`other_exit_code` counts the inputs set aside on which the "
+                "source program appears to have crashed and the port failed with another exit code."
+            ),
+            "anyOf": [{"type": "null"}, {
+                "type": "object",
+                "required": ["inputs", "set_aside", "not_run", "other_exit_code", "no_output"],
+                "properties": {
+                    "inputs": {"type": "array", "items": {"type": "string"}},
+                    "set_aside": {"type": "integer", "minimum": 0},
+                    "not_run": {"type": "integer", "minimum": 0},
+                    "other_exit_code": {"type": "integer", "minimum": 0},
+                    "no_output": {"type": "integer", "minimum": 0},
+                },
+            }],
+        },
+        "failed_differently": {
+            "type": "array",
+            "description": (
+                "New in 1.26.0. How the two programs' exit codes (on an input the "
+                "caller chose, also stderr) differ where both fail after the same "
+                "stdout, one entry per difference. With any, `proof` is not PROVEN, "
+                "but `passed` does not depend on it. A "
+                "generated input on which the source program appears to have crashed is not listed."
+            ),
+            "items": {
+                "type": "object",
+                "required": ["difference", "count", "first_input"],
+                "properties": {
+                    "difference": {"type": "string"},
+                    "count": {"type": "integer", "minimum": 1},
+                    "first_input": {"type": "string"},
+                },
+            },
+        },
+        "canary": {
+            "description": (
+                "New in 1.26.0. Whether an input told `canary_code`, a port "
+                "broken on purpose, from the source; null when none was given. "
+                "`caught` is true only when the canary ran, finished and gave "
+                "another answer, and null when it could not be compared or was "
+                "invalid: `detail` then says how it failed."
+            ),
+            "anyOf": [{"type": "null"}, {
+                "type": "object",
+                "required": ["caught", "input", "detail"],
+                "properties": {
+                    "caught": {"type": ["boolean", "null"]},
+                    "input": {"type": ["string", "null"]},
+                    "detail": {"type": "string"},
+                },
+            }],
+        },
+        "masks_applied": {
+            "type": "array", "items": {"type": "string"},
+            "description": (
+                "New in 1.26.0. The caller's regular expressions whose matches "
+                "were not compared; empty for a strict comparison. `stdout` in a "
+                "case then shows the text that was compared."
+            ),
+        },
+        "tolerance_applied": {
+            "description": (
+                "New in 1.26.0. How far apart two floats were allowed to be, and "
+                "the caller's reason; null for an exact comparison. A float is a "
+                "number with a decimal point on both sides that "
+                "stands alone: whole numbers, versions and addresses, and zero "
+                "against minus zero, are compared exactly."
+            ),
+            "anyOf": [{"type": "null"}, {
+                "type": "object",
+                "required": ["rel", "abs", "why"],
+                "properties": {"rel": {"type": "number"}, "abs": {"type": "number"},
+                               "why": {"type": "string"}},
+            }],
         },
     }
 
@@ -1401,6 +1549,10 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
         # "delete"`), a property no other branch here declares at all, so it
         # cannot collide with any of the eight above; a FAILING call (`ok:
         # false`) matches `rejected` instead, same as every other tool.
+        #
+        # ONE MORE, added in 1.26.0: `benchmark_result`, the same unmodeled
+        # success shape again. Discriminated by `estimate_basis`, which no
+        # other branch declares.
         "oneOf": [
             {"$ref": "#/$defs/execution_envelope"},
             {"$ref": "#/$defs/execution_trace"},
@@ -1414,6 +1566,7 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
             {"$ref": "#/$defs/comparison_rows"},
             {"$ref": "#/$defs/session_snapshot_result"},
             {"$ref": "#/$defs/branch_reachability"},
+            {"$ref": "#/$defs/benchmark_result"},
         ],
         "$defs": {
             "execution_envelope": {
@@ -1794,6 +1947,101 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                                     "type": "object",
                                     "description": "same shape as results[].runs, restricted to the diverging languages.",
                                 },
+                            },
+                        },
+                    },
+                },
+            },
+            "benchmark_result": {
+                "title": "a benchmark result",
+                "description": (
+                    "The `benchmark` tool's SUCCESS result: one program timed "
+                    "at growing sizes, and the growth class that fits. A "
+                    "refusal, or a run that failed or timed out, is `rejected` "
+                    "above; a failed measurement also carries `runs` (the "
+                    "sizes finished before it) and `detail` (the failing run)."
+                ),
+                "type": "object",
+                "required": ["ok", "language", "method", "estimate",
+                             "estimate_basis", "auto_scaled", "candidate_scores",
+                             "doubling_ratios", "runs", "outputs_differ", "output_truncated"],
+                "properties": {
+                    "ok": {"const": True},
+                    "language": {"type": "string"},
+                    "method": {"const": "empirical"},
+                    "estimate": {
+                        "type": "string",
+                        "description": "A growth class such as 'O(n)', or 'inconclusive (...)' with the reason.",
+                    },
+                    "estimate_basis": {
+                        "type": "string",
+                        "enum": ["noise-floor", "curve-fit", "ratio-median", "inconclusive"],
+                        "description": "Which rule decided `estimate`.",
+                    },
+                    "auto_scaled": {
+                        "type": "boolean",
+                        "description": "True when the requested sizes ran too fast to time and larger ones were used.",
+                    },
+                    "best_score": {
+                        "description": "The best of `candidate_scores` that needs no start-up time below zero, or the best if none does. Absent when `estimate_basis` is 'noise-floor'.",
+                        "anyOf": [_benchmark_score(), {"type": "null"}],
+                    },
+                    "candidate_scores": {
+                        "type": "array",
+                        "description": "Every candidate curve, best fit first. Empty for 'noise-floor'.",
+                        "items": _benchmark_score(),
+                    },
+                    "doubling_ratios": {"type": "array", "items": {"type": "number"}},
+                    "ratio_confidence": {
+                        "type": "string",
+                        "description": "How far the median of `doubling_ratios` can be trusted. Absent for 'noise-floor'.",
+                    },
+                    "baseline_ms": {
+                        "type": "number",
+                        "description": "The fastest size's time, taken off before the ratios. Absent for 'noise-floor'.",
+                    },
+                    "outputs_differ": {
+                        "type": ["boolean", "null"],
+                        "description": (
+                            "True when the repeats of any size printed different output, so the "
+                            "program does not do the same work each time. Null when none is seen "
+                            "to, but a cut output leaves it open."
+                        ),
+                    },
+                    "output_truncated": {
+                        "type": "integer", "minimum": 0,
+                        "description": "At how many sizes output was cut at the output cap.",
+                    },
+                    "runs": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["n", "ok", "duration_ms", "all_runs_ms",
+                                         "stdout", "stderr", "outputs_differ", "output_truncated"],
+                            "properties": {
+                                "n": {"type": "integer"},
+                                "ok": {"type": "boolean"},
+                                "duration_ms": {
+                                    "type": ["number", "null"],
+                                    "description": "The fastest of `all_runs_ms`.",
+                                },
+                                "all_runs_ms": {"type": "array", "items": {"type": "number"}},
+                                "stdout": {
+                                    "type": "string",
+                                    "description": "The first 200 characters of the last run's output.",
+                                },
+                                "outputs_differ": {
+                                    "type": ["boolean", "null"],
+                                    "description": (
+                                        "Did the repeats at this size print different output? Null "
+                                        "when they agree in what was kept of a cut output."
+                                    ),
+                                },
+                                "output_truncated": {
+                                    "type": "boolean",
+                                    "description": "Was the output of any repeat cut at the output cap?",
+                                },
+                                "stderr": {"type": "string"},
                             },
                         },
                     },

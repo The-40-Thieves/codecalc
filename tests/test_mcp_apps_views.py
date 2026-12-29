@@ -34,7 +34,10 @@ Standalone runner (check()/FAILS/sys.exit), no pytest — the repo convention.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+import shutil
+import subprocess
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -151,6 +154,37 @@ for tool_name, uri in sorted(apps_views.UI_RESOURCE_URIS.items()):
     has_embedded_guard = "window.parent !== window" in html
     check(f"{tool_name}: message listener is gated on being embedded at all",
           has_embedded_guard, "" if has_embedded_guard else "-> guard string not found")
+
+
+# A refused request has `error` and nothing to compare: the view says why, escaped.
+# The view's own script runs in Node, on a document that is only what it uses.
+_NODE_DOM = """
+const fs = require('fs');
+const root = {innerHTML: ''};
+const host = {postMessage() {}};
+let listen;
+global.window = {parent: host, addEventListener: (_, f) => { listen = f; }};
+global.document = {getElementById: () => root};
+const [html, result] = JSON.parse(fs.readFileSync(0, 'utf8'));
+const script = [...html.matchAll(/<script>([\\s\\S]*?)<\\/script>/g)].map(m => m[1]).join('\\n');
+new Function(script)();
+listen({source: host, data: {jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: {structuredContent: result}}});
+process.stdout.write(root.innerHTML);
+"""
+_NODE = shutil.which("node")
+for tool_name, uri in sorted(apps_views.UI_RESOURCE_URIS.items()):
+    if _NODE is None:
+        print(f"SKIP {tool_name}: a refused request in the view (no node)")
+        continue
+    for _result, _want, _not in (
+            ({"ok": False, "error": "mask <b> is not valid", "code": "validation", "remedy": "fix & retry"},
+             ("mask &lt;b&gt; is not valid", "validation", "fix &amp; retry"), ("matched", "ACCEPTED", "<table")),
+            ({"ok": True, "passed": True, "accepted": True, "matched": 1, "cases": []}, ("pass",), ("undefined",))):
+        _shown = subprocess.run([_NODE, "-e", _NODE_DOM], input=json.dumps([apps_views.VIEWS_BY_URI[uri], _result]),
+                                capture_output=True, text=True, encoding="utf-8", timeout=60)
+        check(f"{tool_name}: the view of {'a refusal says why' if not _result['ok'] else 'a result is as it was'}",
+              all(w in _shown.stdout for w in _want) and not any(n in _shown.stdout for n in _not),
+              f"-> {_shown.stdout[:200]!r} {_shown.stderr[:300]!r}")
 
 
 # ═══ live checks: resources/list, resources/read, tools/list _meta ════════

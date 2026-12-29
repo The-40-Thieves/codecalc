@@ -3062,13 +3062,19 @@ def verify_translation(source_code: Annotated[str, Field(description="Original p
                        source_language: Annotated[str, Field(description="Language of `source_code`")],
                        target_code: Annotated[str, Field(description="Ported program, in `target_language`, to check against `source_code`")],
                        target_language: Annotated[str, Field(description="Language of `target_code`")],
-                       test_inputs: Annotated[list[str] | None, Field(description="Inputs to run both programs on and compare; omit to use the default edge-case set")] = None) -> dict[str, Any]:
+                       test_inputs: Annotated[list[str] | None, Field(description="Inputs to run both programs on and compare, in the program's own input format; PROVEN takes a match on one. Omit to use the default edge-case set")] = None,
+                       mask: Annotated[list[str] | None, Field(description="Regexes for volatile text to leave out, e.g. timestamps")] = None,
+                       float_tolerance: Annotated[dict[str, Any] | None, Field(description="{rel (max 0.01), abs (max 1e-6), why}: how far apart printed floats may be, and the reason")] = None,
+                       generate_inputs: Annotated[bool, Field(description="Also run boundary, huge, reordered and malformed stdin inputs")] = False,
+                       min_inputs: Annotated[int | None, Field(description="With generate_inputs, how many inputs in all; default 20, at most 50")] = None,
+                       canary_code: Annotated[str | None, Field(description="`target_code` with one deliberate mistake; tells whether the inputs would notice")] = None) -> dict[str, Any]:
     """PROVE that a port is equivalent: run both programs, compare their output.
 
     You write the translation — you are the language model. This runs your
     source and your port on the same inputs and reports, per input, whether
     they matched, diverged, or could not be compared (a runtime that is missing
-    or a program that failed on both sides is INCONCLUSIVE, never a pass).
+    or a program that failed on both sides alike is INCONCLUSIVE, never a pass;
+    `failed_differently` lists exit codes that differ there).
 
     Use it after porting anything: python3 -> go, node -> rust, a rewritten
     function against the original. Pair with compare_edge_cases to find the
@@ -3076,6 +3082,11 @@ def verify_translation(source_code: Annotated[str, Field(description="Original p
 
     Matching tolerates only line-ending/trailing-whitespace noise;
     stdout_raw carries what actually ran.
+
+    `proof` PROVEN means the same stdout on ten or more different inputs that
+    were run, one of your test_inputs among them; without test_inputs it is
+    PARTLY at best. It says nothing about other inputs, files or stderr: a wrong
+    threshold between two tested numbers is not seen.
 
     A pass is graded `cross_checked` (two independent implementations, run
     and agreeing — see `grade_basis` for which runtimes). A non-pass is
@@ -3098,7 +3109,11 @@ def verify_translation(source_code: Annotated[str, Field(description="Original p
         #                          '0.30000000000000004' vs '0.3'
         #
         # Cost of the change, measured: 0.38s -> 0.67s per call.
-        test_inputs if test_inputs else translation.DEFAULT_EDGE_INPUTS)
+        test_inputs or None,  # None: the defaults, which are not the caller's
+        mask=mask, float_tolerance=float_tolerance, generate_inputs=generate_inputs,
+        min_inputs=min_inputs, canary_code=canary_code)
+    if not result["ok"]:  # refused, so there is nothing to grade
+        return result
     return grades.grade_verify_translation(result, source_language, target_language)
 
 
@@ -3120,9 +3135,13 @@ def compare_edge_cases(snippets: Annotated[dict[str, str], Field(description="La
 def verify_optimization(original: Annotated[str, Field(description="Baseline program to compare against")],
                         candidate: Annotated[str, Field(description="Optimised version of `original`, to prove correct and measurably faster")],
                         language: Annotated[str, Field(description="Language both `original` and `candidate` are written in")],
-                        test_inputs: Annotated[list[str] | None, Field(description="Inputs to confirm both programs still agree on; omit to use the default set")] = None,
+                        test_inputs: Annotated[list[str] | None, Field(description="Inputs to confirm both programs still agree on, in their own input format; PROVEN takes a match on one. Omit to use the default set")] = None,
                         sizes: Annotated[list[int] | None, Field(description="Input sizes to time both programs at (2-3+ sizes needed for significance); omit for defaults")] = None,
                         min_speedup: Annotated[float, Field(description="Minimum median speedup ratio required to accept the optimisation; default 1.15 (15% faster)")] = optimization.DEFAULT_MIN_SPEEDUP,
+                        mask: Annotated[list[str] | None, Field(description="Regexes for volatile text to leave out, e.g. timestamps")] = None,
+                        float_tolerance: Annotated[dict[str, Any] | None, Field(description="{rel (max 0.01), abs (max 1e-6), why}: how far apart printed floats may be, and the reason")] = None,
+                        generate_inputs: Annotated[bool, Field(description="Also run boundary, huge, reordered and malformed stdin inputs")] = False,
+                        canary_code: Annotated[str | None, Field(description="`candidate` with one deliberate mistake; tells whether the inputs would notice")] = None,
                         ctx: Context = None) -> dict[str, Any]:
     """PROVE an optimisation: same outputs, measurably AND SIGNIFICANTLY faster.
 
@@ -3151,7 +3170,9 @@ def verify_optimization(original: Annotated[str, Field(description="Baseline pro
     # itself, and later phases never ran. See CHANGELOG.md.
     result = optimization.verify_optimization(
         original, candidate, language, test_inputs=test_inputs,
-        sizes=sizes, min_speedup=min_speedup, on_progress=_sync_progress(ctx))
+        sizes=sizes, min_speedup=min_speedup, on_progress=_sync_progress(ctx),
+        mask=mask, float_tolerance=float_tolerance, generate_inputs=generate_inputs,
+        canary_code=canary_code)
     return grades.grade_verify_optimization(result, result.get("language", language))
 
 
@@ -3159,7 +3180,7 @@ def verify_optimization(original: Annotated[str, Field(description="Baseline pro
 def extract_function(code: Annotated[str, Field(description="Source containing the function to extract, plus its imports and helpers")],
                      language: Annotated[str, Field(description="Language `code` is written in; python3 gets ast extraction, others best-effort block extraction")],
                      function_name: Annotated[str, Field(description="Name of the function within `code` to extract into a standalone program")],
-                     call: Annotated[str | None, Field(description="Call expression to invoke the extracted function; python3 only, other languages are not run")] = None,
+                     call: Annotated[str | None, Field(description="Call expression to invoke the extracted function; python3 only, other languages are not run. `random` is seeded again just before it, so a pass can miss a change that the import made to its state")] = None,
                      test_inputs: Annotated[list[str] | None, Field(description="Inputs to run the extracted python3 program with, one run per input")] = None) -> dict[str, Any]:
     """Extract a named function (with its imports + referenced helpers) into a
     standalone program and run it in the sandbox.

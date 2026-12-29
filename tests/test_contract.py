@@ -690,6 +690,73 @@ check("compare_execution with no snippets is STILL comparison_rows (count=0), no
       f"-> {errors_for(_c_empty)[:2]} keys={sorted(_c_empty)}")
 check_stamped("an empty compare_execution", _c_empty)
 
+# translation_verification: a side that could not run names why (1.26.0)
+_t_unknown = server.verify_translation("print(1)", "python3", "x", "nosuchlang", test_inputs=[""])
+_t_side = (_t_unknown.get("cases") or [{}])[0].get("target", {})
+check("a verify_translation whose target has no such language validates",
+      not errors_for(_t_unknown), f"-> {errors_for(_t_unknown)[:2]}")
+check("...and that side carries the taxonomy's fields",
+      _t_side.get("code") == "validation" and _t_side.get("error") and _t_side.get("remedy"),
+      f"-> {_t_side}")
+
+# loosened, and refused (1.26.0)
+_t_loose = server.verify_translation("print('t7 0.1')", "python3", "print('t8 0.1000000001')", "python3",
+                                     test_inputs=[""], mask=["t[0-9]"],
+                                     float_tolerance={"rel": 1e-6, "why": "printing"})
+check("a loosened verify_translation validates and is graded with its reasons",
+      not errors_for(_t_loose) and _t_loose["grade"] == "cross_checked"
+      and "t[0-9]" in _t_loose["grade_basis"] and "printing" in _t_loose["grade_basis"],
+      f"-> {errors_for(_t_loose)[:2]} {_t_loose.get('grade_basis')}")
+_t_gen = server.verify_translation("print(input())", "python3", "print(input())", "python3",
+                                   generate_inputs=True, min_inputs=8, canary_code="print(2)")
+check("a verify_translation with generated inputs and a canary validates",
+      not errors_for(_t_gen) and _t_gen["canary"]["caught"] is True
+      and len(_t_gen["generated_inputs"]["inputs"]) == 8, f"-> {errors_for(_t_gen)[:2]}")
+for _tool, _args in ((server.verify_translation, ("print(1)", "python3", "print(1)", "python3")),
+                     (server.verify_optimization, ("print(1)", "print(1)", "python3"))):
+    _t_bad = _tool(*_args, mask=["("])
+    check(f"a refused mask on {_tool.__name__} validates as `rejected`",
+          not errors_for(_t_bad) and _t_bad["code"] == "validation", f"-> {_t_bad}")
+
+# benchmark_result (1.26.0): each of the four ways an estimate is decided, with
+# only the timing stubbed, and a refusal and a failure, which are `rejected`.
+_real_measure = server.tools._measure
+
+
+def _bench(times):
+    def timed(language, code, sizes, *a, **k):
+        return [{"n": n, "ok": True, "duration_ms": t, "all_runs_ms": [t], "stdout": "",
+                 "stderr": "", "outputs_differ": None if n == sizes[1] else False,
+                 "output_truncated": n == sizes[1]} for n, t in zip(sizes, times, strict=True)], None
+    server.tools._measure = timed
+    try:
+        return server.benchmark("x", sizes=",".join(str(100 * 2 ** i) for i in range(len(times))))
+    finally:
+        server.tools._measure = _real_measure
+
+
+for _basis, _times in (("noise-floor", [50, 50, 51]), ("curve-fit", [100, 200, 400, 800]),
+                       ("ratio-median", [100, 110, 120, 140, 180, 260]),
+                       ("inconclusive", [100, 200, 400])):
+    _b = _bench(_times)
+    check(f"a {_basis} benchmark validates against the published schema",
+          _b.get("estimate_basis") == _basis and not errors_for(_b),
+          f"-> {_b.get('estimate_basis')} {errors_for(_b)[:2]}")
+    check_stamped(f"a {_basis} benchmark", _b)
+    check("...as `benchmark_result`, which requires what it always carries",
+          bool(errors_for({k: v for k, v in _b.items() if k != "runs"})))
+    for _key, _wrong in (("outputs_differ", "no"), ("output_truncated", True)):
+        check(f"...and which describes `{_key}`, on the result and on a size",
+              _b[_key] == {"outputs_differ": None, "output_truncated": 1}[_key]
+              and bool(errors_for({k: v for k, v in _b.items() if k != _key}))
+              and bool(errors_for({**_b, _key: _wrong}))
+              and bool(errors_for({**_b, "runs": [{**_b["runs"][0], _key: "no"}, *_b["runs"][1:]]})))
+for _why, _b in (("a refused", server.benchmark("x", sizes="1,2")),
+                 ("a failed", server.benchmark("raise SystemExit(3)", sizes="1,2,3"))):
+    check(f"{_why} benchmark validates as `rejected`",
+          _b.get("ok") is False and _b.get("code") and not errors_for(_b), f"-> {errors_for(_b)[:2]}")
+check("...a failed one keeps its evidence", {"runs", "detail"} <= _b.keys(), f"-> {sorted(_b)}")
+
 # optimization_verification: the correctness-failure early return never
 # measures speed, so `speedup`/`inference` are correctly absent.
 _o_not_equiv = server.verify_optimization("print(1)", "print(2)", "python3")
