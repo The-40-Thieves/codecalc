@@ -4,4 +4,5 @@
 //! pure helpers are exported here, so the cargo-fuzz targets in `fuzz/` can exercise
 //! them without restructuring the binary.
 
+pub mod args;
 pub mod bounds;

@@ -1,8 +1,9 @@
 name: fuzz-rust
 
-# cargo-fuzz (libFuzzer) targets over the executor's pure bounding helpers, executor/fuzz/.
-# They cover the output cap and the run-timeout remainder in executor/src/bounds.rs: the two
-# pieces of the executor's input handling that have no process or platform state to reach.
+# cargo-fuzz (libFuzzer) targets over the executor's pure helpers, executor/fuzz/.
+# They cover the output cap and the run-timeout remainder in executor/src/bounds.rs and the argv
+# parser in executor/src/args.rs: the pieces of the executor's input handling that have no process
+# or platform state to reach.
 #
 # NON-GATING. Neither job is listed as a required check, so a red run is a finding to triage and
 # never a merge blocker. A finding leaves its input in executor/fuzz/artifacts/, uploaded on failure.
@@ -14,6 +15,7 @@ name: fuzz-rust
 # Measured locally before wiring (`cargo +nightly fuzz run <t> -- -max_total_time=120`, no crash):
 #   output_cap        40,492,405 runs in 121 s, 334,647 exec/s, cov 38, corp 5
 #   timeout_remaining 56,025,269 runs in 121 s, 463,018 exec/s, cov 29, corp 4
+#   parse_args         6,027,491 runs in 301 s, 20,024 exec/s, cov 262, corp 552 (2026-12-28)
 
 on:
   pull_request:
@@ -38,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [output_cap, timeout_remaining]
+        target: [output_cap, parse_args, timeout_remaining]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # cargo-fuzz needs nightly (-Zsanitizer). The SHA pins the action; `toolchain` picks nightly.
