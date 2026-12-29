@@ -10,9 +10,9 @@ This project versions **two** things, and they are not the same number.
 | What | Where | Current |
 |---|---|---|
 | The **package** — the tool surface, the CLI, the Python API | `pyproject.toml`, `executor/Cargo.toml`, this file | see `version` in [`pyproject.toml`](pyproject.toml) — this cell is not re-typed on every release |
-| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.27.0` |
+| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.28.0` |
 
-The contract is at `1.27.0` and the package is at `0.x` because those claims are
+The contract is at `1.28.0` and the package is at `0.x` because those claims are
 genuinely different. The result contract has a published JSON Schema, a
 documented MAJOR/MINOR/PATCH policy, a twelve-month deprecation window, and a
 gate that fails if the schema drifts from the code — it is stable and says so.
@@ -218,6 +218,11 @@ behind it.
 - **The strict service no longer reports a container as removed when Docker could not remove it or did not answer (`codecalc/strict_runtime.py`, `codecalc/server.py`, `codecalc/execution_service.py`, THE-2213):** `DELETE` answers `409`, and a run that finished keeps its result with a `cleanup_error`, which goes away once a later removal succeeds. At its start the service names the leftover containers it could not remove, and starts anyway.
 - **Leftover temporary files in the run state folder are deleted at startup (`codecalc/run_supervisor.py`, THE-2213).**
 - **One strict service that is down no longer costs a timeout per leftover run, and one slow answer no longer holds back its other runs (`codecalc/run_supervisor.py`, `codecalc/providers.py`, THE-2213):** cancel and cleanup requests now have 70 and 40 seconds instead of 10, and recovery stops asking remote services after 5 minutes. A missing `CODECALC_STRICT_AUTHORIZATION` is named as the reason.
+- **`percentage`, `bits` and `collision_probability` bound the size of the numbers they build (`codecalc/exact.py`, THE-2237):** `percentage` refuses a power of ten past 10000, a number of more than 10,000 characters and a result too long to print with `resource_exhausted`, and a percent past the largest double is null with a note. `bits` with `mode="repr"` takes a width up to 14000. `collision_probability` answers for a hash of any width. `compare_threshold` and `data_sizes` refuse a result that cannot be printed or is past the largest double, where the call used to fail. `radix_convert` takes at most 10,000 characters.
+- **A session worker's reply has a limit (`codecalc/sessions.py`, THE-2237):** a reply over 1 MiB, or one whose output is not text, ends the session, output in it is cut at 64 KiB, and a long Python error message is cut like other output.
+- **Each process limit is set by itself (`codecalc/rlimits.py`, THE-2237):** the symbolic tools, the fallback executor and session workers keep the other limits when one cannot be set or is lowered to an inherited hard limit, and name it in `unenforced` (result contract `1.28.0`). A server that runs as root now keeps a lower hard limit that it inherited, where the fallback, session workers and symbolic tools raised it before; the native executor already kept it. On macOS, symbolic results say that memory is not limited. On Windows, a symbolic call is refused where the job that holds its memory limit cannot be set up, which can happen when codecalc itself runs inside a job with user-interface restrictions; the solver tools already refused there, and in a virtual environment that limit now holds the interpreter itself.
+- **The symbolic worker's process group is signalled before the worker is collected (`codecalc/guarded.py`, THE-2237).**
+
 - **A `CODECALC_STRICT_URL` with a query or a fragment is refused at startup (`codecalc/providers.py`, THE-2213):** request paths are added at the end of this address, so strict requests could never reach the service. Like an address with credentials or without HTTPS, it now stops the server and `codecalc doctor` with an error; remove the part from `?` or `#` on, or unset the variable.
 
 - **A run's result is still returned when its journal record cannot be updated (`codecalc/run_supervisor.py`):** the update is tried again later.
