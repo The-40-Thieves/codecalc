@@ -426,20 +426,24 @@ fn canonical(name: &str) -> Option<&'static Lang> {
         })
 }
 
-/// Does `cmd` resolve on PATH? Used by --probe to report which runtimes an
-/// older/minimal machine actually has.
+/// Does `cmd` resolve on the PATH executed code gets? Used by --probe to report
+/// which runtimes an older/minimal machine actually has. `runtime_path()`, not
+/// this process's own PATH: with CODECALC_RUNTIME_PATH set the two differ, and
+/// the probe then offered tools a run could not find and hid the ones it could.
 fn on_path(cmd: &str) -> bool {
     // absolute or contains a separator: just check it exists
     if cmd.contains('/') || cmd.contains('\\') {
         return Path::new(cmd).is_file();
     }
-    let path_var = env::var_os("PATH").unwrap_or_default();
+    let path_var = runtime_path();
     // split_paths, NOT split(':'). Windows separates with ';' and its entries
     // contain a drive-letter colon, so splitting on ':' there produced garbage
     // fragments that matched nothing — `--probe` reported ZERO available
     // runtimes on Windows, and the contract check could not execute anything.
     for dir in env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() {
+        // A run starts in its own folder, where a relative entry (or an empty
+        // one, which means the current folder) names somewhere else.
+        if !dir.is_absolute() {
             continue;
         }
         for candidate in executable_names(cmd) {
@@ -520,7 +524,7 @@ fn secondary_cmd(lang: &Lang) -> Option<&'static str> {
     Some(run_cmd)
 }
 
-/// Probe every language's runtime against PATH; JSON: {"language": bool, ...}
+/// Probe every language's runtime against the sandbox PATH; JSON: {"language": bool, ...}
 fn probe() -> serde_json::Value {
     let mut out = serde_json::Map::new();
     for lang in LANGS {
@@ -868,11 +872,9 @@ struct StepResult {
     /// Set ONLY when the OS could not launch this step's process at all —
     /// `Command::spawn()` itself failing (ENOENT for a missing binary,
     /// EACCES for one that is not executable, and similar). `None` in every
-    /// other outcome, INCLUDING the other early return in this function that
-    /// also carries `exit_code == -2` for an unrelated reason (this runner's
-    /// own compile/run I/O redirect files could not be created) — conflating
-    /// the two would misclassify an internal codecalc defect as "install a
-    /// runtime", which is the wrong remedy for a caller to receive.
+    /// other outcome, INCLUDING this runner failing to set up its own I/O:
+    /// that is `runner_error`, because "install a runtime" is the wrong remedy
+    /// for a full disk.
     ///
     /// `execute()` copies this text into the envelope's `error` field and
     /// reports `exit_code: null` (see docs/contract/README.md's "`null`
@@ -888,6 +890,20 @@ struct StepResult {
     /// spawn failure here populated only `stderr`, `ensure_code` had no
     /// message to match, and the result came back classified `internal`.
     spawn_error: Option<String>,
+    /// Set ONLY when this runner could not create its own stdin/stdout/stderr
+    /// files, so nothing was started. Like `spawn_error` it becomes the
+    /// envelope's `error` with `exit_code: null`. The text is fixed and worded
+    /// to match none of `codecalc/errors.py`'s message hints, so it classifies
+    /// as `internal`; the folder and the OS reason ("Too many open files"
+    /// would match a hint) go to `stderr`.
+    runner_error: Option<String>,
+}
+
+impl StepResult {
+    /// Why nothing was started, if nothing was.
+    fn not_started(&self) -> Option<&str> {
+        self.spawn_error.as_deref().or(self.runner_error.as_deref())
+    }
 }
 
 /// The two extra-environment inputs `run_step` layers on top of the
@@ -954,6 +970,39 @@ fn strict_profile_active() -> bool {
     }
 }
 
+/// `error` when this runner fails to set up a run's own input and output. See
+/// `StepResult::runner_error` for why it is one fixed sentence.
+fn runner_error_text(tag: &str) -> String {
+    format!("codecalc could not set up its own I/O for the {tag} phase; stderr has the reason")
+}
+
+/// The step result when this runner could not set up its own I/O, so nothing was
+/// started. NOT a missing runtime: see `StepResult::runner_error`.
+fn runner_failed(tag: &str, why: String) -> StepResult {
+    StepResult {
+        exit_code: -2,
+        signal: None,
+        stdout: String::new(),
+        stderr: why,
+        timed_out: false,
+        cpu_ms: 0,
+        peak_memory_kb: 0,
+        // None, not an error: nothing was ever written, so there is no output
+        // we failed to READ. The cause is in stderr and exit_code -2 makes this
+        // ok=false regardless.
+        output_truncated: false,
+        output_error: None,
+        unenforced: Vec::new(),
+        // None, not Some(0). No program ran, so there is no program output to
+        // have counted — and the stderr above is OUR sentence, not the child's.
+        // Reporting 0 would be a measurement of something that never happened.
+        stdout_bytes: None,
+        stderr_bytes: None,
+        spawn_error: None,
+        runner_error: Some(runner_error_text(tag)),
+    }
+}
+
 fn run_step(
     argv: &[String],
     io_dir: &Path,
@@ -974,53 +1023,33 @@ fn run_step(
     // the reproduced symlink-follow this closes) — `O_EXCL`/`CREATE_NEW`
     // refuses ANY pre-existing entry at the final path component
     // atomically, same guarantee as the source-file write above.
-    let _ = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&in_path)
-        .and_then(|mut f| f.write_all(stdin_data));
+    //
+    // A failed stdin write is a set-up failure like the rest: it used to be
+    // ignored, and on a full disk the program then ran on part of its input.
+    let create = |path: &Path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    };
+    let opened = create(&in_path)
+        .and_then(|mut f| f.write_all(stdin_data))
+        .and_then(|()| {
+            Ok((
+                create(&out_path)?,
+                create(&err_path)?,
+                fs::File::open(&in_path)?,
+            ))
+        });
 
     // Previously `.expect(...)` — a panic here produced NO JSON on stdout, so the
     // Python caller saw only "executor produced invalid output" with the real
     // cause (an unwritable workdir) nowhere to be found.
-    let (out_f, err_f, in_f) = match (
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&out_path),
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&err_path),
-        fs::File::open(&in_path),
-    ) {
-        (Ok(o), Ok(e), Ok(i)) => (o, e, i),
-        _ => {
-            return StepResult {
-                exit_code: -2,
-                signal: None,
-                stdout: String::new(),
-                stderr: format!("cannot create I/O files in {}", io_dir.display()),
-                timed_out: false,
-                cpu_ms: 0,
-                peak_memory_kb: 0,
-                // None, not an error: nothing was ever written, so there is no
-                // output we failed to READ. The cause is already in stderr and
-                // exit_code -2 makes this ok=false regardless.
-                output_truncated: false,
-                output_error: None,
-                unenforced: Vec::new(),
-                // None, not Some(0). No program ran, so there is no program
-                // output to have counted — and the stderr above is OUR
-                // sentence, not the child's. Reporting 0 would be a
-                // measurement of something that never happened.
-                stdout_bytes: None,
-                stderr_bytes: None,
-                // NOT a missing runtime — this runner's OWN scratch files
-                // could not be created. See this field's doc comment on
-                // `StepResult` for why the two must stay distinguishable.
-                spawn_error: None,
-            };
+    let (out_f, err_f, in_f) = match opened {
+        Ok(files) => files,
+        Err(e) => {
+            let why = format!("cannot create I/O files in {}: {e}", io_dir.display());
+            return runner_failed(tag, why);
         }
     };
 
@@ -1075,6 +1104,11 @@ fn run_step(
     let resolved = resolve_limits(limits);
     let waited = match platform::spawn_and_wait(cmd, &resolved, raw_stdio) {
         Ok(w) => w,
+        // No descriptor left for the launch itself. The runtime was never
+        // reached, so its name does not belong in the answer.
+        Err(e) if platform::out_of_descriptors(&e) => {
+            return runner_failed(tag, format!("cannot start the {tag} phase: {e}"));
+        }
         Err(e) => {
             // The one case (of the two early returns in this function) that
             // means "install a runtime" rather than "codecalc has a bug" —
@@ -1107,6 +1141,7 @@ fn run_step(
                 stdout_bytes: None,
                 stderr_bytes: None,
                 spawn_error: Some(detail),
+                runner_error: None,
             };
         }
     };
@@ -1169,6 +1204,7 @@ fn run_step(
         // The process spawned (we got this far), so this is not a missing
         // runtime by definition.
         spawn_error: None,
+        runner_error: None,
     }
 }
 
@@ -1338,8 +1374,8 @@ fn verdict(sr: &StepResult, limits: &Limits) -> &'static str {
 /// The `exit_code` JSON value for a step result.
 ///
 /// `null` means "this process never produced a real exit status" — it was
-/// never spawned at all (`spawn_error`), the SAME reason a missing runtime
-/// reports `null` (see `spawn_error`'s own doc comment on `StepResult`).
+/// never spawned at all, because the runtime is missing (`spawn_error`) or
+/// because this runner could not set up its own I/O (`runner_error`).
 ///
 /// A process that spawned and was then killed BY A SIGNAL (SIGSEGV, the OOM
 /// killer's SIGKILL, ...) is a DIFFERENT case: it did stop, just not via
@@ -1354,7 +1390,7 @@ fn verdict(sr: &StepResult, limits: &Limits) -> &'static str {
 /// with the fallback, which already used `-N`. `-N` is the direction this
 /// aligns to: it names WHICH signal; `null` names nothing.
 fn exit_code_json(sr: &StepResult) -> serde_json::Value {
-    if sr.spawn_error.is_some() {
+    if sr.not_started().is_some() {
         serde_json::Value::Null
     } else if let Some(signal) = sr.signal {
         serde_json::Value::from(-i64::from(signal))
@@ -1722,11 +1758,11 @@ fn execute(
                 // this mirrors.
                 "spawn_error": sr.spawn_error.as_deref(),
             });
-            // Present ONLY for a missing/uninstalled compiler — absent on an
+            // Present ONLY when no compiler was started — absent on an
             // ordinary compile error (bad source, nonzero `gcc` exit), which
             // is a request that reached a real toolchain and failed on its
             // own terms. See `spawn_error`'s doc comment on `StepResult`.
-            if let Some(err) = &sr.spawn_error {
+            if let Some(err) = sr.not_started() {
                 result["error"] = json!(err);
             }
             if workdir.is_none() {
@@ -1879,11 +1915,11 @@ fn execute(
         // ALWAYS present, internal to this JSON handshake only.
         "spawn_error": sr.spawn_error.as_deref(),
     });
-    // Present ONLY for a missing/uninstalled runtime — absent on an
+    // Present ONLY when no program was started — absent on an
     // ordinary program failure (nonzero exit, a caught signal, a timeout),
     // which is a request that reached a real interpreter and failed on its
     // own terms. See `spawn_error`'s doc comment on `StepResult`.
-    if let Some(err) = &sr.spawn_error {
+    if let Some(err) = sr.not_started() {
         result["error"] = json!(err);
     }
     if workdir.is_none() {
@@ -1998,7 +2034,22 @@ fn main() {
     }
 
     if let Some(path) = stdin_file {
-        stdin_data = fs::read_to_string(&path).unwrap_or_default();
+        match fs::read_to_string(&path) {
+            Ok(data) => stdin_data = data,
+            // Refused, not run on an empty stdin: the answer would look like the
+            // program's answer to the input the caller sent.
+            Err(e) => {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "error": runner_error_text("run"),
+                        "stderr": format!("cannot read stdin from {path}: {e}"),
+                    })
+                );
+                return;
+            }
+        }
     }
 
     let mut code = String::new();

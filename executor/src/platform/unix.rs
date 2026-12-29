@@ -1,6 +1,7 @@
 //! Unix sandbox: rlimits applied in the child, process-group kill, wait4 rusage.
 
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -560,6 +561,95 @@ pub fn no_net_kernel_enforcement_available() -> bool {
     false
 }
 
+/// What the run loop sleeps on between two looks at the child.
+///
+/// It used to be a bare 10 ms sleep, so a program's end was noticed at the next
+/// tick: 12.0 and 18.8 ms programs were both reported as 21 ms. This sleeps on
+/// the exit itself — a pidfd on Linux, a kqueue on macOS. It only ever decides
+/// WHEN the loop looks again. `waitid` still decides whether the child is gone
+/// and the loop still owns the deadline and the kill, so a wake-up that comes
+/// early, late or not at all cannot weaken either.
+struct ExitWatch {
+    /// None where the kernel has neither (Linux before 5.3, a container policy
+    /// that refuses pidfd_open): the loop then ticks as it always did.
+    fd: Option<OwnedFd>,
+    tick: Duration,
+}
+
+impl ExitWatch {
+    fn new(pid: libc::pid_t) -> Self {
+        #[cfg(target_os = "linux")]
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
+        #[cfg(target_os = "macos")]
+        let raw = {
+            let _ = pid; // named in wait(), where the filter is registered
+            unsafe { libc::kqueue() }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let raw = {
+            let _ = pid;
+            -1
+        };
+        ExitWatch {
+            // SAFETY: a non-negative result is a descriptor nothing else owns.
+            fd: (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) }),
+            tick: Duration::from_millis(10),
+        }
+    }
+
+    /// Return once the child has probably exited, and never later than `left`.
+    fn wait(&mut self, pid: libc::pid_t, left: Duration) {
+        let Some(fd) = &self.fd else {
+            std::thread::sleep(self.tick.min(left));
+            return;
+        };
+        match Self::block(fd.as_raw_fd(), pid, left) {
+            0 => {} // `left` ran out; the loop checks the clock
+            r if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
+            // The exit was announced, or the watch is broken. Either way it has
+            // nothing more to say, and asking again would return at once: that
+            // is a busy loop whenever waitid is not ready yet, which macOS allows
+            // for a moment and a traced child can stretch for as long as it
+            // likes. So the descriptor goes and short ticks finish the job.
+            _ => {
+                self.fd = None;
+                self.tick = Duration::from_millis(1);
+            }
+        }
+    }
+
+    /// poll/kevent's own return value: 0 on timeout, -1 on error, else ready.
+    #[cfg(target_os = "macos")]
+    fn block(fd: RawFd, pid: libc::pid_t, left: Duration) -> libc::c_int {
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        event.ident = pid as libc::uintptr_t;
+        event.filter = libc::EVFILT_PROC;
+        event.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        event.fflags = libc::NOTE_EXIT;
+        let mut out: libc::kevent = unsafe { std::mem::zeroed() };
+        let timeout = libc::timespec {
+            // Capped: kevent rejects a tv_sec it considers absurd.
+            tv_sec: left.as_secs().min(86_400) as libc::time_t,
+            tv_nsec: left.subsec_nanos() as libc::c_long,
+        };
+        // Registering a child that has already exited reports ESRCH as an event
+        // in `out`, so that case returns 1 like any other exit.
+        unsafe { libc::kevent(fd, &event, 1, &mut out, 1, &timeout) }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn block(fd: RawFd, _pid: libc::pid_t, left: Duration) -> libc::c_int {
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Rounded UP: rounding down would spin through the last millisecond.
+        let ms = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as libc::c_int;
+        unsafe { libc::poll(&mut p, 1, ms) }
+    }
+}
+
 pub fn spawn_and_wait(
     mut cmd: Command,
     limits: &ResolvedLimits,
@@ -651,6 +741,8 @@ pub fn spawn_and_wait(
     // unless it is seen to have ended by itself.
     let mut unreaped_status: libc::c_int = libc::SIGKILL;
     let pid = child.id() as libc::pid_t;
+    let timeout = Duration::from_secs(limits.timeout_secs);
+    let mut watch = ExitWatch::new(pid);
 
     // Looks without reaping: the pid, and with it the group's id, stays the
     // child's until everything below that uses it is done.
@@ -670,11 +762,14 @@ pub fn spawn_and_wait(
         } else if unsafe { info.si_pid() } == pid {
             unreaped_status = ended_status(&info);
             break;
-        } else if start.elapsed() >= Duration::from_secs(limits.timeout_secs) {
-            timed_out = true;
-            break;
+        } else {
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                timed_out = true;
+                break;
+            }
+            watch.wait(pid, left);
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
 
     // On a timeout and (#207) on a NORMAL exit too: a payload that backgrounds
@@ -838,5 +933,136 @@ mod reap_tests {
             assert!(reap_within(pid, REAP_LIMIT, &mut status, &mut rusage));
             assert_eq!(ended_status(&info), status, "{script}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use std::process::Stdio;
+
+    fn limits(timeout_secs: u64) -> ResolvedLimits {
+        ResolvedLimits {
+            timeout_secs,
+            cpu_secs: timeout_secs + 5,
+            memory_bytes: 1 << 41,
+            fsize_bytes: 1 << 28,
+            nofile: 256,
+            max_processes: 1 << 20,
+            no_net: false,
+        }
+    }
+
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    }
+
+    /// Does THIS host refuse a pidfd (Linux before 5.3, a container policy)? The
+    /// loop then ticks by design, so the tests of the exit watch have no subject.
+    /// Asked of the kernel, not of `ExitWatch`, or a broken watch would skip the
+    /// tests that exist to catch it.
+    fn skip_without_exit_watch(test: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+            if fd < 0 {
+                let why = io::Error::last_os_error();
+                eprintln!("SKIP {test}: pidfd_open refused ({why})");
+                return true;
+            }
+            unsafe { libc::close(fd as libc::c_int) };
+        }
+        let _ = test;
+        false
+    }
+
+    /// A tick shows as lateness that DEPENDS on the length: programs a quarter
+    /// of a tick apart end at the same tick. Starting a process costs every
+    /// length the same, so the spread leaves the speed of the runner out of it.
+    /// Best of ten, interleaved; three attempts, because noise only adds spread
+    /// while a tick puts it there every time.
+    #[test]
+    fn a_short_run_is_noticed_when_it_ends_not_at_the_next_tick() {
+        if skip_without_exit_watch("a_short_run_is_noticed_when_it_ends") {
+            return;
+        }
+        let lengths = [12_000u64, 14_500, 17_000, 19_500];
+        let mut late = Vec::new();
+        for _ in 0..3 {
+            let mut fastest = [u64::MAX; 4];
+            for _ in 0..10 {
+                for (best, us) in fastest.iter_mut().zip(lengths) {
+                    let cmd = sh(&format!("exec sleep 0.0{us}"));
+                    let t = Instant::now();
+                    let w = spawn_and_wait(cmd, &limits(10), Default::default()).unwrap();
+                    *best = (*best).min(t.elapsed().as_micros() as u64);
+                    assert_eq!((w.exit_code, w.signal, w.timed_out), (0, None, false));
+                }
+            }
+            late = fastest.iter().zip(lengths).map(|(t, us)| t - us).collect();
+            if late.iter().max().unwrap() - late.iter().min().unwrap() < 4_000 {
+                return;
+            }
+        }
+        panic!("microseconds late, by program length {lengths:?}: {late:?}");
+    }
+
+    /// The clock still ends the run on time and still takes the whole group.
+    #[test]
+    fn the_timeout_fires_on_time_and_takes_the_grandchild() {
+        let pidfile = std::env::temp_dir().join(format!("codecalc-wait-{}", std::process::id()));
+        let script = format!("sleep 30 & echo $! > '{}'; sleep 30", pidfile.display());
+        let t = Instant::now();
+        let w = spawn_and_wait(sh(&script), &limits(1), Default::default()).unwrap();
+        let took = t.elapsed();
+        assert!(w.timed_out);
+        assert_eq!(w.signal, Some(libc::SIGKILL));
+        assert!(took >= Duration::from_secs(1), "killed early: {took:?}");
+        assert!(took < Duration::from_secs(3), "killed late: {took:?}");
+        let grandchild: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pidfile);
+        assert!(grandchild > 1);
+        // SIGKILL is sent, not awaited, and init reaps the orphan.
+        let gone = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            unsafe { libc::kill(grandchild, 0) == -1 }
+        });
+        assert!(gone, "grandchild {grandchild} outlived the timeout");
+    }
+
+    /// Without a pidfd or a kqueue the loop must still tick, and a watch that
+    /// has announced the exit must not be asked again.
+    #[test]
+    fn a_watch_that_cannot_block_falls_back_to_ticking() {
+        let mut none = ExitWatch {
+            fd: None,
+            tick: Duration::from_millis(10),
+        };
+        let t = Instant::now();
+        none.wait(1, Duration::from_secs(30));
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(10) && took < Duration::from_secs(5));
+
+        if skip_without_exit_watch("an announced exit is not asked for again") {
+            return;
+        }
+        let mut child = sh("exit 0").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut watch = ExitWatch::new(pid);
+        assert!(watch.fd.is_some(), "this OS should offer an exit watch");
+        let t = Instant::now();
+        watch.wait(pid, Duration::from_secs(30));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(watch.fd.is_none());
+        child.wait().unwrap();
     }
 }

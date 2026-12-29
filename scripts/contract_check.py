@@ -136,6 +136,16 @@ check("unknown language: structured error",
       d.get("ok") is False and "unknown language" in str(d.get("error", "")),
       f"-> {str(d.get('error'))[:60]!r}")
 
+# ── a value arrives as it was sent, quoting included ────────────────────────
+# Windows has one command LINE, which the caller quotes and the binary splits
+# again; POSIX passes the list. The file does not exist, so the answer names the
+# path as the parser got it, and no runtime is needed.
+AWKWARD = 'no such "dir"/a  b --timeout 1 %PATH% $HOME \'x\' é\\'
+d = run(["--lang", lang, "--stdin-file", AWKWARD, "--timeout", "10"])
+check("argv: spaces, quotes and a trailing backslash survive",
+      f"cannot read stdin from {AWKWARD}: " in str(d.get("stderr", "")),
+      f"-> {str(d.get('stderr'))[:120]!r}")
+
 # ── 7. executed code cannot read the executor's environment ─────────────────
 # AUDIT.md CRITICAL-02. The allowlist is enforced at spawn time, so it can only
 # be verified by running the binary with a secret in ITS environment.

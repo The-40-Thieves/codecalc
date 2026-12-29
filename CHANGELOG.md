@@ -10,9 +10,9 @@ This project versions **two** things, and they are not the same number.
 | What | Where | Current |
 |---|---|---|
 | The **package** — the tool surface, the CLI, the Python API | `pyproject.toml`, `executor/Cargo.toml`, this file | see `version` in [`pyproject.toml`](pyproject.toml) — this cell is not re-typed on every release |
-| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.23.0` |
+| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.25.0` |
 
-The contract is at `1.23.0` and the package is at `0.x` because those claims are
+The contract is at `1.25.0` and the package is at `0.x` because those claims are
 genuinely different. The result contract has a published JSON Schema, a
 documented MAJOR/MINOR/PATCH policy, a twelve-month deprecation window, and a
 gate that fails if the schema drifts from the code — it is stable and says so.
@@ -136,6 +136,12 @@ behind it.
 ### Fixed
 
 - **`calc_exact` accepts `//` inside a larger expression again (`codecalc/exact.py`, THE-2121):** `7//2 + 1` failed with an internal error, and `7//2` alone was marked `exact: false`. A floor division now gives a rational marked exact, like `7%2`. No published release had the internal error.
+
+- **`duration_ms` follows a program's real run time (`executor/src/platform/unix.rs`, `codecalc/executor.py`, THE-2133):** the executor checked every 10 ms (20 ms in the Python fallback) whether a program had finished, so programs of 12 ms and 19 ms were both reported as 21 ms. On Linux and macOS it now waits for the exit itself.
+- **`list_languages` looks for runtimes where a run looks (`executor/src/main.rs`, `codecalc/registry.py`, THE-2166):** on `CODECALC_RUNTIME_PATH` when it is set, as `doctor` and every run already did. It used the server's own `PATH`, so it could offer a language that could not run and hide one that could. Relative folders in `CODECALC_RUNTIME_PATH` are no longer counted, because a run starts in its own folder and cannot use them.
+- **A `CODECALC_EXEC_BIN` in a folder codecalc may not read no longer stops it from starting (`codecalc/executor.py`, THE-2166)** on Python below 3.14. It counts as no usable binary; `CODECALC_REQUIRE_NATIVE=1` still refuses, naming the path.
+- **A run whose own input and output cannot be set up says so (`executor/src/main.rs`, `codecalc/executor.py`, THE-1000):** on a full disk or without a free file descriptor the result has `code: internal` and `exit_code: null`, and `stderr` gives the reason. It used to look like a program killed by Ctrl-C on the native backend and like a missing runtime on the fallback. A stdin that cannot be stored in full or read back stops the run instead of being cut short or left empty. Result contract `1.25.0`.
+- **`codecalc doctor` says why a tool that is there cannot run (`codecalc/doctor.py`, THE-2214):** an executable named pipe with a runtime's name was listed as installed, by the fallback's `list_languages` too. Where a language needs two tools and the second is there but cannot run, doctor gives the reason instead of "not found".
 
 - **The algebra tools no longer guess at names and missing parentheses (`evaluate_expression`, `algebraic_equiv`, `matrix`, `symbolic`; THE-2130, THE-2211):** unknown names were split into letters, so `abs(x)` returned `a*b*s*x`, `log10(1000)` returned `10000*g*l*o`, `x1 + x2` returned `3*x`, and `rate` was identical to `tear`; `2 sin x cos x` was read as `2*sin(x*cos(x))`; all with `ok: true`. `abs`, `ceil`, `min`, `max`, `log10`, `log2`, `arcsin`, `arccos`, `arctan` and `sin^2 x` now work, and `2x`, `2(x+1)`, `x y`, `sin x` and `sin 2x` mean what they did. **Changed for callers:** `xy` is one name, so write `x*y`, and `a*x^2` rather than `ax^2`; a result with such a name lists it in `note`. The request is refused if it also uses `x` and `y`, or asks for a variable that only occurs inside a longer name, as in `diff(ax^2, x)`. One letter before a parenthesis is a product, as in `P(1+r)`, and `note` says so, except `f`, `g`, `h`, `F`, `G` and `H`, and `y` or `u` in `y(x)`, `y(t)`, `u(x)` and `u(t)`; a call of any other unknown function is refused. A function without parentheses is refused where more than one reading is possible, such as `sin x*y`. `S(1+r)`, `N(1-p)`, and `N(...)` in a request that uses `n` are refused, because SymPy's `S()` and `N()` would drop the factor; `N(pi)` and `S(1)/3` are unchanged, and `N(x/2)` is evaluated with a `note`. Solving for a name SymPy defines, such as `E`, is refused instead of answering "no solutions".
 

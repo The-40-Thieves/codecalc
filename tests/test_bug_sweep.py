@@ -14,7 +14,10 @@ import math
 import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from fractions import Fraction
 
@@ -533,6 +536,52 @@ finally:
         os.environ.pop("CODECALC_REQUIRE_NATIVE", None)
     else:
         os.environ["CODECALC_REQUIRE_NATIVE"] = _orig_env
+
+# A CODECALC_EXEC_BIN that cannot even be looked at is one more unusable binary.
+# Before Python 3.14 `Path.is_file()` raises for a path inside a folder this user
+# may not read, and that escaped from the module-scope lookup, so importing
+# codecalc.executor died and doctor could not start to say why. The over-long
+# name takes the same route for every user, root included.
+_locked = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-locked-"))
+_unlookable = {"an over-long name": str(_locked / ("x" * 300))}
+if hasattr(os, "geteuid") and os.geteuid() != 0:
+    (_locked / "shut").mkdir(mode=0)
+    _unlookable["a folder we may not read"] = str(_locked / "shut" / "codecalc-exec")
+_saved_exec_env = {k: os.environ.get(k) for k in ("CODECALC_EXEC_BIN", "CODECALC_REQUIRE_NATIVE")}
+_saved_candidates = executor._binary_candidates
+try:
+    for _why, _path in _unlookable.items():
+        _p = subprocess.run([sys.executable, "-c", "import codecalc.executor"],
+                            cwd=pathlib.Path(__file__).resolve().parents[1],
+                            env={**os.environ, "CODECALC_EXEC_BIN": _path,
+                                 "CODECALC_REQUIRE_NATIVE": "0"},
+                            capture_output=True, text=True, timeout=120)
+        check(f"CODECALC_EXEC_BIN with {_why}: codecalc still imports",
+              _p.returncode == 0, f"-> {_p.stderr.strip()[-200:]}")
+        # No other binary to fall through to, so REQUIRE_NATIVE has to refuse.
+        os.environ["CODECALC_EXEC_BIN"] = _path
+        os.environ["CODECALC_REQUIRE_NATIVE"] = "1"
+        executor._binary_candidates = lambda _path=_path: [_path]
+        try:
+            executor._rust = executor._rust_binary()
+            executor._require_native_or_die()
+            _said = "did not raise"
+        except (RuntimeError, OSError) as exc:
+            _said = f"{type(exc).__name__}: {exc}"
+        check("  ...and CODECALC_REQUIRE_NATIVE=1 refuses, naming the path",
+              _said.startswith("RuntimeError") and f"$CODECALC_EXEC_BIN ({_path})" in _said,
+              f"-> {_said[:200]}")
+finally:
+    executor._rust = _orig_rust
+    executor._binary_candidates = _saved_candidates
+    for _k, _v in _saved_exec_env.items():
+        if _v is None:
+            os.environ.pop(_k, None)
+        else:
+            os.environ[_k] = _v
+    if len(_unlookable) > 1:
+        (_locked / "shut").chmod(0o700)
+    shutil.rmtree(_locked, ignore_errors=True)
 
 # ...and the check is actually WIRED at import time, not just defined and
 # never called — the same "defined but dead" gap scripts/check_parity.py

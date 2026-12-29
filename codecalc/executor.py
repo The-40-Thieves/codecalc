@@ -21,6 +21,7 @@ enforced.
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -102,14 +103,18 @@ def _binary_candidates() -> list[str]:
     return [str(root / n) for root in roots for n in names]
 
 
+def _usable_binary(path: str) -> bool:
+    """`os.access` FIRST: it answers False for a path inside a folder this user
+    may not read, where `Path.is_file` RAISES before Python 3.14. This runs at
+    import, so that took doctor down with it."""
+    return os.access(path, os.X_OK) and Path(path).is_file()
+
+
 def _rust_binary() -> str | None:
     env = os.environ.get("CODECALC_EXEC_BIN")
-    if env and Path(env).is_file() and os.access(env, os.X_OK):
+    if env and _usable_binary(env):
         return env
-    for cand in _binary_candidates():
-        if Path(cand).is_file() and os.access(cand, os.X_OK):
-            return cand
-    return None
+    return next(filter(_usable_binary, _binary_candidates()), None)
 
 
 # ── Python fallback (used only when the Rust binary is absent) ─────────────
@@ -439,7 +444,7 @@ def _reap_group(proc: subprocess.Popen) -> None:
     `proc.pid` IS the process group id: `start_new_session=True` at spawn (or
     `CREATE_NEW_PROCESS_GROUP` on Windows) makes this child a new session/job
     leader, so pgid == pid by construction. That is what makes this safe to
-    call after `proc.poll()` has already reaped the leader on the normal-exit
+    call after `proc.wait()` has already reaped the leader on the normal-exit
     path — `os.getpgid(proc.pid)` would raise ProcessLookupError on an
     already-reaped pid before the signal was ever sent; the numeric id needs
     no live process to look up.
@@ -742,29 +747,37 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
             threading.Thread(target=out_reader.drain, daemon=True),
             threading.Thread(target=err_reader.drain, daemon=True),
         ]
-        for t in threads:
-            t.start()
-
-        # Polled, so the wall clock is checked on a fixed tick. The only kill
-        # left in this loop is the wall-clock timeout.
-        deadline = time.monotonic() + timeout
-        timed_out = False
-        while proc.poll() is None:
-            if time.monotonic() >= deadline:
-                timed_out = True
-                _kill_group(proc)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    # Killed but not gone yet; the caller is not kept waiting.
-                    pass
-                break
-            time.sleep(0.02)
+        # A thread blocks on the child and this one waits for the thread, so the
+        # end of the run is noticed when it happens. This was a 20 ms polling
+        # loop, which rounded every short run up to the next tick, and
+        # `proc.wait(timeout=...)` is itself a polling loop on POSIX before
+        # Python 3.15. The only kill here is still the wall-clock timeout.
+        waiter = threading.Thread(target=proc.wait, daemon=True)
+        try:
+            for t in (*threads, waiter):
+                t.start()
+        except BaseException:
+            # "can't start new thread": the program is already running, and with
+            # this frame gone nothing would hold its clock or drain its pipes.
+            _kill_group(proc)
+            _reap_group(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                # Killed but not gone yet; the caller is not kept waiting.
+                pass
+            raise
+        waiter.join(min(timeout, threading.TIMEOUT_MAX))
+        timed_out = waiter.is_alive()
+        if timed_out:
+            _kill_group(proc)
+            # Bounded: if it is killed but not gone yet, the caller is not kept
+            # waiting.
+            waiter.join(timeout=5)
 
         # #207: reap the whole group here, unconditionally, covering the
-        # NORMAL-exit case the loop above never touches — `proc.poll()` turns
-        # non-None almost immediately for a payload that just backgrounds a
-        # child and returns 0, so neither branch above ever runs.
+        # NORMAL-exit case the timeout above never touches: a payload that
+        # just backgrounds a child and returns 0 ends the wait at once.
         #
         # Placed BEFORE the thread joins below, not after: a descendant that
         # does not redirect its own stdout/stderr inherits proc's pipe fds
@@ -1106,6 +1119,14 @@ def _fallback_budget_exhausted(name: str, *, compile_ms: int, total_ms: int,
             "backend": "python"}
 
 
+#: `error` when codecalc fails to set up a run's own input and output. Kept equal
+#: to main.rs's `runner_error`, and worded to match none of errors.py's message
+#: hints, so it classifies as `internal`. The reason is in `stderr`: "Too many
+#: open files" would match one and tell the caller to raise a ceiling.
+_RUNNER_IO_ERROR = ("codecalc could not set up its own I/O for the {phase} phase; "
+                    "stderr has the reason")
+
+
 def _runtime_unavailable_result(name: str, phase: str, argv: list[str], exc: OSError,
                                 workdir: str, started: float, no_net: bool) -> dict:
     """The documented result shape for a runtime/compiler that failed to spawn.
@@ -1123,6 +1144,11 @@ def _runtime_unavailable_result(name: str, phase: str, argv: list[str], exc: OSE
     """
     missing = argv[0] if argv else "?"
     detail = f"runtime unavailable for the {phase} phase of {name!r}: {missing!r} ({exc})"
+    error = detail
+    if exc.errno in (errno.EMFILE, errno.ENFILE):
+        # Popen could not open its pipes, so the runtime was never looked at.
+        detail = f"cannot create I/O pipes: {exc}"
+        error = _RUNNER_IO_ERROR.format(phase=phase)
     elapsed_ms = int((time.monotonic() - started) * 1000)
     return {
         "ok": False, "language": name, "phase": phase,
@@ -1155,7 +1181,7 @@ def _runtime_unavailable_result(name: str, phase: str, argv: list[str], exc: OSE
         "stdout_bytes": None,
         "stderr_bytes": None,
         "backend": "python",
-        "error": detail,
+        "error": error,
     }
 
 
@@ -1390,7 +1416,7 @@ def _resolve_argv0(cmd: str) -> str | None:
     anyway (a fast compile failure where a timeout was expected). With
     the absolute path in `argv[0]`, the loader has nothing left to search.
     """
-    return shutil.which(cmd, path=registry.runtime_path())
+    return registry.which(cmd)
 
 
 def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10,
@@ -1644,7 +1670,8 @@ def _require_native_or_die() -> None:
         return
     raise RuntimeError(
         f"{REQUIRE_NATIVE_ENV} is set, but no usable codecalc-exec binary was "
-        f"found (checked $CODECALC_EXEC_BIN and {_binary_candidates()}). "
+        f"found (checked $CODECALC_EXEC_BIN ({os.environ.get('CODECALC_EXEC_BIN') or 'not set'}) "
+        f"and {_binary_candidates()}). "
         "The Python fallback cannot enforce no_net and is not the sandbox this "
         "variable asks for, so codecalc refuses to start rather than downgrade "
         "silently. Build the Rust executor (README: 'Build the Rust core'), "
@@ -1987,8 +2014,13 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                     # spawn failure at all, and stopped being load-bearing
                     # the moment `exit_code == -2` became the real gate.
                     stderr_text = str(result.get("stderr") or "")
-                    result["error"] = stderr_text or (
-                        f"runtime unavailable for the {result['phase']} phase")
+                    # One other failure used the same sentinel: the binary not
+                    # being able to create its own I/O files.
+                    if stderr_text.startswith("cannot create I/O files"):
+                        result["error"] = _RUNNER_IO_ERROR.format(phase=result["phase"])
+                    else:
+                        result["error"] = stderr_text or (
+                            f"runtime unavailable for the {result['phase']} phase")
                     # The Rust-internal spawn sentinel carries no meaning to
                     # a caller, who has no way to know it is not a real exit
                     # status. This backend's own payload no longer uses it
@@ -2256,7 +2288,9 @@ def probe() -> dict:
         except Exception:
             # Native probe failed or unavailable; fall through to Python runtime probe.
             pass
-    # Python fallback: check the primary command of each language
+    # Python fallback: check the primary command of each language, on the SANDBOX
+    # PATH — the one doctor and every real run use. This server's own PATH can
+    # hold tools the sandbox cannot reach, and miss the ones it can.
     out = {}
     for name, entry in registry.LANGUAGES.items():
         # A plan the platform cannot run is unavailable regardless of what is
@@ -2267,15 +2301,9 @@ def probe() -> dict:
             out[name] = False
             continue
         if name in registry.SHELL_WRAPPED:
-            # Resolved against the SANDBOX PATH, same as doctor's
-            # _runtime_status — executed code runs on runtime_path(), so
-            # probing the server's ambient PATH would report tools the
-            # sandbox cannot actually reach (caught by a restricted-PATH
-            # simulation of a hosted runner).
-            sandbox_path = registry.runtime_path()
             tool = registry.WRAPPED_TOOL[name]
-            out[name] = (shutil.which(tool, path=sandbox_path) is not None
-                         and shutil.which("bash", path=sandbox_path) is not None)
+            out[name] = (registry.which(tool) is not None
+                         and registry.which("bash") is not None)
             continue
         # The compile tool when there is a compile step, otherwise what `run`
         # launches; `secondary_command` below is the second check.
@@ -2285,7 +2313,7 @@ def probe() -> dict:
             cmd = "bash"
         if cmd.startswith(("bash", "sh")):
             cmd = "bash"
-        resolved = shutil.which(cmd) is not None
+        resolved = registry.which(cmd) is not None
         # A plan whose `run` step needs a SECOND, different tool (kotlin:
         # `kotlinc` resolving says nothing about whether `java` is present)
         # is not available until THAT resolves too — see
@@ -2294,6 +2322,6 @@ def probe() -> dict:
         # tests/test_platform_contract.py gates.
         secondary = registry.secondary_command(entry)
         if resolved and secondary is not None:
-            resolved = shutil.which(secondary) is not None
+            resolved = registry.which(secondary) is not None
         out[name] = resolved
     return out

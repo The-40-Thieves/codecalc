@@ -1828,11 +1828,13 @@ if executor._rust:
     # never grown -- see _align_sizes). So the runaway this guard bounds is
     # a real-cost program in the candidate role asked to catch up to a
     # baseline n that cleared the floor: the quadratic program plays the
-    # candidate, converging at n=2000, against a hand-built baseline that
+    # candidate, converging at n=20000, against a hand-built baseline that
     # validated n=2,000,000 (a size the quadratic program never chose).
-    _guard_after = optimization._timed(_QUAD_BASE, "c", [2000])
-    check("control: the (quadratic) candidate converges immediately at n=2000",
-          _guard_after.get("ok") is True and _guard_after["sizes"] == [2000],
+    # Not n=2000: that takes about 1 ms, and was over the floor only while the
+    # executor rounded it up to its 10 ms tick.
+    _guard_after = optimization._timed(_QUAD_BASE, "c", [20000])
+    check("control: the (quadratic) candidate converges immediately at n=20000",
+          _guard_after.get("ok") is True and _guard_after["sizes"] == [20000],
           f"-> {_guard_after}")
 
     _guard_before = {"ok": True, "sizes": [2_000_000], "durations_ms": [60.0],

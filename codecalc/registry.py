@@ -29,6 +29,8 @@ from __future__ import annotations
 import ntpath
 import os
 import shlex
+import shutil
+from pathlib import Path
 
 #: Env var an operator sets to pin the PATH executed code resolves runtimes on.
 #: Mirrored in executor/src/main.rs; scripts/check_parity.py gates that they match.
@@ -57,6 +59,30 @@ def runtime_path() -> str:
     return (os.environ.get(RUNTIME_PATH_ENV)
             or os.environ.get("PATH")
             or DEFAULT_RUNTIME_PATH)
+
+
+def search_path() -> str:
+    """The part of runtime_path() a runtime can be found on: absolute entries.
+
+    A run starts in its own folder, where a relative entry names somewhere else
+    than it does here. main.rs's `on_path` applies the same rule.
+    """
+    return os.pathsep.join(
+        d for d in runtime_path().split(os.pathsep) if Path(d).is_absolute())
+
+
+def which(cmd: str) -> str | None:
+    """`cmd` as a run finds it: the first executable FILE on search_path().
+
+    One folder at a time, because `shutil.which` also accepts an executable
+    named pipe, and a runtime in a later folder still counts then. main.rs's
+    `on_path` applies the same rule.
+    """
+    for directory in search_path().split(os.pathsep):
+        path = shutil.which(cmd, path=directory)
+        if path is not None and Path(path).is_file():
+            return path
+    return None
 
 
 #: The three RELIABILITY tiers, orthogonal to RUNTIME_STATES below.
