@@ -53,6 +53,19 @@ for expr in ("pi", "2*pi", "e", "tau"):
     check(f"{expr} says what was approximated", bool(r.get("approximated")))
 
 # sqrt has no exact rational form either — but sqrt(144)=12 IS the true answer.
+# THE-2121: Fraction // Fraction is a plain int, which no other operator took
+for _expr, _want in (("7//2", "3"), ("-7//2", "-4"), ("7//-2", "-4"), ("(1/3)//(1/7)", "2"),
+                     ("7//2 + 1", "4"), ("1 - 7//2", "-2"), ("(7//2)*2", "6"), ("(7//2)/2", "3/2"),
+                     ("7//2//2", "1"), ("(7//2) % 2", "1"), ("2**(7//2)", "8"), ("(7//2) & 1", "1"),
+                     ("1 << 7//2", "8"), ("-(7//2)", "-3"), ("~(7//2)", "-4"), ("abs(-7//2)", "4"),
+                     ("max(7//2, 1)", "3")):
+    _r = exact.eval_exact(_expr)
+    check(f"{_expr} is exactly {_want}",
+          (_r.get("value"), _r.get("exact"), _r.get("type")) == (_want, True, "rational"), f"-> {_r}")
+check("7//2 compares", exact.eval_exact("7//2 == 3").get("value") is True)
+check("7//0 is refused", exact.eval_exact("7//0").get("error") == "division by zero")
+check("a rounded pi under // is not claimed exact", exact.eval_exact("pi//1").get("exact") is False)
+
 check("sqrt(2) is not claimed exact", exact.eval_exact("sqrt(2)")["exact"] is False)
 check("sqrt(144) IS exact (integer result)", exact.eval_exact("sqrt(144)")["exact"] is True)
 check("1/3 is still exact", exact.eval_exact("1/3")["exact"] is True)
