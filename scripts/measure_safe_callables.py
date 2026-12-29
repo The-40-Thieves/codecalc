@@ -974,9 +974,15 @@ REGRESSION_MS_TOLERANCE = FAST_MS * 4.0
 SLOW_READINGS = 5
 
 
-def _only_slow(shape: dict) -> bool:
-    """Answered, with an answer of an allowed size."""
-    return shape["verdict"] == "OK" and shape["digits"] <= MAX_RESULT_DIGITS
+def _wrong(shape: dict) -> bool:
+    """No answer, or one that is too long. Arguments that a callable does not
+    take, or a platform that cannot set the probe up, say nothing about it."""
+    return shape["verdict"] in ("TIMEOUT", "CRASH") or (
+        shape["verdict"] == "OK" and shape["digits"] > MAX_RESULT_DIGITS)
+
+
+def _slow(shape: dict) -> bool:
+    return shape["verdict"] == "OK" and shape["ms"] >= REGRESSION_MS_TOLERANCE
 
 
 def _shard_id(num_shards: int = NUM_SHARDS) -> int:
@@ -1058,26 +1064,21 @@ def shard_check(num_shards: int = NUM_SHARDS) -> list[str]:
         bad_shapes = [
             s for s in result["shapes"]
             if s not in nondeterministic_shapes
-            and (s["verdict"] == "TIMEOUT"
-                 or s["verdict"] == "CRASH"
-                 or (s["verdict"] == "OK"
-                     and (s["ms"] >= REGRESSION_MS_TOLERANCE
-                          or (s["digits"] >= 0 and s["digits"] > MAX_RESULT_DIGITS))))
+            and (_wrong(s) or _slow(s))
         ]
-        if bad_shapes and all(_only_slow(s) for s in bad_shapes):
+        if bad_shapes and not any(map(_wrong, result["shapes"])):
             # A busy machine makes one reading slow. A name that did get slower
             # is slow every time, so its fastest reading decides. The answer
             # itself was right: a crash, a timeout or too many digits counts at
             # once, in a later reading too.
             for _ in range(SLOW_READINGS - 1):
                 shapes = measure_name(name, repeats=1)["shapes"]
-                wrong = [s for s in shapes if not _only_slow(s) and s["verdict"] != "SETUP_FAILED"]
+                wrong = [s for s in shapes if _wrong(s)]
                 if wrong:
                     bad_shapes = wrong
                     break
-                fast = {s["shape"] for s in shapes
-                        if _only_slow(s) and s["ms"] < REGRESSION_MS_TOLERANCE}
-                bad_shapes = [s for s in bad_shapes if s["shape"] not in fast]
+                slow = {s["shape"] for s in shapes if _slow(s)}
+                bad_shapes = [s for s in bad_shapes if s["shape"] in slow]
                 if not bad_shapes:
                     break
         if nondeterministic_shapes:

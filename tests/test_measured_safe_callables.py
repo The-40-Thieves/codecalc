@@ -101,6 +101,10 @@ if __name__ == "__main__":
     # wrong result is one at once.
     import measure_safe_callables as msc
 
+    # what a callable does not take, and what this platform cannot probe
+    others = [{"shape": v, "verdict": v, "ms": 0.0, "digits": 0}
+              for v in ("UNSUPPORTED_TYPE", "UNSUPPORTED_VALUE", "SETUP_FAILED")]
+
     def readings(*rows):
         """What shard_check says when each measurement of one name gives the next row, and how many it took."""
         left, real = list(rows), msc.measure_name
@@ -111,7 +115,7 @@ if __name__ == "__main__":
             verdict, ms, digits = left.pop(0) if name == only else ("OK", 1.0, 1)
             if name == only:
                 taken.append(name)
-            return {"shapes": [{"shape": "x", "verdict": verdict, "ms": ms, "digits": digits}]}
+            return {"shapes": [{"shape": "x", "verdict": verdict, "ms": ms, "digits": digits}, *others]}
         msc.measure_name, msc._shard_id = measure, lambda _=0: 0
         try:
             with contextlib.redirect_stdout(io.StringIO()):     # it prints what it finds
