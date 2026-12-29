@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -215,12 +216,30 @@ for expr, point, limit, left in (("Abs(x)/x", "0", "1", "-1"), ("1/x", "0", "oo"
     check(f"limit of {expr} at {point}: the two sides differ, and the result says so",
           r.get("limit") == limit and r.get("direction") == "right"
           and r.get("left_limit") == left and "no two-sided limit" in r.get("note", ""), f"-> {r}")
-for expr, point, limit in (("sin(x)/x", "0", "1"), ("1/x**2", "0", "oo"), ("sin(1/x)", "0", "AccumBounds(-1, 1)"),
+for expr, point, limit in (("sin(x)/x", "0", "1"), ("1/x**2", "0", "oo"), ("besselj(0, x)", "0", "1"),
                            ("(x**2-4)/(x-2)", "2", "4")):
     r = server.symbolic(op="limit", expr=expr, var="x", point=point)
     check(f"limit of {expr} at {point}: both sides agree",
           r.get("limit") == limit and r.get("direction") == "both"
           and "left_limit" not in r and "note" not in r, f"-> {r}")
+# "both" is a claim. SymPy's left value for a Piecewise is the right one, and
+# its zoo is an infinity without a sign, so neither may support it.
+for expr, point, limit, why in (
+    ("Piecewise((1, x<0), (2, True))", "0", "2", "Piecewise"),
+    ("Piecewise((x**2, x<1), (3*x, True))", "1", "3", "Piecewise"),
+    ("zeta(x)", "1", "zoo", "without a sign"), ("digamma(x)", "0", "zoo", "without a sign"),
+    ("sin(1/x)", "0", "AccumBounds(-1, 1)", "range"),
+    ("factorial(x)", "-1", "Limit(factorial(x), x, -1, dir='+')", "could not compute"),
+):
+    r = server.symbolic(op="limit", expr=expr, var="x", point=point)
+    check(f"limit of {expr} at {point}: the left side is not confirmed, and the result says why",
+          r.get("limit") == limit and r.get("direction") == "right" and "left_limit" not in r
+          and why in r.get("note", "") and "differ" not in r["note"], f"-> {r}")
+started = time.monotonic()
+r = server.symbolic(op="limit", expr="besseli(0, 1/x)", var="x", point="0")
+check("a left side that does not finish leaves the right-hand answer standing",
+      r.get("limit") == "oo" and r.get("direction") == "right" and "left" in r.get("note", "")
+      and time.monotonic() - started < 9, f"-> {time.monotonic() - started:.1f}s {r}")
 for point in ("oo", "-oo"):
     r = server.symbolic(op="limit", expr="1/x", var="x", point=point)
     check(f"limit at {point} has only one side, so no direction",

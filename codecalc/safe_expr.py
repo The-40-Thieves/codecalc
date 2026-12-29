@@ -3490,8 +3490,9 @@ def _expression_touches_table_or_unprotected_operator(expression: str) -> bool:
 #                                 it could belong inside: `sin x cos x`,
 #                                 `sin x*y` and `sin x**2` are refused. SymPy
 #                                 read all of it as the argument
-#   N(n-1)/2                      refused: N() evaluates numerically, but n
-#                                 beside it says N is a count
+#   N(n-1)/2, N(1-p), S(1+r)      refused: N() evaluates and S() converts, so
+#                                 a factor of that name would vanish. N(x/2) is
+#                                 evaluated and said in `note`
 #   beta, gamma, zeta             SymPy functions. They need their parentheses,
 #                                 and are refused as variables
 #   pi, E, I, oo, S, N, ...       SymPy's own meaning, as before
@@ -3527,6 +3528,12 @@ _LETTERS_DIGITS_LETTERS = re.compile(r"[^\W\d_]+(?:[0-9]+[^\W\d_]+)+[0-9]*")
 
 #: `at_1`: one name, or a*t_1?
 _LETTERS_WITH_INDEX = re.compile(r"[^\W\d_]{2,}_[0-9]+")
+
+_ARITHMETIC = frozenset({"+", "-", "*", "/", "//", "%", "**", "^"})
+
+_N_IS_A_FUNCTION = (
+    "'N' is SymPy's numeric evaluation here, not a variable: if a product was meant, rename it "
+    "and write N_1*(...); to evaluate, give the digits too, as in N(..., 15)")
 
 #: Single letters that conventionally name functions. Any other single letter
 #: before one argument is a factor: `P(1+r)`, `n(n+1)`.
@@ -3723,6 +3730,27 @@ def _calculus_violation(tokens: list[_Token], i: int, namespace: dict) -> str | 
     return None
 
 
+def _factor_of(tokens: list[_Token], i: int, namespace: dict) -> str | None:
+    """Reason to refuse `S(1+r)` or `N(1-p)`: S() returns its argument and N()
+    evaluates it, so a sum or initial amount called S or N would vanish."""
+    name = tokens[i].text
+    count, end = _arguments_of(tokens, i + 1)
+    argument = tokens[i + 2:end]
+    if name not in ("S", "N") or count != 1 or not any(
+            t.kind == tokenize.NAME and not _is_word(t.text)
+            and not _is_sympy_name(t.text, namespace) for t in argument):
+        return None
+    if name == "S":
+        return ("'S' is SymPy's conversion function here, not a variable: if a product was "
+                "meant, rename it and write S_1*(...); otherwise leave S out")
+    depth = 0
+    for tok in argument:
+        depth += (tok.text == "(") - (tok.text == ")")
+        if depth == 0 and tok.text in ("+", "-"):
+            return _N_IS_A_FUNCTION
+    return None  # N(x/2) is evaluated, and `read_names` says so
+
+
 def _unsupported_character(name: str) -> str:
     """Reason for a token that Python's tokenizer passes on but no name has."""
     bad = next((c for c in name if not ("a" + c).isidentifier()), name)
@@ -3800,17 +3828,21 @@ def _make_explicit(expression: str, local_dict: dict | None,
                 return expression, (
                     f"'{name}' is a SymPy function here, not a variable: call it as "
                     f"{name}(...), or rename the variable, for example {name}_1")
+            if name in ("S", "Q") and not called:
+                return expression, (
+                    f"'{name}' is a SymPy object here, not a variable: rename the variable, "
+                    f"for example {name}_1")
             if called:
                 if name in _VARIABLE_AFTER:
                     lost = _calculus_violation(tokens, i, namespace)
                     if lost:
                         return expression, lost
+                reads_as_factor = _factor_of(tokens, i, namespace)
+                if reads_as_factor:
+                    return expression, reads_as_factor
                 if (name == "N" and alone & {"n", "N"}
                         and _arguments_of(tokens, i + 1)[0] == 1):
-                    return expression, (
-                        "'N' is SymPy's numeric evaluation here, not a variable: if a "
-                        "product was meant, rename it and write N_1*(...); to evaluate, "
-                        "give the digits too, as in N(..., 15)")
+                    return expression, _N_IS_A_FUNCTION
             elif callable(namespace[name]) and (applied or after.text in ("**", "^")):
                 if name not in _BARE_FUNCTIONS:
                     return expression, (
@@ -3822,6 +3854,11 @@ def _make_explicit(expression: str, local_dict: dict | None,
                         f"'{name}' without parentheses can be read in more than one way "
                         f"here: write {name}(...) around exactly what it applies to")
                 edits += written_out
+            elif callable(namespace[name]) and (
+                    after.text in _ARITHMETIC or (i and tokens[i - 1].text in _ARITHMETIC)):
+                return expression, (
+                    f"'{name}' is a SymPy function here, not a variable: call it as "
+                    f"{name}(...), or rename the variable, for example {name}_1")
         elif called:
             # Touching after / or ** there are still two readings: 1/x(x+1),
             # p^k(1-p). A space, as in p^k (1-p), settles it.
@@ -3855,9 +3892,20 @@ def read_names(parts: list[str], variables: list[str] | tuple = ()) -> tuple[str
     `xy` compared with `x*y` is a product that lost its `*`.
     """
     namespace = safe_global_dict()
-    alone, unknown, products = set(variables), [], []
+    alone, unknown, products, notes = set(variables), [], [], []
     for part in parts:
-        for name, after in _names_in(part):
+        for i, tok in enumerate(tokens := _significant_tokens(part)):
+            if tok.kind != tokenize.NAME:
+                continue
+            name, after = tok.text, tokens[i + 1].text
+            if after == "(" and name in ("E", "I", "N"):
+                count, end = _arguments_of(tokens, i + 1)
+                if count == 1 and any(t.kind == tokenize.NAME and not _is_sympy_name(t.text, namespace)
+                                      for t in tokens[i + 2:end]):
+                    notes.append(
+                        "N(...) evaluates its argument numerically; for a product, rename N "
+                        "and write N_1*(...)" if name == "N" else
+                        f"{name} is SymPy's constant, so {name}(...) is read as {name}*(...)")
             if _is_word(name) or (after == "(" and (name in _FUNCTION_ALIASES
                                                     or name in _LOG_BASES)):
                 continue
@@ -3884,14 +3932,13 @@ def read_names(parts: list[str], variables: list[str] | tuple = ()) -> tuple[str
     # never split; only `at_1` still looks like a*t_1.
     whole = [n for n in unknown if len(n) > 1 and not _is_greek(n)
              and ("_" not in n or _LETTERS_WITH_INDEX.fullmatch(n))]
-    notes = []
     if whole:
         notes.append("read as one name each, not as a product of letters: "
                      f"{', '.join(whole)} (write x*y for a product)")
     if products:
         notes.append("read as a product, not as a function call: "
                      + ", ".join(f"{n}(...) as {n}*(...)" for n in products))
-    return "; ".join(notes) or None, None
+    return "; ".join(dict.fromkeys(notes)) or None, None
 
 
 def _rename_functions(tokens: list, local_dict: dict, global_dict: dict) -> list:

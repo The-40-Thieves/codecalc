@@ -21,7 +21,7 @@ from decimal import Decimal, getcontext
 from fractions import Fraction
 
 from . import errors
-from .guarded import guarded_call
+from .guarded import guarded_call, run_guarded
 from .optional import require
 from .safe_expr import MAX_NUMERIC_DIGITS, classify_unsafe, names_alone, read_names, safe_parse
 
@@ -1395,23 +1395,35 @@ def _solve_expression(expr: str, var: str = "x") -> dict:
             **({"note": note} if note else {})}
 
 
-def _two_sided(sp, e, sym, pt, right) -> tuple[dict, str | None]:
-    """`(extra result keys, note)` saying which side `right`, the limit from
-    above, stands for. SymPy's limit() only looks from above unless asked, and
-    `1` for Abs(x)/x at 0 reads as a two-sided limit that does not exist."""
-    if pt.is_infinite:
-        return {}, None  # one way to approach infinity
-    try:
-        left = sp.limit(e, sym, pt, "-")
-        same = left == right or sp.simplify(left - right) == 0
-    except Exception as exc:
-        return {"direction": "right"}, (
-            f"limit from the right only; the left side could not be computed: {exc}")
-    if same:
-        return {"direction": "both"}, None
-    return {"direction": "right", "left_limit": str(left)}, (
-        f"the two sides differ, so there is no two-sided limit: {right} from the right, "
-        f"{left} from the left")
+def _side_unconfirmed(sp, e, value) -> str | None:
+    """Why `value` cannot support a claim about the two sides, or None."""
+    if e.has(sp.Piecewise):
+        # sympy 1.14: limit(Piecewise((1, x < 0), (2, True)), x, 0, "-") is 2.
+        return "SymPy does not reliably take the left limit of a Piecewise"
+    if value.has(sp.zoo):
+        return "SymPy gives an infinity without a sign, and the two sides may have opposite ones"
+    if value.has(sp.Limit):
+        return "SymPy could not compute it"
+    if value.has(sp.AccumBounds) or value.has(sp.nan):
+        return "SymPy gives a range of values, not a limit"
+    return None
+
+
+def _left_limit(expr: str, var: str, point: str, right: str) -> dict:
+    """The keys that say how the limit from the left compares with `right`."""
+    sp = _sympy()
+    alone = names_alone([expr, point], [var.strip()])
+    e, pt = (safe_parse(text, alone=alone)[0] for text in (expr, point.strip()))
+    sym = sp.Symbol(var.strip())
+    left = sp.limit(e, sym, pt, "-")
+    unconfirmed = _side_unconfirmed(sp, e, left)
+    if unconfirmed:
+        return {"direction": "right", "note": f"limit from the right; the left side is not confirmed: {unconfirmed}"}
+    if str(left) == right or sp.simplify(left - sp.limit(e, sym, pt)) == 0:
+        return {"direction": "both"}
+    return {"direction": "right", "left_limit": str(left),
+            "note": (f"the two sides differ, so there is no two-sided limit: {right} from the "
+                     f"right, {left} from the left")}
 
 
 def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
@@ -1446,15 +1458,14 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
         if refusal:
             return errors.error_result(errors.VALIDATION, refusal)
         result = sp.limit(e, sym, pt)
-        sides, sides_note = _two_sided(sp, e, sym, pt, result)
     except Exception as exc:
         # errors.classify(), not a bare str(exc) -- see _eval_exact's catch
         # above for why a catch-all that skips it is how a CPython
         # digit-limit ValueError reports as `internal` (GH #326, THE-1091).
         return errors.error_result(errors.classify(exc), str(exc))
     return {"ok": True, "expression": str(e), "variable": var,
-            "point": str(pt), "limit": str(result), **sides,
-            **({"note": "; ".join(filter(None, (sides_note, note)))} if sides_note or note else {})}
+            "point": str(pt), "limit": str(result),
+            **({"note": note} if note else {})}
 
 
 def _simplify_expression(expr: str) -> dict:
@@ -1527,10 +1538,29 @@ def solve_expression(expr: str, var: str = "x") -> dict:
     return guarded_call(_solve_expression, expr, var)
 
 
+#: For the left side of a limit, after the right one has been found.
+_LEFT_LIMIT_SECONDS = 4
+
+
 def limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
-    """Asymptotic behaviour: limit of EXPR as var -> point (default oo)."""
+    """Asymptotic behaviour: limit of EXPR as var -> point (default oo).
+
+    SymPy's limit() looks from the right unless asked, and a bare `1` for
+    Abs(x)/x at 0 reads as a two-sided limit that does not exist. So at a
+    finite point the left side is computed as well, in a guarded call of its
+    own: one that does not finish must not cost the answer already found.
+    """
     _warm_exact()
-    return guarded_call(_limit_expression, expr, var, point)
+    result = guarded_call(_limit_expression, expr, var, point)
+    if not result["ok"] or result["point"] in ("oo", "-oo"):
+        return result  # there is one way to approach infinity
+    outcome = run_guarded(_left_limit, expr, var, point, result["limit"],
+                          cpu_seconds=_LEFT_LIMIT_SECONDS, wall_seconds=_LEFT_LIMIT_SECONDS)
+    sides = outcome["value"] if outcome["ok"] else {
+        "direction": "right",
+        "note": f"limit from the right; the left side is not confirmed: {outcome['error']}"}
+    notes = [n for n in (sides.get("note"), result.get("note")) if n]
+    return {**result, **sides, **({"note": "; ".join(notes)} if notes else {})}
 
 
 def simplify_expression(expr: str) -> dict:

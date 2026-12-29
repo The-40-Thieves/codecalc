@@ -177,6 +177,33 @@ check("solve_linear gives every refusal over a name its code", refused(r, "'gamm
 for label, r in (("N(n-1)/2", ev("N(n-1)/2")), ("N(N-1)/2", ev("N(N-1)/2")),
                  ("N(x+1) beside n", server.algebraic_equiv("N(x+1)", "n*x + n"))):
     check(f"{label} is refused with a hint", refused(r, "'N'", "N_1*(...)"), f"-> {r}")
+for expr in ("S(1+r)", "S(1+r)^n", "S(T-K)", "S(x)"):
+    r = ev(expr)
+    check(f"{expr} is refused: S() would drop the factor", refused(r, "'S'", "S_1*(...)"), f"-> {r}")
+for expr in ("N(1+r)^t", "N(1-p)", "N(x+1)"):
+    r = ev(expr)
+    check(f"{expr} is refused: N() would drop the factor", refused(r, "'N'", "N_1*(...)"), f"-> {r}")
+r = server.symbolic(op="solve", expr="S(1+r) = 100", var="r")
+check("S(1+r) = 100 is not solved as 1+r = 100", refused(r, "'S'"), f"-> {r}")
+r = ev("N(x/2)")
+check("N(x/2) evaluates and says how N was read", r.get("expression") == "0.5*x"
+      and "N_1*(...)" in r.get("note", ""), f"-> {r}")
+for expr, want in (("S(1)/3", "1/3"), ("S(pi)", "pi"), ("S(2)**2 + S(1)/2", "9/2")):
+    r = ev(expr)
+    check(f"{expr} still evaluates, with nothing to add", r.get("expression") == want
+          and "note" not in r, f"-> {r}")
+for expr in ("N(pi)", "N(pi, 20)", "N(n/3, 5)"):
+    check(f"{expr}: nothing to add", "note" not in ev(expr), f"-> {ev(expr)}")
+for expr, word in (("E(X)", "E*(...)"), ("I(t)", "I*(...)")):
+    r = ev(expr)
+    check(f"{expr}: the constant is disclosed", r.get("ok") is True and word in r.get("note", ""), f"-> {r}")
+for expr, name in (("Q", "'Q'"), ("Q*2", "'Q'"), ("S*2", "'S'"), ("x - degree", "'degree'")):
+    r = ev(expr)
+    check(f"{expr} is refused by name, not by object address", refused(r, name)
+          and " at 0x" not in r["error"], f"-> {r}")
+r = server.symbolic(op="solve", expr="Q = m c T", var="T")
+check("Q = m c T is refused by name", refused(r, "'Q'") and " at 0x" not in r["error"], f"-> {r}")
+
 for expr, want in (("N(pi)", "3.14159265358979"), ("N(pi, 20)", "3.1415926535897932385"),
                    ("N(x/2)", "0.5*x"), ("N(n/3, 5)", "0.33333*n")):
     r = ev(expr)
