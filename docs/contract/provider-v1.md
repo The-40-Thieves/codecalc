@@ -240,13 +240,37 @@ successful execution must repeat those controls in its receipt. Managed run
 IDs are used in execute, inspect, cancel, and cleanup paths.
 
 Cancelling a run the service has no container for answers `404` with
-`reason: "no_such_run"`. While codecalc is still sending the run, that can mean
-that it has not arrived yet, so `run_cancel` reports a failed cancel. Only
-recovery, whose run lost its codecalc, takes it as finished and goes on to clean
-up. A container that has already stopped is cancelled with `200`; one that is
-created but not started is not. Any other refusal is a `409`, which proves
-nothing about the run and is tried again later. Deleting a run answers `409`
-when its container could not be removed, or Docker did not answer in time.
+`reason: "no_such_run"`, and the service then refuses to execute that run. While
+codecalc is still sending the run, the answer can mean that it has not arrived
+yet, so `run_cancel` reports a failed cancel. Only recovery, whose run lost its
+codecalc, takes it as finished and goes on to clean up. A container that has
+already stopped is cancelled with `200`. So is one that was created and not
+started, which is removed, unless a request for that run is in progress: that is
+a `409`. Any other refusal is a `409` too, proves nothing about the run, and is
+tried again later. Deleting a run answers `409` when its container could not be
+removed, when Docker did not answer in time, or when a request for that run is in
+progress and has no container.
+
+After `no_such_run`, a cancel that removed an unstarted container, or a
+successful `DELETE`, an execute for that run id answers `409` with
+`reason: "run_ended"` and runs nothing. This holds for 15 minutes and for the
+latest 4096 such ids; past the count the oldest is forgotten first. The ids are
+kept in memory. A restart of the service forgets them, and also closes the
+connections that a late request could come in on. A request that a proxy holds
+back past any of these limits would still run.
+
+`reason` and `status` in the service's own replies are never redacted.
+
+codecalc allows a cancel 70 seconds and a `DELETE` 40, more than the service's
+own Docker calls can take. During recovery only a failed connection, a missing
+credential or an unanswered health check makes it leave all other runs of the
+service for a later start; a request that gets no answer costs that run only.
+Recovery starts no new request to a remote service after 5 minutes.
+
+A run that finished but whose `DELETE` never succeeded gets it again at each
+start, from the same service. Its record is kept until then. At most 256 such
+records are kept: past that the oldest are deleted and named on stderr, and a
+container they left stays until the strict service restarts.
 
 A run record holds a digest of the service's scheme, host and port, and of the
 path if the URL has one, but not of the credential. Do not put a secret in the

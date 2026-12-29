@@ -350,7 +350,8 @@ def docker_runtime(docker: FakeDocker) -> DockerGVisorRuntime:
 
 def test_a_cancel_before_the_run_arrives_is_not_reported_as_done() -> None:
     """During the health handshake the service has not heard of the run. Its
-    "no such run" was reported as cancelled, and then the code ran."""
+    "no such run" was reported as cancelled, and then the code ran. Now the
+    service refuses a run that it has said is not there."""
     from codecalc import server as mcp_server
     docker = FakeDocker()
     http, url = serve(docker_runtime(docker))
@@ -379,9 +380,9 @@ def test_a_cancel_before_the_run_arrives_is_not_reported_as_done() -> None:
             answer = mcp_server.run_cancel(handle.run_id)
             go_on.set()
             result = supervisor.wait(handle.run_id, timeout=30)
-        check("the code ran, as nothing could stop it",
-              docker.ran == [handle.run_id] and result.get("ok") is True, str(result))
-        check("so the cancel is reported as failed",
+        check("the code does not run after that answer",
+              docker.ran == [] and result.get("ok") is False, str(result))
+        check("the cancel is still reported as failed, as nothing was stopped",
               answer.get("ok") is False and "cancelled" not in answer
               and answer.get("provider_error") == "provider_cancel_failed", str(answer))
     finally:
@@ -509,8 +510,8 @@ def test_a_run_that_is_gone_is_recovered() -> None:
             got = recover(container)
             check(f"a remote run {label} is recovered", got == ("recovered", None), str(got))
         got = recover("created")
-        check("a container about to start is not taken for a finished run",
-              got == ("running", "created"), str(got))
+        check("a container that nothing will start any more is removed",
+              got == ("recovered", None), str(got))
         got = recover("running", named=False)
         check("a record that names no service is recovered where its run is found",
               got == ("recovered", None), str(got))
@@ -525,12 +526,108 @@ def test_a_run_that_is_gone_is_recovered() -> None:
               got == ("running", "running"), str(got))
         got = recover(None, base_url=url + "/elsewhere")
         check("nor is a 404 from a wrong address", got[0] == "running", str(got))
-        server.service._runs["r1"] = {"run_id": "r1", "status": "running"}
+        server.service._executing.append("r1")
         got = recover(None)
         check("nor is a run the service is still starting", got[0] == "running", str(got))
+        got = recover("created")
+        check("nor is a container that is about to start",
+              got == ("running", "created"), str(got))
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _ask(url: str, path: str, method: str = "POST",
+         body: dict | None = None) -> tuple[int, dict]:
+    request = urllib.request.Request(  # noqa: S310 -- loopback test URL
+        url + path, method=method, data=json.dumps(body or {}).encode(),
+        headers={"Authorization": f"Bearer {TOKEN}"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        with exc:
+            return exc.code, json.loads(exc.read())
+
+
+def test_a_run_declared_over_does_not_start_afterwards() -> None:
+    """Recovery was told "no such run", or that the run was deleted, while its
+    execute request was still on the way. The code then ran with no owner."""
+    docker = FakeDocker()
+    server, url = serve(docker_runtime(docker))
+    spec = {"language": "python3", "code": "print(1)"}
+    limit, lifetime = strict_service.MAX_ENDED_RUNS, strict_service.ENDED_RUN_SECONDS
+    try:
+        code, answer = _ask(url, "/v1/runs/gone/cancel")
+        check("the service has no such run",
+              code == HTTPStatus.NOT_FOUND and answer.get("reason") == "no_such_run")
+        code, answer = _ask(url, "/v1/runs/gone/execute", body=spec)
+        check("an execute that arrives after that answer is refused",
+              code == HTTPStatus.CONFLICT and answer.get("reason") == "run_ended"
+              and docker.ran == [], str((code, answer, docker.ran)))
+        _ask(url, "/v1/runs/deleted", "DELETE")
+        code, _ = _ask(url, "/v1/runs/deleted/execute", body=spec)
+        check("so is one that arrives after a DELETE",
+              code == HTTPStatus.CONFLICT and docker.ran == [], str(docker.ran))
+        code, _ = _ask(url, "/v1/runs/other/execute", body=spec)
+        check("any other run still starts", code == HTTPStatus.OK and docker.ran == ["other"])
+
+        strict_service.MAX_ENDED_RUNS = 2
+        for name in ("a", "b", "c"):
+            _ask(url, f"/v1/runs/{name}", "DELETE")
+        check("the ids are bounded, the oldest is forgotten first",
+              list(server.service._ended) == ["b", "c"], str(list(server.service._ended)))
+        strict_service.ENDED_RUN_SECONDS = 0
+        _ask(url, "/v1/runs/d", "DELETE")
+        code, _ = _ask(url, "/v1/runs/d/execute", body=spec)
+        check("and forgotten after a time", code == HTTPStatus.OK, str(code))
+    finally:
+        strict_service.MAX_ENDED_RUNS, strict_service.ENDED_RUN_SECONDS = limit, lifetime
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_run_without_its_container_yet_is_not_reported_deleted() -> None:
+    docker = FakeDocker()
+    at_probe, go_on = threading.Event(), threading.Event()
+
+    def runner(argv, **kwargs):
+        if argv[1] == "info":
+            at_probe.set()
+            go_on.wait(30)
+        return docker(argv, **kwargs)
+
+    server, url = serve(DockerGVisorRuntime(
+        GVisorConfig(image="codecalc-exec@sha256:" + "a" * 64), runner=runner))
+    worker = threading.Thread(target=_ask, args=(
+        url, "/v1/runs/r1/execute", "POST", {"language": "python3", "code": "print(1)"}))
+    try:
+        worker.start()
+        at_probe.wait(30)
+        code, _ = _ask(url, "/v1/runs/r1", "DELETE")
+        check("DELETE of a run about to start is a conflict",
+              code == HTTPStatus.CONFLICT, str(code))
+        go_on.set()
+        worker.join(30)
+        code, _ = _ask(url, "/v1/runs/r1", "DELETE")
+        check("and works once its request is over", code == HTTPStatus.OK, str(code))
+    finally:
+        go_on.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_token_inside_a_protocol_word_does_not_change_it() -> None:
+    for token in ("run", "no_such_run"):
+        service = StrictService(token=token, runtime=docker_runtime(FakeDocker()))
+        headers = {"Authorization": f"Bearer {token}"}
+        _status, answer = service.dispatch("POST", "/v1/runs/r1/cancel", headers, b"{}")
+        check(f"the reason survives the token {token!r}",
+              answer.get("reason") == "no_such_run", str(answer))
+        service._runs["r2"] = {"run_id": "r2", "status": "running", "error": f"x {token} x"}
+        _status, answer = service.dispatch("GET", "/v1/runs/r2", headers, b"")
+        check(f"so does the status, and an error is still redacted, for {token!r}",
+              answer.get("status") == "running" and token not in answer["error"], str(answer))
 
 
 def test_bearer_auth_is_required() -> None:
@@ -1013,6 +1110,9 @@ if __name__ == "__main__":
     test_full_client_flow_against_inprocess_service()
     test_cleanup_is_idempotent()
     test_a_run_that_is_gone_is_recovered()
+    test_a_run_declared_over_does_not_start_afterwards()
+    test_a_run_without_its_container_yet_is_not_reported_deleted()
+    test_a_token_inside_a_protocol_word_does_not_change_it()
     test_a_cancel_before_the_run_arrives_is_not_reported_as_done()
     test_a_failed_removal_is_reported()
     test_a_later_removal_clears_the_cleanup_error()

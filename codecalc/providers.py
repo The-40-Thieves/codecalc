@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Protocol, runtime_checkable
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 from . import __version__, contract, errors, executor, spec_identity
@@ -380,16 +380,23 @@ class ProviderOperationFailure(RuntimeError):
     """A provider lifecycle operation failed after secrets were removed."""
 
     def __init__(self, provider_id: str, operation: str, *,
-                 unreachable: bool = False, no_such_run: bool = False) -> None:
+                 unreachable: bool = False, no_reply: bool = False,
+                 no_such_run: bool = False, reason: str | None = None) -> None:
         self.provider_id = provider_id
         self.operation = operation
-        #: Nothing answered, so its other runs would fail the same way.
+        #: The provider cannot be asked at all (no connection, no credential),
+        #: so its other runs would fail the same way.
         self.unreachable = unreachable
+        #: This request got no reply. That may be this run only.
+        self.no_reply = no_reply
+        #: Why, in fixed words that are safe to print; None if not known.
+        self.reason = reason
         #: The service answered that it has no such run. While the run's owner
         #: lives that can mean "not yet"; only recovery may take it as "gone".
         self.no_such_run = no_such_run
         self.code = f"provider_{operation}_failed"
-        super().__init__(f"provider {provider_id!r} {operation} failed")
+        super().__init__(f"provider {provider_id!r} {operation} failed"
+                         + (f": {reason}" if reason else ""))
 
 
 @runtime_checkable
@@ -892,12 +899,30 @@ class NativeStrictExecutionProvider(LocalExecutionProvider):
         return self.execute(spec)
 
 
-def _unanswered(failure: Exception) -> bool:
-    """Whether the request got no answer from the service itself: no connection,
-    no reply in time, or a gateway saying there is nothing behind it."""
+#: What a strict service may take for one request: each Docker call it makes has
+#: 10 s, and a cancel makes up to six, a cleanup up to three. The margin lets its
+#: own answer about a slow Docker arrive.
+_CANCEL_TIMEOUT_S = 70
+_CLEANUP_TIMEOUT_S = 40
+#: The health check makes two Docker calls.
+_HEALTH_TIMEOUT_S = 25
+
+#: How much of a refusal's body is read; the service's own are far shorter.
+_MAX_REFUSAL_BYTES = 64 * 1024
+
+
+def _no_connection(failure: Exception) -> bool:
+    """Whether the request never reached a service. urllib wraps only what goes
+    wrong up to sending it in a URLError; an HTTPError is an answer."""
+    return isinstance(failure, URLError) and not isinstance(failure, HTTPError)
+
+
+def _no_reply(failure: Exception) -> bool:
+    """Whether the request was sent, but the service itself did not answer it:
+    too slow, cut off, or a gateway answered in its place."""
     if isinstance(failure, HTTPError):
         return failure.code in (502, 503, 504)
-    return isinstance(failure, OSError)
+    return isinstance(failure, OSError) and not _no_connection(failure)
 
 
 def _says_no_such_run(failure: Exception) -> bool:
@@ -906,7 +931,9 @@ def _says_no_such_run(failure: Exception) -> bool:
     if not isinstance(failure, HTTPError) or failure.code != 404:
         return False
     try:
-        return json.loads(failure.read()).get("reason") == "no_such_run"
+        with failure:
+            body = failure.read(_MAX_REFUSAL_BYTES)
+        return json.loads(body).get("reason") == "no_such_run"
     except Exception:  # cut off, not JSON, nested too deeply: it does not say so
         return False
 
@@ -1103,28 +1130,40 @@ class RemoteStrictExecutionProvider:
         del run_id
         raise UnsupportedCapability(self.provider_id, "stream")
 
-    def cancel(self, run_id: str) -> None:
+    def _lifecycle(self, operation: str, method: str, path: str,
+                   payload: dict | None, timeout: int) -> None:
         if not self._authenticated:
-            raise ProviderOperationFailure(self.provider_id, "cancel", unreachable=True)
-        try:
-            self._transport(
-                "POST", f"/v1/runs/{run_id}/cancel", dict(self._headers), {}, 10
-            )
-        except Exception as exc:
             raise ProviderOperationFailure(
-                self.provider_id, "cancel", unreachable=_unanswered(exc),
-                no_such_run=_says_no_such_run(exc)) from None
+                self.provider_id, operation, unreachable=True,
+                reason=f"no credential is configured ({STRICT_AUTHORIZATION_ENV})")
+        try:
+            self._transport(method, path, dict(self._headers), payload, timeout)
+        except Exception as exc:
+            no_connection, no_reply = _no_connection(exc), _no_reply(exc)
+            raise ProviderOperationFailure(
+                self.provider_id, operation, unreachable=no_connection,
+                no_reply=no_reply, no_such_run=_says_no_such_run(exc),
+                reason=("the service cannot be reached" if no_connection
+                        else "the service did not answer" if no_reply else None),
+            ) from None
+
+    def check_answers(self) -> None:
+        """Raise ProviderOperationFailure if the service gives no answer at all.
+        Any answer will do, also one that says it is not ready."""
+        try:
+            self._lifecycle("health", "GET", "/v1/health", None, _HEALTH_TIMEOUT_S)
+        except ProviderOperationFailure as exc:
+            if exc.unreachable or exc.no_reply:
+                exc.unreachable = True
+                raise
+
+    def cancel(self, run_id: str) -> None:
+        self._lifecycle("cancel", "POST", f"/v1/runs/{run_id}/cancel", {},
+                        _CANCEL_TIMEOUT_S)
 
     def cleanup(self, run_id: str) -> None:
-        if not self._authenticated:
-            raise ProviderOperationFailure(self.provider_id, "cleanup", unreachable=True)
-        try:
-            self._transport(
-                "DELETE", f"/v1/runs/{run_id}", dict(self._headers), None, 10
-            )
-        except Exception as exc:
-            raise ProviderOperationFailure(
-                self.provider_id, "cleanup", unreachable=_unanswered(exc)) from None
+        self._lifecycle("cleanup", "DELETE", f"/v1/runs/{run_id}", None,
+                        _CLEANUP_TIMEOUT_S)
 
     def collect_artifacts(self, run_id: str) -> list[dict]:
         del run_id

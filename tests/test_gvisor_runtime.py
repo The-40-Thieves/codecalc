@@ -555,6 +555,28 @@ def test_recover_orphans_never_removes_a_container_that_lost_our_label_in_a_race
     check("and it is not reported as recovered", recovered == [])
 
 
+def test_both_ways_docker_says_that_a_container_is_absent() -> None:
+    for words in ("error: no such object: codecalc-r1",
+                  "Error: No such object: codecalc-r1",
+                  "Error response from daemon: No such container: codecalc-r1"):
+        runtime = DockerGVisorRuntime(
+            GVisorConfig(image=IMAGE),
+            runner=lambda argv, words=words, **_kwargs: subprocess.CompletedProcess(
+                argv, 1, "", words))
+        try:
+            runtime.cancel("r1")
+            said = None
+        except StrictRuntimeUnavailable as exc:
+            said = type(exc).__name__
+        check(f"cancel finds no such run: {words}", said == "StrictRunNotFound")
+        try:
+            runtime.cleanup("r1")
+            fine = True
+        except StrictRuntimeUnavailable:
+            fine = False
+        check(f"cleanup has nothing to do: {words}", fine)
+
+
 def test_recover_orphans_reports_what_it_could_not_remove() -> None:
     """A failed `rm` was counted as recovered, and one that hung ended startup."""
     def runner(argv, **_kwargs):
@@ -713,6 +735,7 @@ if __name__ == "__main__":
     test_check_prerequisites_deep_runs_a_canary_verified_out_of_band()
     test_recover_orphans_removes_owned_containers_and_returns_run_ids()
     test_recover_orphans_never_removes_a_container_that_lost_our_label_in_a_race()
+    test_both_ways_docker_says_that_a_container_is_absent()
     test_recover_orphans_reports_what_it_could_not_remove()
     test_recover_orphans_reports_a_docker_that_does_not_answer()
     test_recover_orphans_fails_closed_when_it_cannot_enumerate()

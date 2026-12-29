@@ -38,6 +38,12 @@ _UNOWNED_GRACE_S = 3600
 #: Dead owners recovered at a time. Each costs an open file while it is locked,
 #: and a common limit is 256 for the whole process.
 _OWNER_BATCH = 32
+#: How long one recovery goes on asking remote services. A call that has begun
+#: is not cut short, so it can end a little later.
+_SWEEP_LIMIT_S = 300.0
+#: Finished remote runs kept beyond `max_completed` because their service has not
+#: confirmed that they are cleaned up. Past this the oldest record is dropped.
+_MAX_UNCLEANED = 256
 _WINDOWS = os.name == "nt"
 #: The name `_write_record` writes a record under before renaming it.
 _TEMPORARY = re.compile(r"(.+)\.[0-9a-f]{32}\.tmp")
@@ -204,6 +210,57 @@ def _say_left(path: Path, why: str) -> None:
         print(f"codecalc: left run record {path.name}: {why}. The file can be "
               f"deleted once nothing of that run is running there any more.",
               file=sys.stderr)
+
+
+def _is_uncleaned(record: dict) -> bool:
+    """Whether a finished run may still have something at a remote service. Only
+    those have a service; a local run is never cleaned and needs none of it."""
+    return (record.get("state") == "finished" and not record.get("cleaned")
+            and record.get("provider_service") is not None)
+
+
+class _Remotes:
+    """What one recovery has learned about the providers it asks."""
+
+    def __init__(self) -> None:
+        #: Those that cannot be asked: their other records wait for another
+        #: start, so that each does not cost a timeout before the rest.
+        self.left: set[str] = set()
+        self._answered: set[str] = set()
+        self._deadline = time.monotonic() + _SWEEP_LIMIT_S
+        self._said_late = False
+
+    def may_ask(self, provider: ExecutionProvider) -> bool:
+        """Raises if the provider does not answer at all."""
+        if provider.provider_id in self.left:
+            return False
+        if time.monotonic() >= self._deadline:
+            if not self._said_late:
+                self._said_late = True
+                with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
+                    print("codecalc: recovering runs took too long, the remaining "
+                          "remote ones are left for a later start", file=sys.stderr)
+            return False
+        if provider.provider_id not in self._answered:
+            check = getattr(provider, "check_answers", None)
+            if check is not None:
+                check()
+            self._answered.add(provider.provider_id)
+        return True
+
+    def failed(self, provider: ExecutionProvider | None, exc: Exception) -> None:
+        """Decide whether a failure concerns one run or all of the provider's."""
+        if provider is None:
+            return
+        gone = getattr(exc, "unreachable", isinstance(exc, ConnectionError))
+        if not gone and getattr(exc, "no_reply", False):
+            # One slow call, or a service that hangs? Its health check tells.
+            try:
+                provider.check_answers()
+            except Exception:
+                gone = True
+        if gone:
+            self.left.add(provider.provider_id)
 
 
 def _workdir_is_left(record: dict) -> bool:
@@ -934,8 +991,13 @@ class RunSupervisor:
         cleaned, whoever wrote it: recovery may have to leave that folder for
         now, and the record is all that names it. Such records cannot pile up
         beyond the folders themselves.
+
+        Nor is one that a remote service has not confirmed as cleaned, up to
+        `_MAX_UNCLEANED` of them. Past that the oldest are dropped and named: a
+        container of theirs stays until the service itself restarts.
         """
         candidates: list[tuple[float, Path]] = []
+        uncleaned: list[tuple[float, Path]] = []
         for path in self.state_dir.glob("*.json"):
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
@@ -951,14 +1013,21 @@ class RunSupervisor:
                 continue
             if _workdir_is_left(record):
                 continue
-            candidates.append((modified, path))
+            (uncleaned if _is_uncleaned(record) else candidates).append((modified, path))
         candidates.sort(reverse=True)
+        uncleaned.sort(reverse=True)
+        given_up = [path for _, path in uncleaned[_MAX_UNCLEANED:]]
         wait = True
-        for _, path in candidates[self.max_completed:]:
+        for path in [path for _, path in candidates[self.max_completed:]] + given_up:
             try:
                 _retry_denied(lambda path=path: path.unlink(missing_ok=True), wait)
             except OSError:
                 wait = False  # only the first refusal is waited out
+        if given_up:
+            with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
+                print(f"codecalc: gave up on cleaning {len(given_up)} finished remote "
+                      f"run(s), as more than {_MAX_UNCLEANED} wait for it: "
+                      f"{', '.join(path.stem for path in given_up)}", file=sys.stderr)
         return wait
 
     def recover_orphans(self) -> list[str]:
@@ -984,6 +1053,9 @@ class RunSupervisor:
         would find it missing and never retry. An unreadable record does not
         say whose it is, but each lock file lists its owner's runs, so one
         that is corrupt for good holds back only its own owner's file.
+
+        A run that finished but was never confirmed cleaned by its remote
+        service gets that cleanup again, and is not among the ids returned.
 
         Two INDEPENDENT sweeps per journal file, not one: an ACTIVE run
         (running/cancelling when the process died) needs its PROVIDER side
@@ -1012,9 +1084,7 @@ class RunSupervisor:
         except OSError:
             locks = []  # no run has an owner yet, or nothing can be proved
         unowned: int | None = None
-        #: Providers that did not answer: their other records wait for another
-        #: start, so that each does not cost a timeout before the rest.
-        unreachable: set[str] = set()
+        remotes = _Remotes()
         try:
             self._owners.mkdir(exist_ok=True)
             unowned = _lock_file(self._owners / "unowned", os.O_CREAT)
@@ -1023,9 +1093,9 @@ class RunSupervisor:
         try:
             for start in range(0, len(locks), _OWNER_BATCH):
                 self._recover_owners(locks[start:start + _OWNER_BATCH], recovered,
-                                     unreachable)
+                                     remotes)
             if unowned is not None:
-                self._sweep({}, True, recovered, unreachable)
+                self._sweep({}, True, recovered, remotes)
         finally:
             if unowned is not None:
                 _close_lock(unowned)
@@ -1066,7 +1136,7 @@ class RunSupervisor:
                 continue  # cannot tell, or cannot delete: a later start will
 
     def _recover_owners(self, locks: list[Path], recovered: list[str],
-                        unreachable: set[str]) -> None:
+                        remotes: _Remotes) -> None:
         """Recover the runs of those `locks` whose owner is dead."""
         dead: dict[str, int] = {}
         try:
@@ -1078,7 +1148,7 @@ class RunSupervisor:
                 return
             # Read the records only now, with the locks held: a sweep that
             # just finished has already rewritten the ones it recovered.
-            unfinished, unread = self._sweep(dead, False, recovered, unreachable)
+            unfinished, unread = self._sweep(dead, False, recovered, remotes)
             self._delete_temporaries(frozenset().union(*map(_listed_runs, dead.values())))
             for owner in dead.keys() - unfinished:
                 if _owner_is_complete(dead[owner], unread):
@@ -1088,7 +1158,7 @@ class RunSupervisor:
                 _close_lock(fd)
 
     def _sweep(self, dead: dict[str, int], unowned: bool, recovered: list[str],
-               unreachable: set[str]) -> tuple[set[str], set[str]]:
+               remotes: _Remotes) -> tuple[set[str], set[str]]:
         """Recover the records of `dead` owners and, if `unowned`, abandoned
         records without one. Appends run ids to `recovered`; returns the
         owners that still have a record left to recover, and the run ids whose
@@ -1124,7 +1194,9 @@ class RunSupervisor:
                 continue
             changed = False
             recovered_id: str | None = None
-            if record.get("state") in _ACTIVE_STATES:
+            active = record.get("state") in _ACTIVE_STATES
+            if active or _is_uncleaned(record):
+                provider: ExecutionProvider | None = None
                 try:
                     provider_id = str(record["provider_id"])
                     provider = self.registry.select(provider_id)
@@ -1144,17 +1216,18 @@ class RunSupervisor:
                         _say_left(path, "its run belongs to a provider or service "
                                         "other than the one configured now")
                         raise UnknownProvider(provider_id, ())
-                    if provider_id in unreachable:  # left for another start
-                        raise UnknownProvider(provider_id, ())
                     run_id = str(record["run_id"])
                     capabilities = provider.describe()["capabilities"]
+                    if ((capabilities.get("cancel") or capabilities.get("cleanup"))
+                            and not remotes.may_ask(provider)):
+                        raise UnknownProvider(provider_id, ())  # left for another start
                     # Capability-gated: a provider that does not advertise
                     # `cancel` (LocalExecutionProvider among them) raises
                     # UnsupportedCapability unconditionally. There is also
                     # nothing to signal: a `local` run is a subprocess of the
                     # now-dead PARENT process, already gone with it, so recovery
                     # here is "nothing to do", not "failed to do it".
-                    if capabilities.get("cancel"):
+                    if active and capabilities.get("cancel"):
                         try:
                             provider.cancel(run_id)
                         except ProviderOperationFailure as exc:
@@ -1170,10 +1243,11 @@ class RunSupervisor:
                                 raise UnknownProvider(provider_id, ()) from None
                     if capabilities.get("cleanup"):
                         provider.cleanup(run_id)
-                    record["state"] = "recovered"
+                    record["state"] = "recovered" if active else "cleaned"
                     record["cleaned"] = True
                     changed = True
-                    recovered_id = run_id
+                    if active:
+                        recovered_id = run_id
                 except UnknownProvider:
                     # Not registered THIS boot (a config change, a plugin not
                     # loaded yet), not as this kind or service, or not known to
@@ -1181,19 +1255,20 @@ class RunSupervisor:
                     # the next one.
                     pass
                 except Exception as exc:
-                    if getattr(exc, "unreachable",
-                               isinstance(exc, (ConnectionError, TimeoutError))):
-                        unreachable.add(str(record.get("provider_id")))
+                    remotes.failed(provider, exc)
                     # ANY failure costs this record only. A remote that is down
                     # or a missing credential raises ProviderOperationFailure,
                     # which ended server startup on every restart until the
                     # remote came back. The record stays active and its owner's
                     # lock file stays, so a later sweep tries again.
                     with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
-                        # The code or type only: the text may carry a credential.
-                        print(f"codecalc: could not recover run {path.stem}, will "
-                              f"retry at a later start: "
-                              f"{getattr(exc, 'code', None) or type(exc).__name__}",
+                        # Not the text, which may carry a credential.
+                        reason = getattr(exc, "reason", None)
+                        print(f"codecalc: could not {'recover' if active else 'clean up'} "
+                              f"run {path.stem}, will retry at a later start: "
+                              f"{getattr(exc, 'code', None) or type(exc).__name__}"
+                              + (f" ({reason})" if isinstance(exc, ProviderOperationFailure)
+                                 and reason else ""),
                               file=sys.stderr)
             # The workdir sweep: independent of the branch above (see the
             # method docstring). `run_submit`'s in-memory `_Run` — the only
@@ -1215,6 +1290,7 @@ class RunSupervisor:
                 # Best-effort orphaned workdir removal; never fail startup on stale paths.
                 pass
             done = (record.get("state") not in _ACTIVE_STATES
+                    and not _is_uncleaned(record)
                     and (not record.get("workdir") or record.get("workdir_cleaned")))
             if changed:
                 try:

@@ -128,6 +128,10 @@ class StrictRunNotFound(StrictRuntimeUnavailable):
     """Docker says there is no container for this run."""
 
 
+class StrictRunNotStarted(StrictRuntimeUnavailable):
+    """The run's container is ours and was created, but has not been started."""
+
+
 class StrictCleanupFailed(StrictRuntimeUnavailable):
     """The run's container may still be there."""
 
@@ -215,6 +219,13 @@ def _effective_pids_limit(process_limit: int) -> int:
 
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
+
+
+def _says_absent(stderr: str | None) -> bool:
+    """Docker's words for a missing container, which depend on the command and
+    the version."""
+    text = (stderr or "").lower()
+    return "no such object" in text or "no such container" in text
 
 
 class DockerGVisorRuntime:
@@ -452,7 +463,7 @@ class DockerGVisorRuntime:
             [self.config.docker, "inspect", "--format", "{{.Id}}", self._name(run_id)],
             capture_output=True, text=True, timeout=10, check=False, shell=False,
         )
-        return proc.returncode != 0 and "no such object" in (proc.stderr or "").lower()
+        return proc.returncode != 0 and _says_absent(proc.stderr)
 
     def cancel(self, run_id: str) -> None:
         owned = self._owned(run_id)
@@ -466,20 +477,25 @@ class DockerGVisorRuntime:
         )
         if proc.returncode == 0:
             return
-        if "no such container" in (proc.stderr or "").lower():  # removed since we looked
+        if _says_absent(proc.stderr):  # removed since we looked
             raise StrictRunNotFound("no such strict container")
         # Docker's "is not running" also covers a container that is created and
-        # about to start. Only one that has stopped leaves nothing to kill.
+        # may be about to start. Only the caller knows whether anything still
+        # will. One that has stopped leaves nothing to kill.
         state = self._runner(
             [self.config.docker, "inspect", "--format", "{{.State.Status}}",
              self._name(run_id)],
             capture_output=True, text=True, timeout=10, check=False, shell=False,
         )
-        if state.returncode != 0 or state.stdout.strip() not in ("exited", "dead"):
+        status = state.stdout.strip() if state.returncode == 0 else ""
+        if status == "created":
+            raise StrictRunNotStarted("the strict container has not been started")
+        if status not in ("exited", "dead"):
             raise StrictRuntimeUnavailable("failed to cancel owned strict container")
 
-    def cleanup(self, run_id: str) -> None:
-        """Remove the run's container — OURS, verified, every time.
+    def cleanup(self, run_id: str) -> bool:
+        """Remove the run's container — OURS, verified, every time. False if
+        there was none.
 
         There is deliberately no opt-out parameter any more. The one caller
         that used `verify_ownership=False` (execute's teardown) was the one
@@ -489,17 +505,17 @@ class DockerGVisorRuntime:
         that does not answer, or cannot remove it, is a failure.
         """
         try:
-            self._remove(run_id)
+            return self._remove(run_id)
         except subprocess.TimeoutExpired:
             raise StrictCleanupFailed(
                 "Docker did not answer in time; the strict container may still be there"
             ) from None
 
-    def _remove(self, run_id: str) -> None:
+    def _remove(self, run_id: str) -> bool:
         owned = self._owned(run_id)
         if owned is None:
             if self._absent(run_id):
-                return  # nothing exists under this name; removing it is a no-op
+                return False  # nothing exists under this name
             raise StrictCleanupFailed("cannot tell whether the strict container is gone")
         if owned is False:
             raise StrictRuntimeUnavailable("refusing to remove container without matching ownership")
@@ -509,6 +525,7 @@ class DockerGVisorRuntime:
         )
         if proc.returncode != 0 and not self._absent(run_id):
             raise StrictCleanupFailed("failed to remove owned strict container")
+        return True
 
     def recover_orphans(self) -> list[str]:
         """Reconcile owned strict containers left behind by a crashed service.
@@ -558,7 +575,7 @@ class DockerGVisorRuntime:
                     recovered.append(str(labels.get(RUN_ID_LABEL) or container))
                     continue
                 failure = " ".join((removal.stderr or "").split())
-                if "no such container" in failure.lower():
+                if _says_absent(failure):
                     continue  # gone since we listed it
             with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
                 print(f"codecalc serve-strict: could not remove orphaned strict "

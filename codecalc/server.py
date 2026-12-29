@@ -364,8 +364,8 @@ _run_supervisor = run_supervisor.RunSupervisor(
 
 
 #: How long startup waits for recovery before serving anyway. A remote provider
-#: gets 10 s a call and there may be many records, so one that does not answer
-#: would otherwise hold the server back past a client's own startup timeout.
+#: gets over a minute a call and there may be many records, so one that does not
+#: answer would otherwise hold the server back past a client's own startup timeout.
 _RECOVERY_WAIT_S = 5.0
 
 
