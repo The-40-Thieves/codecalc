@@ -245,12 +245,10 @@ def mcpb_pyproject_version() -> str | None:
 
 
 #: `codecalc[full]==X.Y.Z`, optionally followed by a PEP 508 environment
-#: marker (`; <marker expr>`) — mcpb/pyproject.toml carries one to exclude
-#: Windows on ARM64 (see that file's own comment for why). The marker's own
-#: TEXT is not this script's job to verify — tests/test_mcpb_manifest.py
-#: asserts that separately, since a wrong-but-present marker is a structural
-#: defect in the manifest, not a version mismatch. This only has to keep
-#: finding the VERSION through whatever marker is there.
+#: marker (`; <marker expr>`). Whether there may be one is not this script's
+#: job — tests/test_mcpb_manifest.py asserts that separately, since a marker is
+#: a structural matter, not a version mismatch. This only has to keep finding
+#: the VERSION through whatever marker is there.
 _DEPENDENCY_PIN_RE = re.compile(r"^codecalc\[full\]==([^\s;]+)(?:\s*;.*)?$")
 
 
