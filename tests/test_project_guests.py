@@ -28,7 +28,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from _project_db import drop_later, has_pooler, new_database, query, require_postgres
 
-from codecalc.project import claims, database, errors, keys, migrations, outbox, record
+from codecalc.project import _macos, claims, database, errors, keys, migrations, outbox, record
 from codecalc.project.database import Address, Database, Tx, migrate
 from codecalc.values import FloatRule
 
@@ -917,6 +917,7 @@ def one_kind_of_stored_key(p: Project) -> None:
     for system in ("win32", "darwin", "linux"):
         with tempfile.TemporaryDirectory() as home, swapped(sys, "platform", system), \
                 swapped(keys, "_windows", StagedWindows), swapped(keys, "_known_guests", set()), \
+                swapped(_macos, "lets_others", lambda *_, **__: False), \
                 swapped(os, "environ", {**os.environ, "HOME": home}):
             on_a_machine(p, system, pathlib.Path(home))
 

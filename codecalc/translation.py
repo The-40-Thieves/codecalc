@@ -33,7 +33,7 @@ from collections.abc import Callable
 
 from . import errors, executor, guarded, input_gen
 from .comparison import NORMALIZE_TOLERANCE as NORMALIZE_TOLERANCE  # part of this module's interface
-from .comparison import compare, timed_compare
+from .comparison import compare, difference, timed_compare, written_around
 from .comparison import normalize as _normalize
 
 #: default edge-case inputs (each is stdin for the program)
@@ -450,12 +450,50 @@ def judge(a: dict, b: dict, rules: Rules = STRICT) -> tuple[str, str, dict, dict
         return "inconclusive", TRUNCATED_REASON, a, b
     found = _compared(a, b, rules)
     a, b = {**a, "compared": found["a"], "noticed": found["noticed"]}, {**b, "compared": found["b"]}
+    if found["difference"]:
+        a["difference"], b["difference"] = found["difference"]
     if found["same"]:  # what is left, that both printed something, is unchanged
         text = a.get("stdout", "")
         if not found["undecoded"]:  # a mask covers those bytes
             text = text.replace(_UNDECODED, "?")
         return (*classify_case({**a, "stdout": text}, {**b, "stdout": text}), a, b)
     return (*classify_case(a, b), a, b)
+
+
+def around_difference(a: dict, b: dict) -> tuple[dict, dict, str]:
+    """Two runs that `judge` found to differ, as `case_row` should show them: the
+    part around the first difference in place of the start. And where that is, for
+    the reason."""
+    # Without the marker of an output that was cut, and with the spaces before it.
+    texts = [_kept_stdout(run)[0] for run in (a, b)]
+    if "difference" in a:
+        places = a["difference"], b["difference"]
+    elif texts[0] == texts[1]:
+        return a, b, ""
+    else:
+        places = difference(*texts)
+    shown = [{**run, "compared": place["shown"], "stdout": written_around(run.get("stdout", ""), text, place["written"])}
+             for run, text, place in zip((a, b), texts, places, strict=True)]
+    # Under a tolerance, numbers that are close enough can have different lengths.
+    at, start = ([place[key] + 1 for place in places] for key in ("at", "start"))
+    where = f"stdout differs from character {at[0]} on" + (f" ({at[1]} in the second)" if at[0] != at[1] else "")
+    if max(start) > 1:
+        where += f", and what is shown begins at character {start[0]}" + (f" ({start[1]} in the second)" if start[0] != start[1] else "")
+    return shown[0], shown[1], where
+
+
+def how_it_ended(run: dict) -> str:
+    """How a run ended, if not well; else empty."""
+    if run.get("ok"):
+        return ""
+    if run.get("timed_out"):
+        return "was stopped at the time limit"
+    code = _exit_code(run, run.get("language"))
+    if run.get("language") == "go" and re.search(r"(?:^|\n)signal: [^\n]*\s*$", run.get("stderr") or ""):
+        return "was killed by a signal"     # `go run` itself exits with 1
+    if code:
+        return f"was killed by signal {-code}" if code < 0 else f"exited with code {code}"
+    return "printed more than the output limit" if run.get("verdict") == "OLE" else "did not finish"
 
 
 def noticed(a: dict, b: dict, rules: Rules = STRICT) -> bool:
@@ -486,7 +524,8 @@ def _exit_code(run: dict, language: str | None) -> int | None:
     """The program's own exit code. `go run` exits with 1 for any other than 0,
     and says on the last line of stderr which one it was."""
     if language == "go":
-        told = re.search(r"(?:^|\n)exit status (\d+)\s*$", run.get("stderr") or "")
+        # No longer than Windows' largest: a program can print any number itself.
+        told = re.search(r"(?:^|\n)exit status (\d{1,10})\s*$", run.get("stderr") or "", re.ASCII)
         if told:
             return int(told[1])
     return run.get("exit_code")
@@ -813,10 +852,10 @@ def verify_translation(source: str, source_code: str, target: str,
 
     Without `test_inputs` (None), the default ones are used. `generate_inputs`
     adds the default ones and generated ones (`input_gen`) to the caller's, up to
-    `min_inputs` in all. One of those on which both programs fail, or both print
-    nothing, is set aside: it says nothing about the port. Where they fail, their
-    exit codes have to be equal for PROVEN, unless the source appears to have crashed
-    (`_crashed`): it did not choose its code then. stderr does not
+    `min_inputs` different inputs in all. One of those on which both programs
+    fail, or both print nothing, is set aside: it says nothing about the port.
+    Where they fail, their exit codes have to be equal for PROVEN, unless the
+    source appears to have crashed (`_crashed`): it did not choose its code then. stderr does not
     count, as on a run that succeeds. The result is not PROVEN either if only the
     source runs out of time on one, but `passed` does not depend on that. Anything
     else counts, as on an input that the caller chose.

@@ -2662,14 +2662,14 @@ check("  ...as is a wrong answer before it", _v["reason"] == "not equivalent: th
 _v, _ = _fake_verify(lambda n, k: (100 + k, str(n * 2) if k < 5 else tle(stdout="9")), _fast)
 check("  ...an original that prints something else before a timeout does not repeat itself",
       _v["accepted"] is False and _v["verification"]["passed"] is False
-      and "the original does not repeat its own output" in [c["reason"] for c in _v["verification"]["cases"]], f"-> {_v['reason']!r}")
+      and any(c["reason"].startswith("the original does not repeat its own output") for c in _v["verification"]["cases"]), f"-> {_v['reason']!r}")
 _crashes = lambda n, k: (100 + k, str(n * 2) if k < 5 else rte(stdout=str(n * 2)))  # noqa: E731
 _v, _ = _fake_verify(_crashes, _fast)
 check("  ...one that crashes in turns after the same text is not said to print something else",
       _v["reason"] == "not confirmed: the original failed at n=1000 when the two were timed in turns", f"-> {_v['reason']!r}")
 _v, _ = _fake_verify(lambda n, k: (100 + k, str(n * 2) if k < 5 else rte(stdout="9")), _fast)
 check("  ...one that crashes after other text does not repeat itself", _v["accepted"] is False and
-      "the original does not repeat its own output" in [c["reason"] for c in _v["verification"]["cases"]], f"-> {_v['reason']!r}")
+      any(c["reason"].startswith("the original does not repeat its own output") for c in _v["verification"]["cases"]), f"-> {_v['reason']!r}")
 _v, _ = _fake_verify(_crashes, lambda n, k: (20 + k, "0" if n == 1000 else str(n * 2)))
 check("  ...and does not hide a difference that was seen before",
       _v["reason"] == "not equivalent: the outputs differ at size 1000", f"-> {_v['reason']!r}")
@@ -2932,17 +2932,17 @@ check("a size with no recorded pair is counted",
 
 
 # ── a candidate that crashes at a timed size is said to crash ───────────────
-def _with_runs(at, runs, original=_slow, candidate=_fast):
-    """verify_optimization, the candidate's recorded runs at size `at` replaced by `runs`."""
+def _with_runs(at, runs, original=_slow, candidate=_fast, who="candidate", **options):
+    """verify_optimization, the recorded runs of `who` at size `at` replaced by `runs`."""
     real = optimization._timed
 
     def timed(code, *args, **kw):
         found = real(code, *args, **kw)
-        return {**found, "outputs": {**found["outputs"], at: runs}} if code == "candidate" else found
+        return {**found, "outputs": {**found["outputs"], at: runs}} if code == who else found
 
     optimization._timed, optimization._time_in_turns = timed, _same_times
     try:
-        return _fake_verify(original, candidate)[0]
+        return _fake_verify(original, candidate, **options)[0]
     finally:
         optimization._timed, optimization._time_in_turns = real, _orig_turns
 
@@ -3984,6 +3984,86 @@ check("  ...with ten inputs of the caller's there is one of each core kind", len
 _r = translation.verify_translation("python3", _ECHO, "python3", _ECHO, ["1"] * 20, generate_inputs=True)
 check("  ...an input given twenty times leaves room for them", len(_r["generated_inputs"]["inputs"]) == 19 and _r["total"] == 39,
       f"-> {len(_r['generated_inputs']['inputs'])} {_r['total']}")
+
+
+# ── an original that varies: the case shows how (THE-2222) ──────────────────
+for _name, _later, _shown_ok in (("prints 9 later", ok("9"), True), ("crashes later, after 9", rte(stdout="9", exit_code=3), False),
+                                 ("is stopped later, after 9", tle(stdout="9"), False)):
+    _v = _with_runs(2000, [ok("2000"), ok("2000"), _later], who="original")
+    _case = next(c for c in _v["verification"]["cases"] if c["reason"].startswith("the original does not repeat"))
+    check(f"timed sizes: an original that {_name} shows that run beside its first",
+          _case["outcome"] == "inconclusive" and _case["source"]["stdout"] == "2000" and _case["source"]["ok"] is True
+          and _case["target"]["stdout"] == "9" and _case["target"]["ok"] is _shown_ok
+          and "both sides show the original" in _case["reason"], f"-> {_case}")
+    check("  ...the verdict is as it was", _v["accepted"] is False and _v["reason"] == "equivalence not verified at size 2000"
+          and _v["detail"] == "size 2000: the original does not repeat its own output"
+          and _v["verification"]["mismatched"] == 0, f"-> {_v['reason']!r} {_v['detail']!r}")
+check("  ...and a run that was stopped is said to be the original's", "source program timed out" in _case["target"].get("error", ""),
+      f"-> {_case['target']}")
+
+
+def _varying(first, later, **options):
+    """The case of an original that printed `first`, and `later` in another run."""
+    first, later = (run if isinstance(run, dict) else ok(run) for run in (first, later))
+    v = _with_runs(2000, [first, first, later], who="original", **options)
+    return next(c for c in v["verification"]["cases"] if c["reason"].startswith("the original does not repeat"))
+
+
+# Each side shows 400 characters, so the difference has to be among them.
+_long = "".join(f"{i:05}\n" for i in range(1000))       # 6 characters a line; line 500 starts at 3000
+_other = _long.replace("00500", "0050x")
+_case = _varying(_long, _other)
+check("a run that differs far into the output: both sides show that place, and as much as ever",
+      "00500\n00501" in _case["source"]["stdout"] and "0050x\n00501" in _case["target"]["stdout"]
+      and all(len(_case[side][key]) == 400 for side in ("source", "target") for key in ("stdout", "stdout_raw")), f"-> {_case}")
+check("  ...and the reason says where it is, and where what is shown begins",
+      "from character 3005 on" in _case["reason"] and "begins at character 2805" in _case["reason"], f"-> {_case['reason']!r}")
+_case = _varying(_long.replace("\n", "  \r\n"), _other.replace("\n", " \r\n"))
+check("  ...what the program wrote is shown from the same place, also where line ends and spaces do not count",
+      "00500  \r\n" in _case["source"]["stdout_raw"] and "0050x \r\n" in _case["target"]["stdout_raw"]
+      and "from character 3005 on" in _case["reason"], f"-> {_case}")
+_case = _varying("2000", "9")
+check("  ...near the start nothing is left out", _case["source"]["stdout"] == "2000" and "from character 1 on" in _case["reason"]
+      and "begins at" not in _case["reason"], f"-> {_case['reason']!r}")
+_case = _varying(_long, rte(stdout=_other[:4000]))
+check("  ...the same for a run that crashed", "0050x\n00501" in _case["target"]["stdout"]
+      and "from character 3005 on" in _case["reason"], f"-> {_case}")
+_case = _varying(_long, _long + "more")
+check("  ...and for one that only printed more", _case["target"]["stdout"].endswith("00999\nmore")
+      and _case["source"]["stdout"].endswith("00999") and "from character 6000 on" in _case["reason"], f"-> {_case}")
+_stamped = [f"at {when}\n" + text for when, text in (("7" * 900, _long), ("8" * 1200, _other))]
+_case = _varying(*_stamped, mask=[r"at \d+"])
+check("under a mask it is the place in the text that was compared, not the first masked one",
+      "00500\n00501" in _case["source"]["stdout"] and "0050x\n00501" in _case["target"]["stdout"]
+      and f"from character {3005 + len('<masked>') + 1} on" in _case["reason"], f"-> {_case}")
+check("  ...and what the program wrote is shown from there too",
+      "00500\n00501" in _case["source"]["stdout_raw"] and "0050x\n00501" in _case["target"]["stdout_raw"], f"-> {_case}")
+_case = _varying("0.10000001\n" + _long + "1.5\n", "0.1\n" + _long + "2.5\n",
+                 float_tolerance={"rel": 1e-6, "why": "rounding"})
+check("under a tolerance, a number that is close enough is not the place",
+      _case["source"]["stdout"].endswith("00999\n1.5") and _case["target"]["stdout"].endswith("00999\n2.5")
+      and "from character 6012 on (6005 in the second)" in _case["reason"]
+      and "begins at character 5812 (5805 in the second)" in _case["reason"], f"-> {_case}")
+_cut = translation._CUT_MARKERS[0]
+_case = _varying(ok("a" + " " * 900 + _cut, output_truncated=True), "a" + " " * 600 + "X" + " " * 299)
+check("in an output that was cut, spaces before the cut count, and the marker is not the place",
+      "X" in _case["target"]["stdout"] and _cut.strip() not in _case["source"]["stdout"]
+      and "from character 602 on" in _case["reason"], f"-> {_case}")
+for _run, _said in ((rte(stdout="9", exit_code=3), "exited with code 3"), (rte(stdout="9", exit_code=-11), "was killed by signal 11"),
+                    (tle(stdout="9"), "was stopped at the time limit"), (rte(stdout="9", exit_code=None), "did not finish"),
+                    ({**rte(stdout="9", exit_code=1, stderr="exit status 3\n"), "language": "go"}, "exited with code 3"),
+                    ({**rte(stdout="9", exit_code=1, stderr="signal: killed\n"), "language": "go"}, "was killed by a signal"),
+                    ({**rte(stdout="9", exit_code=1, stderr="exit status " + "9" * 5000), "language": "go"}, "exited with code 1"),
+                    (ok("9"), None)):
+    _case = _varying("2000", _run)
+    _ends = [text for text in ("exited with", "was killed", "was stopped", "did not finish") if text in _case["reason"]]
+    check(f"the reason says how the run that differed ended: {_said}",
+          _said in _case["reason"] and len(_ends) == 1 if _said else not _ends, f"-> {_case['reason']!r}")
+
+
+_endless = {**rte(exit_code=1, stderr="exit status " + "9" * 5000), "language": "go"}
+check("a Go program that prints a number too long for an exit code gets a verdict, not an error",
+      translation._exit_code(_endless, "go") == 1 and not translation._crashed(_endless, "go", "os.Exit(1)"))
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else

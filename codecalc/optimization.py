@@ -36,8 +36,11 @@ from .translation import (
     Evidence,
     MaskError,
     Rules,
+    _side,
     aggregate,
+    around_difference,
     case_row,
+    how_it_ended,
     judge,
     left_unchecked,
     noticed,
@@ -1114,7 +1117,8 @@ def _compare_outputs(before: dict, after: dict, rules: Rules = STRICT) -> list[t
     difference, unless it had printed something else by then: late in the budget it
     had less time than the baseline. A size
     where the baseline did not finish, or where either program never started, is
-    left out: nothing was timed there.
+    left out: nothing was timed there. Where the baseline does not repeat its own
+    output, the candidate run has the baseline's other run as `original_varies`.
     """
     rows = []
     b_outputs, a_outputs = before.get("outputs") or {}, after.get("outputs") or {}
@@ -1126,11 +1130,19 @@ def _compare_outputs(before: dict, after: dict, rules: Rules = STRICT) -> list[t
         first = b_runs[0]
         # A run that did not finish counts if it had printed something else by then.
         # Its stdout is taken as a start only: a crash can lose the rest.
-        varies = next((r for r in b_outputs[n] if r is not first and not r.get("error") and judge(
-            first, r if r.get("ok") else {**r, "timed_out": True}, rules)[0] == "mismatch"), None)
+        varies = None
+        for r in b_outputs[n]:
+            if r is first or r.get("error"):
+                continue
+            outcome, _, shown, seen = judge(first, r if r.get("ok") else {**r, "timed_out": True}, rules)
+            if outcome == "mismatch":
+                # Shown with its own status, and with what was compared under a mask.
+                varies = {**seen, "timed_out": bool(r.get("timed_out"))}
+                break
         if varies is not None:
+            # The candidate's run stays in the row: whether it finished still counts.
             rows.append((n, "inconclusive", "the original does not repeat its own output",
-                         first, a_runs[0]))
+                         shown, {**a_runs[0], "original_varies": varies}))
             continue
         judged = []
         for r in a_runs:
@@ -1193,7 +1205,20 @@ def _size_cases(rows: list[tuple]) -> list[dict]:
                      f"timed at size {n}: the outputs match and are not shown",
                      {**b, **nothing}, {**a, **nothing})
             for n, outcome, _, b, a in rows if outcome == "match"]
-    other = [case_row(f"{n}\n", *row) for n, *row in rows if row[0] != "match"]
+    other = []
+    for n, outcome, reason, b, a in rows:
+        if outcome == "match":
+            continue
+        varies = a.get("original_varies")
+        if varies is None:
+            other.append(case_row(f"{n}\n", outcome, reason, b, a))
+            continue
+        # Its first run and the candidate's can look the same, and then nothing shows the difference.
+        first, later, where = around_difference(b, varies)
+        ended = how_it_ended(varies)
+        said = [f"{reason}: both sides show the original, its first run and one that differed" + (f" and {ended}" if ended else "")]
+        case = case_row(f"{n}\n", outcome, "; ".join([*said, where] if where else said), first, later)
+        other.append(case | {"target": _side(later, "source")})
     # a proven difference is not the row to leave out
     other.sort(key=lambda c: c["outcome"] != "mismatch")
     return same[:_MATCH_ROWS] + other[:_OTHER_ROWS]
