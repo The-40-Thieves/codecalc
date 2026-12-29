@@ -177,13 +177,31 @@ def _limited(run: dict) -> bool:
 
 
 def _left_by_itself(run: dict) -> bool:
-    """Did a run over the output cap end with an exit code of its own? The cap only
-    cuts what is kept: the program runs on. After a signal (from 128 a shell reports
-    one) the reason can be in the part of stderr that was not kept, and a stream as
-    long as the sandbox lets a file grow was stopped there."""
-    sizes = run.get("stdout_bytes"), run.get("stderr_bytes")
-    return (0 < (run.get("exit_code") or 0) < 128 and not _aborted(run)
-            and all(size is not None and size < executor.FSIZE_LIMIT_BYTES for size in sizes))
+    """Is it known that a run over the output cap failed by itself? The cap only cuts
+    what is kept: the program runs on to its own exit code. Unknown is one that:
+
+      - got a signal (from 128 a shell reports one)
+      - wrote a stream as long as the sandbox lets a file grow, or whose sandbox had
+        a lower limit than its own
+      - has the exit code of a program that ran out of memory, 1 or in Go 2, while
+        the part of stderr that would say so was cut
+    """
+    code, sizes = run.get("exit_code") or 0, (run.get("stdout_bytes"), run.get("stderr_bytes"))
+    if (not 0 < code < 128 or _aborted(run)
+            or any(size is None or size >= executor.FSIZE_LIMIT_BYTES for size in sizes)
+            or "file_size_limit_clamped_to_hard_rlimit" in (run.get("unenforced") or ())):
+        return False
+    return not ((code == 1 or (code == 2 and run.get("language") == "go"))
+                and (run.get("stderr") or "").endswith(_CUT_MARKERS))
+
+
+def _whole_characters(run: dict) -> str:
+    """The stdout of a stopped run without a character it was stopped inside, which
+    reads as U+FFFD. One over the cap that ended with an exit code, not a signal,
+    was not stopped inside one: there it is text that the program wrote."""
+    out = run.get("stdout", "")
+    ended = run.get("verdict") == "OLE" and 0 < (run.get("exit_code") or 0) < 128 and not _aborted(run)
+    return out if ended else out.rstrip("\ufffd")
 
 
 def _aborted(run: dict) -> bool:
@@ -208,8 +226,7 @@ def _stopped_after_other_text(a: dict, b: dict) -> bool:
     if not (_limited(a) or _limited(b)) or any(
             run.get("phase") == "compile" or run.get("output_error") or _never_started(run) for run in (a, b)):
         return False
-    # stopped inside a character, which then reads as U+FFFD
-    a_out, b_out = (_start_of(run.get("stdout", "").rstrip("\ufffd")) if _limited(run) and not _kept_stdout(run)[1]
+    a_out, b_out = (_start_of(_whole_characters(run)) if _limited(run) and not _kept_stdout(run)[1]
                     else _kept_stdout(run)[0] for run in (a, b))
     if _printed_all(a):
         return not _may_begin(b_out, a_out)
