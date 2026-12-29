@@ -249,11 +249,27 @@ def _runtime_status(cmd: str) -> tuple[str, str | None, str | None]:
     # handles PATHEXT on Windows and this does not, and getting that wrong would
     # trade a rare state for a common platform.
     for directory in registry.search_folders():
+        if os.name == "nt":
+            for name in registry._windows_names(cmd):
+                batch = Path(directory) / name
+                problem = registry.batch_path_problem(str(batch))
+                if problem and registry.is_batch_file(name) and registry._is_file(str(batch)):
+                    return "unhealthy", str(batch), (
+                        f"{_NOT_A_FILE}: {_shown(batch)} is a batch file, and Windows cannot safely "
+                        f"start one whose path {problem}")
         candidate = Path(directory) / cmd
         broken, detail = _passed_over(candidate)
         if broken:
             return "unhealthy", str(candidate), detail
     return "supported", None, None
+
+
+#: Measured with Kotlin 2.5.0: `kotlinc.bat` starts, and its compiler in the
+#: `lib` folder beside `bin` cannot be read (THE-2217).
+_BATCH_IN_APPCONTAINER = (
+    "a batch file: the AppContainer can read its own folder, but the program it starts "
+    "is often in another one. A run works only if Windows lets app containers read that "
+    "folder too, as it does under Program Files")
 
 
 def _windows_isolation() -> dict:
@@ -546,6 +562,8 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
                "tier": tier, "version": version}
         if path_detail:
             row["detail"] = path_detail
+        elif path and registry.is_batch_file(path) and executor._strict_profile_requested():
+            row["detail"] = _BATCH_IN_APPCONTAINER
         if probe_error and _BUDGET_TAG in probe_error:
             budget_skipped += 1
         if second_detail:
@@ -1061,10 +1079,16 @@ def _probe_version(command: str, path: str | None, deadline: float | None = None
         attempt_timeout = timeout_s if left is None else min(timeout_s, left)
         attempts += 1
         try:
-            proc = subprocess.run(
-                [path, flag],
-                capture_output=True, timeout=attempt_timeout, env=executor._env(), check=False,
-            )
+            with executor.empty_folder() as folder:
+                how = executor.startable([path, flag], folder, executor._env())
+                with executor._popen_group(how.pop("args"), **how) as child:
+                    try:
+                        out, err = child.communicate(timeout=attempt_timeout)
+                    except subprocess.TimeoutExpired:
+                        # With what it started: that holds the output open.
+                        executor._kill_group(child)
+                        raise
+                proc = subprocess.CompletedProcess(path, child.returncode, out, err)
             break
         except subprocess.TimeoutExpired:
             left = None if deadline is None else deadline - time.monotonic()
@@ -1170,7 +1194,9 @@ def _runtime_remedies(runtimes: list) -> list[str]:
                    f"check the file mode and the runtime PATH")
     half_installed = [r for r in runtimes
                       if r["status"] == "supported" and "run step also needs" in (r.get("detail") or "")]
-    for r in half_installed:
+    batch = [r for r in runtimes
+             if r["status"] != "unhealthy" and r.get("detail") == _BATCH_IN_APPCONTAINER]
+    for r in (*half_installed, *batch):
         out.append(f"{r['name']}: {r['detail']}")
     return out
 

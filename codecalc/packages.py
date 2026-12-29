@@ -55,7 +55,6 @@ from __future__ import annotations
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 
@@ -315,7 +314,7 @@ def _manager(bin_: str) -> str | None:
     """The package manager an install uses: on the path a run searches, else on
     the server's own. Asked once for all: what is found, granted and started has
     to be the same file, and a whole path: an install runs in another folder."""
-    found = executor.registry.which(bin_) or shutil.which(bin_)
+    found = registry.which(bin_) or registry.server_which(bin_)
     return found and str(pathlib.Path(found).absolute())
 
 
@@ -667,9 +666,11 @@ def install(language: str, package: str, session_id: str | None = None,
     # name can never masquerade as the target path.
     cmd = [p.replace("{target}", str(cwd)).replace("{pkg}", spec) for p in tmpl]
     # The one that was found, not whichever the name leads to on the PATH below.
-    # Not a batch file: cmd.exe would read the package name as part of a command.
-    if not manager.lower().endswith((".bat", ".cmd")):
-        cmd[0] = manager
+    # Not a batch file: an install does not start one.
+    if executor.IS_WINDOWS and registry.is_batch_file(manager):
+        return {"ok": False, "error": f"install failed: {manager} is a batch file, and "
+                                      "an install does not start one"}
+    cmd[0] = manager
 
     env = dict(executor._env())
     # {target} in an env hint, not just in argv. Every manager cache is

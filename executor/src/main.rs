@@ -482,12 +482,8 @@ fn executable_names(cmd: &str) -> Vec<String> {
     if !cfg!(windows) {
         return vec![cmd.to_string()];
     }
-    let mut names = vec![cmd.to_string()];
     let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-    for ext in pathext.split(';').filter(|e| !e.is_empty()) {
-        names.push(format!("{cmd}{}", ext.to_lowercase()));
-    }
-    names
+    platform::windows_names(cmd, &pathext)
 }
 
 /// Is this file executable? Windows has no execute bit — presence on PATH with
@@ -503,7 +499,7 @@ fn is_executable(p: &Path) -> bool {
 
 #[cfg(windows)]
 fn is_executable(p: &Path) -> bool {
-    p.is_file()
+    platform::is_startable_file(p)
 }
 
 /// First non-placeholder command in a run/compile template (the runtime binary).
@@ -1119,8 +1115,14 @@ fn run_step(
             // fact a caller needs to act on. Mirrors the Python fallback's
             // `_runtime_unavailable_result` phrasing (`executor.py`), which
             // already names both.
+            // InvalidInput: it was found, and starting it safely is not possible.
+            let what = if e.kind() == std::io::ErrorKind::InvalidInput {
+                "cannot be started"
+            } else {
+                "not found"
+            };
             let detail =
-                format!("runtime unavailable for the {tag} phase: {missing:?} not found ({e})");
+                format!("runtime unavailable for the {tag} phase: {missing:?} {what} ({e})");
             return StepResult {
                 exit_code: -2,
                 signal: None,

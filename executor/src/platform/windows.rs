@@ -14,10 +14,10 @@
 //!   * `--no-net` — there is no LD_PRELOAD equivalent to hang a socket shim on.
 
 use std::io;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
@@ -49,6 +49,7 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
@@ -442,14 +443,7 @@ fn resolve_command_program(cmd: &Command) -> io::Result<PathBuf> {
         .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into())
         .to_string_lossy()
         .into_owned();
-    let mut names = vec![requested.clone()];
-    if requested.extension().is_none() {
-        for extension in pathext.split(';').filter(|extension| !extension.is_empty()) {
-            let mut name = requested.clone().into_os_string();
-            name.push(extension);
-            names.push(PathBuf::from(name));
-        }
-    }
+    let names = super::windows_names(&requested.to_string_lossy(), &pathext);
 
     // Each PATH directory crossed with each PATHEXT name, in order. The skip-
     // alias / prefer-real / fail-closed decision is `super::choose_runtime`,
@@ -459,7 +453,7 @@ fn resolve_command_program(cmd: &Command) -> io::Result<PathBuf> {
     let candidates = std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)));
-    match super::choose_runtime(candidates, |p| p.is_file(), is_app_execution_alias) {
+    match super::choose_runtime(candidates, is_startable_file, is_app_execution_alias) {
         super::RuntimeChoice::Found(program) => Ok(program),
         super::RuntimeChoice::OnlyAlias(alias) => Err(alias_refused_error(&alias)),
         super::RuntimeChoice::None => Err(io::Error::new(
@@ -470,6 +464,80 @@ fn resolve_command_program(cmd: &Command) -> io::Result<PathBuf> {
             ),
         )),
     }
+}
+
+/// Is `path` a file that a run can start? Not a batch file whose own path
+/// `cmd.exe` cannot take (`super::is_batch_path_usable`). The language list asks
+/// this too, so that both give the same answer.
+pub fn is_startable_file(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    path.is_file() && (!super::is_batch_file(&name) || super::is_batch_path_usable(&name))
+}
+
+/// The program to start for a `Command`, and the command line after its name.
+struct Launch {
+    program: PathBuf,
+    tail: String,
+}
+
+/// Programs are found on PATH, not in the current folder. Set on every run, not
+/// copied through the allowlist. Mirrored in codecalc/registry.py.
+const NO_CURRENT_FOLDER: &str = "NoDefaultCurrentDirectoryInExePath";
+
+/// Both launch routes take the program and its arguments from here, so neither
+/// can find another file than the language list did.
+///
+/// A batch file is started through `cmd.exe`, with a command line written for it.
+fn launch(cmd: &mut Command) -> io::Result<Launch> {
+    cmd.env(NO_CURRENT_FOLDER, "1");
+    let program = resolve_command_program(cmd)?;
+    let name = program.to_string_lossy();
+    if !super::is_batch_file(&name) {
+        let quoted: Vec<String> = cmd.get_args().map(super::quote_arg).collect();
+        let tail = quoted.join(" ");
+        return Ok(Launch { program, tail });
+    }
+    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
+    let cwd = cmd.get_current_dir().unwrap_or(Path::new(""));
+    let words = args.iter().map(|arg| arg.as_ref());
+    let tail = super::batch_command_tail(&name, words, &cwd.to_string_lossy())
+        .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
+    // Not COMSPEC: the environment does not choose which program this is.
+    let mut folder = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), folder.len() as u32) } as usize;
+    if len == 0 || len >= folder.len() {
+        return Err(io::Error::other("the Windows system folder has no name"));
+    }
+    let shell = PathBuf::from(String::from_utf16_lossy(&folder[..len])).join("cmd.exe");
+    // A batch file starts its own helpers through this one (`for /f`).
+    cmd.env("COMSPEC", &shell);
+    Ok(Launch {
+        program: shell,
+        tail,
+    })
+}
+
+/// `cmd` again for `Command::spawn`, with what `launch` decided. `Command` would
+/// look for a bare name itself: it adds only `.exe`, and goes on to this
+/// process's own PATH and the system folders.
+fn relaunch(cmd: &Command, launch: &Launch, stdio: super::RawStdio) -> io::Result<Command> {
+    // SAFETY: the caller keeps these handles open for the whole call.
+    let copy = |handle: isize| -> io::Result<Stdio> {
+        let handle = unsafe { BorrowedHandle::borrow_raw(handle as RawHandle) };
+        Ok(handle.try_clone_to_owned()?.into())
+    };
+    let mut again = Command::new(&launch.program);
+    again
+        .raw_arg(&launch.tail)
+        .env_clear()
+        .envs(cmd.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .stdin(copy(stdio.stdin)?)
+        .stdout(copy(stdio.stdout)?)
+        .stderr(copy(stdio.stderr)?);
+    if let Some(dir) = cmd.get_current_dir() {
+        again.current_dir(dir);
+    }
+    Ok(again)
 }
 
 // ── least-privilege AppContainer strict backend ──────────────────────────────
@@ -875,21 +943,19 @@ fn prepare_appcontainer(cmd: &Command) -> io::Result<(AppContainer, Box<SECURITY
 #[allow(clippy::too_many_arguments)]
 fn spawn_with_job_at_creation(
     cmd: &Command,
+    launch: &Launch,
     stdio: super::RawStdio,
     job: HANDLE,
     breakaway: bool,
     sec_caps: Option<*const SECURITY_CAPABILITIES>,
 ) -> io::Result<(HANDLE, HANDLE)> {
     let inheritable_stdio = InheritableStdio::duplicate(stdio)?;
-    let program = resolve_command_program(cmd)?;
-    let program_w = to_wide(&program.to_string_lossy());
+    let program_w = to_wide(&launch.program.to_string_lossy());
 
-    // Command line: program then args, each quoted for the MSVC parser.
-    let mut line = super::quote_arg(program.as_os_str());
-    for a in cmd.get_args() {
-        line.push(' ');
-        line.push_str(&super::quote_arg(a));
-    }
+    // Command line: program then args, quoted for whoever reads them.
+    let mut line = super::quote_arg(launch.program.as_os_str());
+    line.push(' ');
+    line.push_str(&launch.tail);
     let mut line_w = to_wide(&line);
 
     // Environment block: KEY=VALUE\0 ... \0. `Command` already holds exactly
@@ -1051,6 +1117,7 @@ pub fn spawn_and_wait(
         unenforced.push("no_net_unavailable_on_windows");
     }
 
+    let launch = launch(&mut cmd)?;
     let job = create_job(limits)?;
 
     // THE CHILD IS CREATED SUSPENDED AND ASSIGNED BEFORE ITS FIRST INSTRUCTION.
@@ -1114,24 +1181,22 @@ pub fn spawn_and_wait(
         // Reported, never silently downgraded to the weaker path: a fallback
         // would put us back in the topology this exists to escape, while the
         // caller believed otherwise.
-        let (p, thread) = spawn_with_job_at_creation(&cmd, stdio, job.0, breakaway, sec_caps_ptr)
-            .map_err(|e| {
-            // Names the appcontainer flag so a FAIL-CLOSED launch is
-            // attributable to the strict path rather than a bare OS error.
-            io::Error::other(format!(
-                "creation-time strict launch failed (appcontainer={appcontainer}): {e}"
-            ))
-        })?;
+        let (p, thread) =
+            spawn_with_job_at_creation(&cmd, &launch, stdio, job.0, breakaway, sec_caps_ptr)
+                .map_err(|e| {
+                    // Names the appcontainer flag so a FAIL-CLOSED launch is
+                    // attributable to the strict path rather than a bare OS error.
+                    io::Error::other(format!(
+                        "creation-time strict launch failed (appcontainer={appcontainer}): {e}"
+                    ))
+                })?;
         unsafe { ResumeThread(thread) };
         unsafe { CloseHandle(thread) };
         process = p;
     } else {
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        // `Command` goes on to this process's own PATH and the system folders
-        // when the sandbox PATH has no such program. What the language list
-        // calls absent must not start here either.
-        resolve_command_program(&cmd)?;
-        let spawned: Child = cmd.spawn()?;
+        let spawned: Child = relaunch(&cmd, &launch, stdio)?
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .spawn()?;
         process = spawned.as_raw_handle() as HANDLE;
         child = Some(spawned);
         unenforced.push("process_limit_enforcement_unverified_on_windows");
