@@ -49,6 +49,7 @@ import string
 import struct
 import subprocess
 import sys
+import unicodedata
 import warnings
 from decimal import Decimal
 from fractions import Fraction
@@ -1344,7 +1345,7 @@ def edge_cases():
                  "log(-10**400)", "log(-1/10**400)", "log(-5/2)", "log(8, -10**400)"]:  # fmt: skip
         yield "calc_exact", {"expr": expr}
     # Combining marks and other characters that Unicode calls alphabetic and Python does not.
-    for text in ["\u05b0", "a\u05b0 and b", "\u0345", "a\u093e or b", "\u24b6", "x\u24b6", "\u2160", "x\u2160", "x\u00bd"]:
+    for text in ["\u05b0", "a\u05b0 and b", "\u0345", "a\u093e or b", "\u24b6", "x\u24b6", "\u2160", "x\u2160", "x\u00bd", "\u0301", "a\u0301", "\u20dd", "\u200b"]:
         yield "truth_table", {"expression": text}
 
 
@@ -1420,6 +1421,7 @@ def check_tables(command):
         # What logic.py's tokenizer takes as the first and a later letter of a name.
         "name_start": ranges(lambda c: c.isalpha() or c == "_"),
         "name_part": ranges(lambda c: c.isalnum() or c == "_"),
+        "marks": ranges(lambda c: unicodedata.category(c).startswith("M")),
     }
     bad = [name for name in python if python[name] != rust.get(name)]
     for name in bad:

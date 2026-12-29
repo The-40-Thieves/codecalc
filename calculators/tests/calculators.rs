@@ -296,6 +296,19 @@ fn a_variable_called_result_is_counted_once() {
 }
 
 #[test]
+fn an_accent_on_its_own_is_shown_as_python_shows_it() {
+    for (mark, shown) in [
+        ("\u{301}", "'\u{301}'"),
+        ("\u{20dd}", "'\u{20dd}'"),
+        ("\u{200b}", "'\\u200b'"),
+    ] {
+        let out = codecalc_calculators::truth_table(mark);
+        let want = format!("parse error: unexpected character {shown} at position 0");
+        assert_eq!(text(&out, "error"), want);
+    }
+}
+
+#[test]
 fn a_cap_is_not_slipped_past_with_a_line_break() {
     // Python's screen misses a call whose `(` is on the next line. Kept strict.
     for expr in ["(factorial\n(1464))", "(factorial # one\n(1464))"] {
