@@ -50,6 +50,16 @@ fn kill_run(pgid: libc::pid_t) {
 /// this keeps the executor from waiting on one that is stuck in the kernel.
 const REAP_LIMIT: Duration = Duration::from_secs(2);
 
+/// The wait status that `waitid` reported for a child that has ended.
+fn ended_status(info: &libc::siginfo_t) -> libc::c_int {
+    let status = unsafe { info.si_status() };
+    if info.si_code == libc::CLD_EXITED {
+        (status & 0xff) << 8
+    } else {
+        status // the signal
+    }
+}
+
 /// Reap `pid`, waiting at most `limit`. False if it could not be reaped.
 fn reap_within(
     pid: libc::pid_t,
@@ -637,6 +647,9 @@ pub fn spawn_and_wait(
     let mut status: libc::c_int = 0;
     let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
     let mut timed_out = false;
+    // What to report if the child cannot be reaped: SIGKILL is what it was sent,
+    // unless it is seen to have ended by itself.
+    let mut unreaped_status: libc::c_int = libc::SIGKILL;
     let pid = child.id() as libc::pid_t;
 
     // Looks without reaping: the pid, and with it the group's id, stays the
@@ -655,6 +668,7 @@ pub fn spawn_and_wait(
                 return Err(e);
             }
         } else if unsafe { info.si_pid() } == pid {
+            unreaped_status = ended_status(&info);
             break;
         } else if start.elapsed() >= Duration::from_secs(limits.timeout_secs) {
             timed_out = true;
@@ -670,8 +684,7 @@ pub fn spawn_and_wait(
     kill_run(pid);
     CHILD_PGID.store(0, Ordering::SeqCst);
     if !reap_within(pid, REAP_LIMIT, &mut status, &mut rusage) {
-        // Not reaped in time, so there is no status. SIGKILL is what it was sent.
-        status = libc::SIGKILL;
+        status = unreaped_status;
     }
 
     let (exit_code, signal) = if libc::WIFEXITED(status) {
@@ -808,5 +821,22 @@ mod reap_tests {
         kill_run(pid);
         assert!(reap_within(pid, REAP_LIMIT, &mut status, &mut rusage));
         assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL);
+    }
+
+    #[test]
+    #[allow(clippy::zombie_processes)] // reaped by reap_within, not by wait()
+    fn a_child_seen_but_not_reaped_has_the_status_a_reap_gives() {
+        for script in ["exit 0", "exit 7", "kill -TERM $$"] {
+            let child = Command::new("sh").args(["-c", script]).spawn().unwrap();
+            let pid = child.id() as libc::pid_t;
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let flags = libc::WEXITED | libc::WNOWAIT;
+            let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+            assert_eq!(r, 0);
+            let mut status: libc::c_int = 0;
+            let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+            assert!(reap_within(pid, REAP_LIMIT, &mut status, &mut rusage));
+            assert_eq!(ended_status(&info), status, "{script}");
+        }
     }
 }

@@ -3819,17 +3819,25 @@ class Worker:
             self.proc.wait(timeout=3)
         # Close the streams AFTER the process is gone: closing the read end of
         # a pipe a live worker is writing to would hand it SIGPIPE instead of a
-        # clean exit. From a thread, and not waited for beyond 2 seconds: a
-        # stream that a reader thread is still using closes when that read ends.
-        def _close_streams() -> None:
-            for stream in (self._proto, self.proc.stdin, self.proc.stdout, self.proc.stderr):
-                if stream is not None:
-                    with contextlib.suppress(Exception):
-                        stream.close()
+        # clean exit. A thread for each, so that one cannot hold up the others,
+        # and not waited for beyond 2 seconds: a stream that a reader thread is
+        # still using closes when that read ends.
+        def _close_stream(stream) -> None:
+            with contextlib.suppress(Exception):
+                stream.close()
 
-        closer = threading.Thread(target=_close_streams, daemon=True)
-        closer.start()
-        closer.join(timeout=2)
+        closers = []
+        for stream in (self._proto, self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if stream is None:
+                continue
+            closer = threading.Thread(target=_close_stream, args=(stream,), daemon=True)
+            # No thread to be had: the stream closes once nothing refers to it.
+            with contextlib.suppress(RuntimeError):
+                closer.start()
+                closers.append(closer)
+        deadline = time.monotonic() + 2
+        for closer in closers:
+            closer.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 #: Test seam: force the file-backed protocol channel on a platform that would
