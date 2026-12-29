@@ -106,6 +106,11 @@ _MAX_RESCALE_ROUNDS = 4
 _MEASUREMENT_BUDGET_S = 120.0
 
 
+#: Why a candidate that was faster in the first measurement is not accepted.
+_NO_TIME_FOR_TURNS = ("the time ran out before the two could be timed in turns, which rules out "
+                      "that only the machine got faster; try smaller sizes")
+
+
 def _bounded_timeout(timeout: int, deadline: float | None,
                      repeats: int) -> tuple[int | None, str | None]:
     """Cap a per-execution timeout to whatever remains of `deadline`
@@ -390,6 +395,49 @@ def _align_sizes(before: dict, after: dict, original: str, candidate: str,
         after = _remeasure_positions(after, candidate, language, timeout, fix_after, deadline)
         if not after.get("ok"):
             return before, after
+    return before, after
+
+
+def _time_in_turns(before: dict, after: dict, original: str, candidate: str, language: str,
+                   timeout: int, deadline: float | None = None) -> tuple[dict, dict] | str:
+    """Time both programs again at the sizes that count, taking turns: A B, B A, ...
+
+    `_timed` runs all of one program and then all of the other. A machine that
+    gets faster in between makes the second look faster at every size at once,
+    and the significance test cannot see it, because it assumes runs that do not
+    depend on when they were made. In turns, both get the same share of it.
+
+    The new times take the place of the old ones, which had only to find the
+    sizes. Returns why not as a string if a program fails or the time runs out.
+    """
+    before, after = ({**side, **{key: list(side[key]) for key in ("durations_ms", "all_runs_ms")}}
+                     for side in (before, after))
+    for side in (before, after):
+        if side.get("outputs") is not None:
+            side["outputs"] = {n: list(kept) for n, kept in side["outputs"].items()}
+    for i, baseline_ms in enumerate(before["durations_ms"]):
+        if (baseline_ms is None or baseline_ms < _VISIBILITY_FLOOR_MS
+                or i >= len(after["durations_ms"]) or after["durations_ms"][i] is None):
+            continue  # `_comparable_positions` leaves these out
+        limit, late = _bounded_timeout(timeout, deadline, 2 * REPEATS)
+        if late:
+            return _NO_TIME_FOR_TURNS
+        arms = [("the original", original, before, []), ("the candidate", candidate, after, [])]
+        for turn in range(REPEATS):
+            for who, code, side, times in arms if turn % 2 == 0 else reversed(arms):
+                n = side["sizes"][i]
+                result = executor.execute(language, code, stdin=f"{n}\n", timeout=limit)
+                if side.get("outputs") is not None:
+                    side["outputs"].setdefault(n, []).append(result)
+                if result.get("timed_out"):
+                    return (_NO_TIME_FOR_TURNS if limit < timeout else
+                            f"{who} timed out at n={n} when the two were timed in turns")
+                if not result.get("ok") or result.get("duration_ms") is None:
+                    return f"{who} failed at n={n} when the two were timed in turns"
+                # at least the clock's step, as in `_candidate_at`
+                times.append(max(float(result["duration_ms"]), 1.0))
+        for _who, _code, side, times in arms:
+            side["durations_ms"][i], side["all_runs_ms"][i] = min(times), times
     return before, after
 
 
@@ -1209,7 +1257,7 @@ def verify_optimization(original: str, candidate: str, language: str,
             on_progress(done, len(PROGRESS_PHASES), PROGRESS_PHASES[done - 1])
 
     language = executor.registry.canonical(language) or language
-# The FULL set, not DEFAULT_EDGE_INPUTS[:4]. The slice kept '', '0', '1', '-1'
+    # The FULL set, not DEFAULT_EDGE_INPUTS[:4]. The slice kept '', '0', '1', '-1'
     # and discarded '10', '100' and '0.1\n0.2' — the multi-digit cases and the
     # float one. Float formatting is among the most common genuine divergences
     # between ports, so the default evidence excluded the input most likely to
@@ -1281,6 +1329,18 @@ def verify_optimization(original: str, candidate: str, language: str,
         return {"ok": False, "error": f"baseline re-measurement failed: {before.get('error')}"}
     if not after.get("ok"):
         return {"ok": False, "error": f"candidate re-measurement failed: {after.get('error')}"}
+
+    # Only a result that would be accepted needs the second measurement: it can
+    # take an acceptance back, not grant one.
+    unconfirmed = None
+    first = _testable_positions(before, after)
+    if _accept_decision(_speedup(before, after, comparable=first[0]), min_speedup,
+                        _infer_speedup(before, after, min_speedup=min_speedup, positions=first))[0]:
+        again = _time_in_turns(before, after, original, candidate, language, timeout, deadline)
+        if isinstance(again, str):
+            unconfirmed = again
+        else:
+            before, after = again
     _progress(4)  # "alignment"
 
     # `speedup.ratio`/`per_size` are built from `_testable_positions`'s
@@ -1361,6 +1421,8 @@ def verify_optimization(original: str, candidate: str, language: str,
     sp = _speedup(before, after, comparable=positions[0])
     inference = _infer_speedup(before, after, min_speedup=min_speedup, positions=positions)
     accepted, reason = _accept_decision(sp, min_speedup, inference)
+    if accepted and unconfirmed:
+        accepted, reason = False, f"not confirmed: {unconfirmed}"
     if accepted:
         reason += f"; outputs compared up to size {max(matched)}"
         if not_compared:
@@ -2043,7 +2105,7 @@ def extract_function(code: str, language: str, function_name: str,
                            "function's own block are kept), then add your call "
                            "and run it with execute_code"}
 
-# The FULL set, not DEFAULT_EDGE_INPUTS[:4]. The slice kept '', '0', '1', '-1'
+    # The FULL set, not DEFAULT_EDGE_INPUTS[:4]. The slice kept '', '0', '1', '-1'
     # and discarded '10', '100' and '0.1\n0.2' — the multi-digit cases and the
     # float one. Float formatting is among the most common genuine divergences
     # between ports, so the default evidence excluded the input most likely to

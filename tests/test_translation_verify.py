@@ -256,6 +256,12 @@ finally:
 # the fallback matrix too.
 _orig_vt843 = optimization.verify_translation
 _orig_timed843 = optimization._timed
+_orig_turns = optimization._time_in_turns
+
+
+def _same_times(before, after, *args):
+    """Stands in for `_time_in_turns` where the times themselves are made up."""
+    return before, after
 
 
 def _printed(sizes):
@@ -294,13 +300,13 @@ def _run843(ratio, min_speedup):
     # is here to exercise the accept path, not that floor.
     _seq = iter([_timed_stub(100.0 * ratio, sizes=(1000, 2000)),
                  _timed_stub(100.0, sizes=(1000, 2000))])
-    optimization._timed = lambda *a, **k: next(_seq)
+    optimization._timed, optimization._time_in_turns = lambda *a, **k: next(_seq), _same_times
     try:
         return optimization.verify_optimization("orig", "cand", "python3",
                                                 min_speedup=min_speedup)
     finally:
         optimization.verify_translation = _orig_vt843
-        optimization._timed = _orig_timed843
+        optimization._timed, optimization._time_in_turns = _orig_timed843, _orig_turns
 
 
 _slow843 = _run843(0.5, 0.0)
@@ -365,12 +371,12 @@ def _run_noise():
         {"ok": True, "sizes": [1000], "durations_ms": [min(_after_noise)],
          "all_runs_ms": [_after_noise], "outputs": _printed([1000])},
     ])
-    optimization._timed = lambda *a, **k: next(_seq)
+    optimization._timed, optimization._time_in_turns = lambda *a, **k: next(_seq), _same_times
     try:
         return optimization.verify_optimization("orig", "cand", "python3", min_speedup=1.15)
     finally:
         optimization.verify_translation = _orig_vt843
-        optimization._timed = _orig_timed843
+        optimization._timed, optimization._time_in_turns = _orig_timed843, _orig_turns
 
 
 _noise845 = _run_noise()
@@ -607,12 +613,12 @@ def _mock_timed_asym(code, language, sizes, timeout=30, deadline=None):
 
 
 optimization.verify_translation = lambda *a, **k: {"passed": True, "matched": 2, "total": 2}
-optimization._timed = _mock_timed_asym
+optimization._timed, optimization._time_in_turns = _mock_timed_asym, _same_times
 try:
     _e2e_asym = optimization.verify_optimization(_ORIG_ASYM, _CAND_ASYM, "python3")
 finally:
     optimization.verify_translation = _orig_vt_asym
-    optimization._timed = _orig_timed_asym
+    optimization._timed, optimization._time_in_turns = _orig_timed_asym, _orig_turns
 
 check("end to end: verify_optimization accepts the reviewer's exhausted-"
       "candidate-vs-floor-clearing-baseline repro",
@@ -1233,9 +1239,12 @@ check("  ...and speedup.per_size and inference.per_size name the SAME "
 # False regardless of what a single min-of-repeats measurement happens to
 # read. Before the significance test, this was exactly the flaky case
 # documented above (2/30 live runs certified). With the majority-of-sizes
-# Mann-Whitney gate, a false accept now requires a MAJORITY of independent
-# per-size tests to each false-positive at alpha=0.05 simultaneously — for 4
-# sizes that is under 0.05% by chance, not 1-in-15 (2/30).
+# Mann-Whitney gate, a false accept requires a MAJORITY of the per-size tests to
+# be wrong at once. That is rare only while the runs do not depend on when they
+# were made: a machine that got faster between the original's runs and the
+# candidate's made every size wrong together (THE-2219). `_time_in_turns` times
+# them again in turns before anything is accepted; "timed in turns" below tests
+# that without a real clock.
 if executor._rust:
     _IDENTICAL = ("import sys\nn=int(sys.stdin.readline())\ns=0\n"
                   "for i in range(n): s+=i\nprint(s)")
@@ -2488,8 +2497,8 @@ check("  ...in rows that do not repeat what was printed",
 check("  ...and nothing else ran, so nothing is left to disclose",
       _v["reason"].endswith("outputs compared up to size 3000")
       and _v["outputs_compared"]["not_compared_count"] == 0, f"-> {_v['reason']!r}")
-check("  ...with no run beyond the five per side and size",
-      all(_seen[code, n] == 4 for code in ("original", "candidate") for n in (1000, 2000, 3000)),
+check("  ...with five runs per side and size to find the sizes, and five in turns",
+      all(_seen[code, n] == 9 for code in ("original", "candidate") for n in (1000, 2000, 3000)),
       f"-> {_seen}")
 
 _v, _ = _fake_verify(_slow, lambda n, k: (20 + k, str(n * 2) if n < 2000 else "0"))
@@ -2589,9 +2598,61 @@ check("  ...but a difference there does",
       _v.get("accepted") is False
       and _v["reason"] == "not equivalent: the outputs differ at size 7, 70, 700, 7000, 70000",
       f"-> {_v.get('reason')!r}")
+
+# ── timed in turns (THE-2219) ───────────────────────────────────────────────
+def _on_a_machine(speed, original=100, candidate=100, **options):
+    """verify_optimization where the run number `i` takes `ms * speed(i)`."""
+    runs = itertools.count()
+
+    def program(ms):
+        return lambda n, k: (ms * speed(next(runs)) + (k * 7) % 5 / 10, str(n))
+
+    return _fake_verify(program(original), program(candidate), **options)[0]
+
+
+_IN_ALL = 100  # more runs than one call makes
+for _name, _speeds in (("gets faster", [lambda i, at=at: 1 if i < at else .5 for at in range(_IN_ALL)]),
+                       ("gets slower", [lambda i, at=at: .5 if i < at else 1 for at in range(_IN_ALL)]),
+                       ("gets faster bit by bit", [lambda i, by=by: 1 - i * by for by in (.001, .003, .005, .009)]),
+                       ("is slow for a while", [lambda i, at=at: 2 if at <= i < at + 25 else 1 for at in range(_IN_ALL)])):
+    _wrong = [i for i, speed in enumerate(_speeds) if _on_a_machine(speed)["accepted"]]
+    check(f"timed in turns: identical code on a machine that {_name} is never accepted", not _wrong, f"-> {_wrong}")
+optimization._time_in_turns = _same_times
+try:
+    _before = sum(_on_a_machine(lambda i, at=at: 1 if i < at else .5)["accepted"] for at in range(_IN_ALL))
+finally:
+    optimization._time_in_turns = _orig_turns
+check("  ...without the turns it was", _before > 0, f"-> {_before}")
+check("  ...a real speedup is still found, also when the machine changes speed",
+      all(_on_a_machine(lambda i, at=at: 1 if i < at else .5, candidate=20)["accepted"] for at in range(_IN_ALL)))
+_v, _ = _fake_verify(_slow, lambda n, k: (20 + k, str(n * 2)) if k < 5 else (20 + k, "0"))
+check("timed in turns: an answer that is wrong only then counts too",
+      _v["accepted"] is False and _v["reason"].startswith("not equivalent"), f"-> {_v['reason']!r}")
+_v, _ = _fake_verify(_slow, lambda n, k: (20 + k, str(n * 2)) if k < 5 else (20 + k, rte(exit_code=1)))
+check("  ...and so does a crash", _v["accepted"] is False, f"-> {_v['reason']!r}")
+_v, _ = _fake_verify(_slow, lambda n, k: (20 + k, str(n * 2)) if k < 5 else (20 + k, tle()))
+check("  ...or a timeout", _v["accepted"] is False, f"-> {_v['reason']!r}")
+_budget, _clock = optimization._MEASUREMENT_BUDGET_S, optimization.time
+_now = [0.0]
+optimization.time = types.SimpleNamespace(monotonic=lambda: time.monotonic() + _now[0])
+
+
+def _late(before, after, *args):
+    _now[0] = _budget + 1
+    return _orig_turns(before, after, *args)
+
+
+optimization._time_in_turns = _late
+try:
+    _v, _ = _fake_verify(_slow, _fast)
+finally:
+    optimization.time, optimization._time_in_turns = _clock, _orig_turns
+check("  ...and where no time is left for the turns, nothing is accepted and the reason says so",
+      _v.get("accepted") is False and _v["reason"].startswith("not confirmed: the time ran out"), f"-> {_v}")
+
 _v, _seen = _fake_verify(_slow, _fast, sizes=(1000, 2000, 1000, 2000, 1000))
 check("timed sizes: a repeated size is one size",
-      [r["n"] for r in _v["speedup"]["per_size"]] == [1000, 2000] and _seen["candidate", 1000] == 4,
+      [r["n"] for r in _v["speedup"]["per_size"]] == [1000, 2000] and _seen["candidate", 1000] == 9,
       f"-> {_v['speedup']['per_size']}")
 _twice = optimization._candidate_at(
     {"sizes": [200, 200], "durations_ms": [0, 0], "all_runs_ms": [[], []],
@@ -2808,11 +2869,11 @@ def _with_runs(at, runs, original=_slow, candidate=_fast):
         found = real(code, *args, **kw)
         return {**found, "outputs": {**found["outputs"], at: runs}} if code == "candidate" else found
 
-    optimization._timed = timed
+    optimization._timed, optimization._time_in_turns = timed, _same_times
     try:
         return _fake_verify(original, candidate)[0]
     finally:
-        optimization._timed = real
+        optimization._timed, optimization._time_in_turns = real, _orig_turns
 
 
 _v = _with_runs(3000, [rte(error="killed", exit_code=-9)])
