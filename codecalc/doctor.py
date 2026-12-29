@@ -135,6 +135,7 @@ RUNTIME_STATES = registry.RUNTIME_STATES
 EXTRAS: dict[str, tuple[str, ...]] = {
     "symbolic": ("sympy", "z3"),
     "parsing": ("tree_sitter_language_pack",),
+    "projects": ("pg8000",),
 }
 
 #: Registry entries that are a second spelling of a language already counted.
@@ -1191,7 +1192,8 @@ def _remedies(backend: str, extras: list, runtimes: list, workspace: dict, *,
                    "executor/, then copy it to bin/) or install a platform "
                    "wheel — the fallback cannot enforce no_net")
     for e in extras:
-        if e["remedy"]:
+        # An opt-in extra that is absent is a choice, not something to fix.
+        if e["remedy"] and e["name"] not in optional.OPT_IN_EXTRAS:
             out.append(e["remedy"])
     out.extend(_runtime_remedies(runtimes))
     return out

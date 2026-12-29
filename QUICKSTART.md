@@ -2,9 +2,10 @@
 
 ## What it is
 
-codecalc is an offline, self-hosted MCP server that gives an AI agent a
+codecalc is a self-hosted MCP server that gives an AI agent a
 calculator, a code runner, and a logic checker — so it gets a *correct*
-answer instead of a guessed one.
+answer instead of a guessed one. It works fully offline, connects only when
+you ask it to, and never sends anything you didn't turn on.
 
 ## Install
 

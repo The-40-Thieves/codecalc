@@ -1,9 +1,8 @@
 """Network-capable auth adapters, isolated the same way `provider_adapters/` is.
 
-`tests/test_offline.py` structurally bans a socket-capable import from any
-top-level `codecalc/*.py` module — it globs `codecalc/*.py`, not
-`codecalc/**/*.py`, so a subdirectory is the isolation boundary, the same one
-`codecalc/provider_adapters/piston.py` already uses for its own outbound HTTP.
+`tests/test_offline.py` bans a socket-capable import from every module in the
+package except the ones its `MAY_IMPORT` names. `oauth_verifier.py` here is one
+of them, as `codecalc/provider_adapters/piston.py` is for its own outbound HTTP.
 
 `codecalc/server.py` never imports this package at module scope. It is
 imported lazily, inside `_http_auth()`, only when `CODECALC_OAUTH_ISSUER` (or

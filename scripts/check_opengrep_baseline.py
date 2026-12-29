@@ -21,7 +21,7 @@ a new finding.
 It is also the second time a justification in this repo outlived the files it
 named. The first was the `S310` ruff exemption, which cited llm.py and
 context7.py and was therefore switching off a live security lint in the package
-whose headline property is that it opens no sockets. check_no_eval.py already
+whose headline property, at the time, was that it opened no sockets. check_no_eval.py already
 learned the lesson and asserts its documented exec() exception still exists:
 "an allow-list entry for a missing file silently widens the policy." This applies
 the same rule to the one exemption record that never got it.

@@ -1,14 +1,15 @@
 # codecalc
 
-> codecalc is an offline, self-hosted MCP server that gives an AI agent a
+> codecalc is a self-hosted MCP server that gives an AI agent a
 > calculator, a code runner, and a logic checker — so it gets a *correct*
 > answer instead of a guessed one.
 
 codecalc runs untrusted code in 31 languages, does exact symbolic math,
 solves SMT/logic problems, and measures complexity, exposed as 52 MCP tools
-over stdio or Streamable HTTP. Its core opens no sockets, ships no model, no
-API key, and no telemetry; network access is opt-in and scoped to the one
-tool that needs it. `verify_translation`, `verify_optimization`, and
+over stdio or Streamable HTTP. It works fully offline, connects only when you
+ask it to, and never sends anything you didn't turn on: it ships no model, no
+API key, and no telemetry, and each part that can connect is named in
+SECURITY.md. `verify_translation`, `verify_optimization`, and
 `z3_check` prove a claim (a port behaves identically, an optimization
 preserved behavior, a formula is satisfiable) instead of asserting it. Two
 things are versioned separately here — the package (`pyproject.toml`) and
