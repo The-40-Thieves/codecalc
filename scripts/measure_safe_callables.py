@@ -1077,8 +1077,9 @@ def shard_check(num_shards: int = NUM_SHARDS) -> list[str]:
                 if wrong:
                     bad_shapes = wrong
                     break
-                slow = {s["shape"] for s in shapes if _slow(s)}
-                bad_shapes = [s for s in bad_shapes if s["shape"] in slow]
+                # only a fast answer clears it, not a probe that could not run
+                fast = {s["shape"] for s in shapes if s["verdict"] == "OK" and not _slow(s)}
+                bad_shapes = [s for s in bad_shapes if s["shape"] not in fast]
                 if not bad_shapes:
                     break
         if nondeterministic_shapes:

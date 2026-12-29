@@ -130,6 +130,8 @@ if __name__ == "__main__":
                 ("one slow reading is no regression, and the next fast one ends it", [slow, fast], (False, 2)),
                 ("four of five are none either", [slow, slow, slow, slow, fast], (False, 5)),
                 ("slow every time is one", [slow] * 5, (True, 5)),
+                ("a probe that cannot run later clears nothing", [slow, *[("SETUP_FAILED", 0.0, 0)] * 4], (True, 5)),
+                ("... and a fast answer after it does", [slow, ("SETUP_FAILED", 0.0, 0), fast], (False, 3)),
                 ("so is a crash, at once", [("CRASH", 5.0, -1)], (True, 1)),
                 ("so is a timeout, at once", [("TIMEOUT", 5.0, -1)], (True, 1)),
                 ("so are too many digits, at once", [("OK", 5.0, msc.MAX_RESULT_DIGITS + 1)], (True, 1)),
