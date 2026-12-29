@@ -50,8 +50,11 @@ _MAKES_DECIMALS = frozenset({"N", "Float"})
 
 #: A fraction with more bits than this is continued with `_DIGITS` digits.
 _MAX_BITS = 20_000
-#: Leaves a hundred digits after the point for the largest value below.
-_DIGITS = 400
+#: Leaves about a hundred digits after the point for the largest value below.
+_DIGITS = 450
+_ROUGH_DIGITS = 400
+#: How much larger the error may be than the distance between the two shows.
+_NOISE_MARGIN = 2**20
 _MAX_MAGNITUDE_BITS = 1_000
 
 #: A value too large to compare digit by digit. None is one this module cannot
@@ -66,44 +69,78 @@ def needs_watch(names_and_operators: set[str], has_decimal: bool) -> bool:
 
 
 @functools.cache
-def _ctx():
+def _ctx(digits: int = _DIGITS):
     """A context of our own, so that SymPy's precision stays as it is."""
     from mpmath import mp
 
     ctx = mp.clone()
-    ctx.dps = _DIGITS
+    ctx.dps = digits
     return ctx
 
 
+class _Approx:
+    """A number with no fraction, worked out twice. The one with fewer digits is
+    there to show how many of them can be relied on: how far the two are apart
+    says what rounding did on the way, at any size. No fixed distance can:
+    sqrt(2)*10**-100 is above 0, and 10**-350 may be all that is left of
+    sqrt(3)**2 - 3."""
+
+    __slots__ = ("rough", "value")
+
+    def __init__(self, value, rough):
+        self.value, self.rough = value, rough
+
+    def __neg__(self):
+        return _Approx(-self.value, -self.rough)
+
+    def __abs__(self):
+        return -self if self.value < 0 else self
+
+    def noise(self):
+        apart = abs(self.value - _ctx().make_mpf(self.rough._mpf_))
+        return max(apart, abs(self.value) * _ctx().mpf(2) ** -_ctx(_ROUGH_DIGITS).prec) * _NOISE_MARGIN
+
+
+def _twice(function, *args) -> _Approx:
+    """`function(ctx, *args)` with all the digits, and again with fewer."""
+    value, rough = (
+        function(ctx, *(getattr(a, side) if isinstance(a, _Approx)
+                        else ctx.mpf(a.numerator) / a.denominator if isinstance(a, Fraction) else a
+                        for a in args))
+        for ctx, side in ((_ctx(), "value"), (_ctx(_ROUGH_DIGITS), "rough")))
+    return _Approx(value, rough)
+
+
 def _bounded(value):
-    """`value` in the form it is carried in: a Fraction, an mpf, or `_LOST`."""
-    ctx = _ctx()
+    """`value` in the form it is carried in: a Fraction, an `_Approx`, or `_LOST`.
+    One that is a whole number as far as its digits can tell is that number:
+    sqrt(3.0)**2 is 3."""
     if isinstance(value, int):
         value = Fraction(value)
     if isinstance(value, Fraction):
         if max(value.numerator.bit_length(), value.denominator.bit_length()) <= _MAX_BITS:
             return value
-        value = _real(value)
-    if not isinstance(value, ctx.mpf) or not ctx.isfinite(value):
+        value = _twice(lambda ctx, a: a, value)
+    if value is None:
         return None
-    return _LOST if value and ctx.mag(value) > _MAX_MAGNITUDE_BITS else value
+    for ctx, side in ((_ctx(), value.value), (_ctx(_ROUGH_DIGITS), value.rough)):
+        if not isinstance(side, ctx.mpf) or not ctx.isfinite(side):
+            return None
+    if value.value and _ctx().mag(value.value) > _MAX_MAGNITUDE_BITS:
+        return _LOST
+    nearest = _ctx().nint(value.value)
+    return Fraction(int(nearest)) if abs(value.value - nearest) <= value.noise() else value
 
 
 def _real(value):
-    ctx = _ctx()
-    return ctx.mpf(value.numerator) / value.denominator if isinstance(value, Fraction) else value
+    """An mpf with all the digits there are, to compare with."""
+    if isinstance(value, _Approx):
+        return value.value
+    return _ctx().mpf(value.numerator) / value.denominator if isinstance(value, Fraction) else value
 
 
-def _floor(value):
-    """Whole numbers as an int. An mpf within its own error of a whole number is
-    that number: sqrt(3.0)**2 is 3, and only its last digit says otherwise."""
-    if isinstance(value, Fraction):
-        return math.floor(value)
-    ctx = _ctx()
-    nearest = ctx.nint(value)
-    if abs(value - nearest) < ctx.mpf(10) ** -60:
-        return int(nearest)
-    return int(ctx.floor(value))
+def _floor(value) -> int:
+    return math.floor(value) if isinstance(value, Fraction) else int(_ctx().floor(value.value))
 
 
 def _divide(a, b):
@@ -111,7 +148,7 @@ def _divide(a, b):
         return None
     if isinstance(a, Fraction) and isinstance(b, Fraction):
         return _bounded(a / b)
-    return _bounded(_real(a) / _real(b))
+    return _bounded(_twice(lambda _, x, y: x / y, a, b))
 
 
 def _power(a, b):
@@ -121,14 +158,14 @@ def _power(a, b):
         bits = max(a.numerator.bit_length(), a.denominator.bit_length())
         if bits * abs(b) <= _MAX_BITS:
             return _bounded(a ** int(b))
-    return _bounded(_real(a) ** _real(b))
+    return _bounded(_twice(lambda _, x, y: x**y, a, b))
 
 
 def _plain(op):
     def apply(a, b):
         if isinstance(a, Fraction) and isinstance(b, Fraction):
             return _bounded(op(a, b))
-        return _bounded(op(_real(a), _real(b)))
+        return _bounded(_twice(lambda _, x, y: op(x, y), a, b))
     return apply
 
 
@@ -142,7 +179,8 @@ def _remainder(a, b):
         return quotient
     if isinstance(a, Fraction) and isinstance(b, Fraction):
         return _bounded(a % b)
-    return _bounded(_real(a) - _real(b) * _floor(quotient))
+    taken = _OPERATORS[ast.Mult](b, Fraction(_floor(quotient)))
+    return _OPERATORS[ast.Sub](a, taken)
 
 
 def _whole_quotient(a, b):
@@ -176,7 +214,7 @@ def _factorial(n):
 
 
 def _through(name):
-    return lambda *args: _bounded(getattr(_ctx(), name)(*map(_real, args)))
+    return lambda *args: _bounded(_twice(lambda ctx, *a: getattr(ctx, name)(*a), *args))
 
 
 #: Functions whose exact value this module can work out.
@@ -184,12 +222,12 @@ _KNOWN = {
     "%": _remainder, "Mod": _remainder, "//": _whole_quotient,
     "floor": lambda a: _bounded(_floor(a)),
     "ceiling": lambda a: _bounded(-_floor(-a)),
-    "frac": lambda a: _bounded(a - _floor(a)),
-    "Integer": lambda a: _bounded(_floor(a) if a >= 0 else -_floor(-a)),
+    "frac": lambda a: _OPERATORS[ast.Sub](a, Fraction(_floor(a))),
+    "Integer": lambda a: _bounded(_floor(a) if _real(a) >= 0 else -_floor(-a)),
     "gcd": _gcd, "lcm": _lcm,
     "factorial": _on_whole_numbers(_factorial),
     "gamma": _on_whole_numbers(lambda n: _factorial(n - 1)),
-    "sign": lambda a: Fraction((a > 0) - (a < 0)), "re": lambda a: a,
+    "sign": lambda a: Fraction((_real(a) > 0) - (_real(a) < 0)), "re": lambda a: a,
     "root": lambda a, n: _power(a, _divide(Fraction(1), n)),
     "Abs": lambda a: abs(a), "Min": lambda *a: min(a, key=_real), "Max": lambda *a: max(a, key=_real),
     # The digits asked for do not change which number was meant.
@@ -219,7 +257,7 @@ def _literal(text: str):
     text = text.replace("_", "").lower()
     exponent = text.partition("e")[2]
     if exponent and abs(int(exponent)) > _MAX_BITS // 4:
-        return _bounded(_ctx().mpf(text))
+        return _bounded(_twice(lambda ctx: ctx.mpf(text)))
     return _bounded(Fraction(text))
 
 
@@ -260,7 +298,7 @@ def _size_bits(value) -> int | None:
 
 
 def _difference(got: Fraction, value):
-    return abs(got - value) if isinstance(value, Fraction) else abs(_real(got) - value)
+    return abs(got - value) if isinstance(value, Fraction) else abs(_real(got) - _real(value))
 
 
 def _sentence(found: list[str], *, sure: bool) -> str:
@@ -338,7 +376,7 @@ class Watch:
             number = _number(value)
             return (None if number is None else _bounded(number)), has_decimal(value)
         if name in ("pi", "E"):
-            return +getattr(_ctx(), name.lower()), False
+            return _twice(lambda ctx: +getattr(ctx, name.lower())), False
         return None, False
 
     def _call(self, node: ast.Call) -> tuple:
@@ -396,8 +434,10 @@ class Watch:
                     scales = [_real(s) for s in scales]
                 allowed = max(abs(scales[0]), min(abs(scales[1]), 1)) / _TOLERANCE.denominator
             elif _number(result) is None:
-                allowed = abs(value) / 10**20  # 30 digits of a formula
-            if off > (allowed if isinstance(off, Fraction) else _real(allowed)):
+                allowed = (abs(value) if isinstance(value, Fraction) else abs(_real(value))) / 10**20  # of 30 digits
+            if not (isinstance(off, Fraction) and isinstance(allowed, (int, Fraction))):
+                off, allowed = _real(off), _real(allowed)
+            if off > allowed:
                 self._wrong.append(_JUMPS[name])
             return
         if (name in ("gcd", "lcm") or exact[0] is _LOST or value is _LOST
