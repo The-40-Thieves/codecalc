@@ -979,12 +979,6 @@ def _only_slow(shape: dict) -> bool:
     return shape["verdict"] == "OK" and shape["digits"] <= MAX_RESULT_DIGITS
 
 
-def _still_bad(name: str, shapes: list[dict]) -> bool:
-    """Slow in this reading too, or worse. A shape that is missing is not fast."""
-    return not any(s["shape"] == name and _only_slow(s) and s["ms"] < REGRESSION_MS_TOLERANCE
-                   for s in shapes)
-
-
 def _shard_id(num_shards: int = NUM_SHARDS) -> int:
     """This process's own shard index, `0 <= id < num_shards` —
     deterministic from `(platform, python minor version)` so the SAME
@@ -1073,11 +1067,19 @@ def shard_check(num_shards: int = NUM_SHARDS) -> list[str]:
         if bad_shapes and all(_only_slow(s) for s in bad_shapes):
             # A busy machine makes one reading slow. A name that did get slower
             # is slow every time, so its fastest reading decides. The answer
-            # itself was right: a crash, a timeout or too many digits is never
-            # given another try.
-            again = [measure_name(name, repeats=1)["shapes"] for _ in range(SLOW_READINGS - 1)]
-            bad_shapes = [s for s in bad_shapes
-                          if all(_still_bad(s["shape"], shapes) for shapes in again)]
+            # itself was right: a crash, a timeout or too many digits counts at
+            # once, in a later reading too.
+            for _ in range(SLOW_READINGS - 1):
+                shapes = measure_name(name, repeats=1)["shapes"]
+                wrong = [s for s in shapes if not _only_slow(s) and s["verdict"] != "SETUP_FAILED"]
+                if wrong:
+                    bad_shapes = wrong
+                    break
+                fast = {s["shape"] for s in shapes
+                        if _only_slow(s) and s["ms"] < REGRESSION_MS_TOLERANCE}
+                bad_shapes = [s for s in bad_shapes if s["shape"] not in fast]
+                if not bad_shapes:
+                    break
         if nondeterministic_shapes:
             print(f"NONDETERMINISTIC COST: {name!r} -> {nondeterministic_shapes} "
                   "(hit the process-wall bound on a re-probe of a name this "

@@ -123,13 +123,14 @@ if __name__ == "__main__":
         slow, fast = ("OK", 317.0, 3), ("OK", 9.0, 3)
         for title, rows, want in (
                 ("a fast name is measured once", [fast], (False, 1)),
-                ("one slow reading is no regression", [slow, fast, fast, fast, fast], (False, 5)),
+                ("one slow reading is no regression, and the next fast one ends it", [slow, fast], (False, 2)),
                 ("four of five are none either", [slow, slow, slow, slow, fast], (False, 5)),
                 ("slow every time is one", [slow] * 5, (True, 5)),
                 ("so is a crash, at once", [("CRASH", 5.0, -1)], (True, 1)),
                 ("so is a timeout, at once", [("TIMEOUT", 5.0, -1)], (True, 1)),
                 ("so are too many digits, at once", [("OK", 5.0, msc.MAX_RESULT_DIGITS + 1)], (True, 1)),
-                ("slow and then a crash is one", [slow, *[("CRASH", 5.0, -1)] * 4], (True, 5))):
+                ("slow and then a crash is one, at once", [slow, ("CRASH", 5.0, -1)], (True, 2)),
+                ("so is slow and then too many digits", [slow, slow, ("OK", 5.0, msc.MAX_RESULT_DIGITS + 1)], (True, 3))):
             got = readings(*rows)
             check(title, got == want, f"-> {got}")
 
