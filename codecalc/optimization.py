@@ -1761,11 +1761,12 @@ def harness(source, name, line, call, call_reads, token):
         # each run has a directory of its own
         home = os.path.dirname(path)
         message = message.replace(home, "<dir>")
-        if paired(message):
+        escaped = "escaped" if paired(message) else ""
+        if escaped:
             message = ascii_(message)
         kind = type_(error)
         emit("<<" + token + ":raised>>"
-             + dumps([kind.__module__ + "." + kind.__qualname__, message, home])
+             + dumps([kind.__module__ + "." + kind.__qualname__, message, home, escaped])
              + "<<" + token + ":done>>")
         raise
     # a text is its own repr and str: sent once, to spare the output budget
@@ -1801,8 +1802,8 @@ def _run_source(source: str, name: str, ex: dict, stdin: str, timeout: int) -> d
         f"<<{token}:raised>>")[2].partition(f"<<{token}:done>>")
     if finished_failing:
         printing = during.partition(f"<<{token}:raised>>")[0]
-        kind, message, home = json.loads(failure)
-        run.update(raised=(printing.replace(home, _HOME), kind, message),
+        kind, message, home, escaped = json.loads(failure)
+        run.update(raised=(printing.replace(home, _HOME), kind, message, escaped),
                    stdout=run["stdout"].partition(f"<<{token}:raised>>")[0])
     if r.get("ok") and begun and ended and finished:
         ran, *shown = json.loads(record)
@@ -1820,6 +1821,17 @@ _HOME = "\0dir\0"
 _ADDRESS = re.compile(r'(?<= at )0x[0-9a-fA-F]+(?=>|, file ")')
 
 
+#: Where in the program's own file something is, in what it printed: a frame of a
+#: traceback, with the source lines and the marks under it, or a line number after
+#: the path. Extracting rewrites the source, so these differ in a right extraction.
+_FRAME = re.compile(rf'^([ |]*)File "{re.escape(_HOME)}[^"\n]*", line \d+(.*)\n(?:\1  .*\n)*', re.M)
+_PLACE = re.compile(rf"""({re.escape(_HOME)}[^\s"',:>]*(?:["']?, line |:))\d+""")
+
+
+def _without_places(text: str) -> str:
+    return _ADDRESS.sub("0x?", _PLACE.sub(r"\1", _FRAME.sub(r"\1File\2\n", text)))
+
+
 def _comparable(run: dict) -> tuple | None:
     """How a run ended, to compare: its result, or else its exception."""
     ended = run["value"] if run["done"] else run["raised"]
@@ -1835,14 +1847,13 @@ def _printed_apart(a: dict, b: dict) -> str:
         return ""
     if _comparable(a) == _comparable(b):  # it can be the program's own text
         return "what looks like an object's address"
-    if a["raised"][1:] == b["raised"][1:] and all(_HOME in x["raised"][0] for x in (a, b)):
-        # a printed traceback: extracting rewrites the source, and moves its lines
+    if a["raised"][1:] == b["raised"][1:] and len({_without_places(x["raised"][0]) for x in (a, b)}) == 1:
         return "text that names the program's own file"
     return ""
 
 
 def _raised(run: dict) -> str:
-    _, kind, message = run["raised"]
+    _, kind, message, _ = run["raised"]
     return f"{kind.removeprefix('builtins.')}({_ADDRESS.sub('0x?', message)[:80]!r})"
 
 

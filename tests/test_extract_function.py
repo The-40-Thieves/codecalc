@@ -541,6 +541,31 @@ judged("printed text shaped like an address, before a failure", _AT, None, "addr
 defaults("  ...is not set aside as the same failure", _AT, None, "address")
 
 
+# ── what a failing call prints beside its own path (review of #453) ─────────
+_apart = lambda first, second: optimization._judge(*(  # noqa: E731
+    {"cut": False, "done": False, "ran": True, "value": None, "stdout": "", "stderr": "",
+     "raised": (text.replace("@", optimization._HOME + "/main.py"), "builtins.ValueError", "no", "")} for text in (first, second)))
+_FRAME = 'Traceback (most recent call last):\n  File "@", line {}, in f\n    {}\n    {}\nZeroDivisionError: {}\n'
+for _name, _x, _y, _want in (
+        ("a value printed beside the path", "@ 1\n", "@ 2\n", False),
+        ("a value printed after a traceback", _FRAME.format(3, "1/0", "~^~", "x") + "1\n", _FRAME.format(9, "1 / 0", "~~^~~", "x") + "2\n", False),
+        ("the message in a traceback", _FRAME.format(3, "1/0", "~^~", "x"), _FRAME.format(9, "1 / 0", "~~^~~", "y"), False),
+        ("the function in a traceback", _FRAME.format(3, "1/0", "~^~", "x"), _FRAME.format(3, "1/0", "~^~", "x").replace("in f", "in g"), False),
+        ("only the place in a traceback", _FRAME.format(3, "1/0", "~^~", "x"), _FRAME.format(9, "1 / 0", "~~^~~", "x"), None),
+        ("a path with its line", "@:3: note\n", "@:9: note\n", None),
+        ("a stack summary", "<FrameSummary file @, line 3 in f>\n", "<FrameSummary file @, line 9 in f>\n", None)):
+    _got = _apart(_x, _y)
+    check(f"both raise the same after printing {_name}: {_want}", _got[0] is _want, f"-> {_got}")
+judged("a value printed beside __file__, before a failure",
+       _LATE.format("1", "2") + "def f():\n    print(__file__, T)\n    raise ValueError('no')", False, "differently")
+judged("the caller's own traceback, and a value after it",
+       _LATE.format("1", "2") + "import sys, traceback\ndef f():\n    try: 1/0\n    except Exception: traceback.print_exc(file=sys.stdout)\n"
+       "    print(T)\n    raise ValueError('no')", False, "differently")
+for _quoted, _plain in ((r"'a\ud83d\ude00'", r'''"'a\\ud83d\\ude00'"'''),):
+    judged("an escaped message and one that spells the escape are not equal",
+           _LATE.format(_quoted, _plain) + "def f(): raise ValueError(T)", False, "differently")
+
+
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else
       "\n=== ALL EXTRACT-FUNCTION TESTS PASS ===")
 sys.exit(1 if FAILS else 0)
