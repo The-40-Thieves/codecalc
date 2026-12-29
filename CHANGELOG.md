@@ -48,6 +48,9 @@ behind it.
 
 - **Listed units that did not convert, or converted wrongly (`codecalc/units.py`, THE-2131):** `acre`, `ounce`, `oz`, `parsec` and `week` now convert. `au` (and the `astronomical_unit` constant) was 9 m short, `torr` returned the mmHg value, and 1 kWh to kWh or 1 psi to psi gave 0.9999999999999999.
 
+- **`compare_execution` names no `fastest` language unless their output agrees (`codecalc/tools.py`, THE-2205):** when it differs, or was cut so that nothing shows it agrees, `fastest` is null, `fastest_note` says why, and every row keeps its `duration_ms`. It used to name the quickest run whatever it printed, so Python printing 45 beside Node printing 0 gave `fastest: node`. Output is compared as `verify_translation` compares it, so programs that print their own language, their own timing or `2.0` beside `2` differ too.
+- **`compare_execution` and `benchmark` report `outputs_differ` and `output_truncated` (`codecalc/tools.py`, THE-2205):** the first says whether the languages, or the repeats of one size, printed different things, and is null when output was cut and what was kept shows no difference; the second counts the rows with output over the cap. Contract 1.24.0.
+
 - **`z3-solver` 5.3 or newer is required** (was 4.13): the script screen reads scripts the way these versions do.
 - **New `z3_check` limits:** at most 1,000 scopes in one `push` or `pop`, and parentheses nested at most 2,000 deep (`resource_exhausted`).
 

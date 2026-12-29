@@ -51,7 +51,7 @@ from . import errors, grades
 #: each component is allowed to change — the short form is that MAJOR is the
 #: only one that may break a reader, and it carries a twelve-month deprecation
 #: window before anything is removed.
-CONTRACT_VERSION = "1.23.0"
+CONTRACT_VERSION = "1.24.0"
 
 # THE `$schema` AND `$id` URIs ARE NOT HERE ON PURPOSE.
 #
@@ -242,6 +242,10 @@ def _comparison_row_properties() -> dict:
         "exit_code": {"type": ["integer", "null"]},
         "duration_ms": {"type": ["number", "null"]},
         "timed_out": {"type": "boolean"},
+        "output_truncated": {
+            "type": "boolean",
+            "description": "This run's output went over the cap, so only its first part exists.",
+        },
         "cold_retry": {
             "type": "boolean",
             "description": (
@@ -1822,7 +1826,8 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                 ),
                 "type": "object",
                 "required": ["ok", "count", "succeeded", "results", "fastest",
-                             "fastest_note", "discrepancies"],
+                             "fastest_note", "outputs_differ", "output_truncated",
+                             "discrepancies"],
                 "properties": {
                     "ok": {"const": True},
                     "count": {"type": "integer", "minimum": 0},
@@ -1836,17 +1841,32 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                             "type": "object",
                             "required": ["language", "ok", "stdout", "stderr",
                                          "exit_code", "duration_ms", "timed_out",
-                                         "cold_retry"],
+                                         "output_truncated", "cold_retry"],
                             "properties": _comparison_row_properties(),
                         },
                     },
                     "fastest": {
                         "type": ["string", "null"],
-                        "description": "The language with the lowest duration_ms among rows that both succeeded and reported one; null when none did.",
+                        "description": "The language with the lowest duration_ms among rows that both succeeded and reported one; null when none did, and null unless `outputs_differ` is false.",
                     },
                     "fastest_note": {
                         "type": ["string", "null"],
                         "description": "Non-null exactly when `fastest` is null, naming why.",
+                    },
+                    "outputs_differ": {
+                        "type": ["boolean", "null"],
+                        "description": (
+                            "Whether the rows that did not fail printed "
+                            "different stdout, compared as verify_translation "
+                            "compares it, order included. null when output "
+                            "was cut and what was kept shows no difference, "
+                            "which is not agreement. false when fewer than "
+                            "two rows did not fail."
+                        ),
+                    },
+                    "output_truncated": {
+                        "type": "integer", "minimum": 0,
+                        "description": "How many rows had output over the cap.",
                     },
                     "discrepancies": {
                         "type": "array",

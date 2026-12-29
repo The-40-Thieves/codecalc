@@ -678,6 +678,9 @@ _c_rows = server.compare_execution({"python3": "print(1)"})
 check("a compare_execution result validates against the published schema",
       not errors_for(_c_rows), f"-> {errors_for(_c_rows)[:2]}")
 check_stamped("a compare_execution result", _c_rows)
+check("...and one row cannot differ from itself, nor was its output cut",
+      _c_rows.get("outputs_differ") is False and _c_rows.get("output_truncated") == 0,
+      f"-> {_c_rows}")
 check("...and carries no `code`/`error` on a row that ran fine",
       not ({"code", "error"} & _c_rows["results"][0].keys()),
       f"-> {_c_rows['results'][0]}")

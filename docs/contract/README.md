@@ -1,7 +1,27 @@
 # The codecalc result contract
 
-**Current version: `1.23.0`** · Schema: [`result-v1.schema.json`](result-v1.schema.json) ·
+**Current version: `1.24.0`** · Schema: [`result-v1.schema.json`](result-v1.schema.json) ·
 Source of truth: [`codecalc/contract.py`](../../codecalc/contract.py)
+
+`1.24.0` is a MINOR bump over `1.23.0`. A `compare_execution` result says
+whether the languages printed the same thing:
+
+* **`outputs_differ` (boolean or null)**: the stdout of the runs that did not
+  fail, compared as `verify_translation` compares it, order included. null means
+  output was cut and what was kept shows no difference.
+* **`output_truncated` (integer)** counts the rows with output over the cap, and
+  each row has **`output_truncated` (boolean)**.
+* **`fastest` is now null unless `outputs_differ` is false**, and `fastest_note`
+  says why. An earlier version named the quickest run whatever it printed. Each
+  row keeps `duration_ms`.
+
+`benchmark`, which this schema does not describe, gains the same two names:
+`outputs_differ` for repeats of one size that printed different things, on the
+result and on each row of `runs`, and `output_truncated`, a count of sizes on
+the result and a boolean on each row.
+
+The new fields are `required`, as at `1.22.0`: validate a stored result against
+the schema of its own `contract_version`.
 
 `1.23.0` is a MINOR bump over `1.22.0`. `verify_optimization` now compares the
 two programs' output at every size it times, and its result says so:

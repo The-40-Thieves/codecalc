@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable
 
 from . import dependencies as dependencies_module
-from . import errors, executor, registry
+from . import errors, executor, registry, translation
 
 #: Shape every `on_progress` callback in this module takes: (done, total,
 #: message), SYNCHRONOUS — these functions run inside `@mcp.tool`'s plain
@@ -25,6 +25,21 @@ from . import errors, executor, registry
 #: `anyio.from_thread.run(...)`, so nothing below this module needs to be
 #: async or know the SDK exists at all.
 ProgressFn = Callable[[int, int, str], None]
+
+
+def _outputs_differ(runs: list[dict]) -> bool | None:
+    """Did these runs, none of them failed, print different stdout?
+
+    Compared as verify_translation compares it, order included. None: something
+    was cut at the output cap and what was kept shows no difference, which is
+    not agreement.
+    """
+    seen = [(True, *translation._kept_stdout(r)) for r in runs]
+    if any(translation._pair_difference(a, b) for a, b in itertools.combinations(seen, 2)):
+        return True
+    if len(seen) > 1 and any(cut for *_, cut in seen):
+        return None
+    return False
 
 
 def compare_execution(snippets: dict[str, str], stdin: str = "", timeout: int = 15,
@@ -45,6 +60,12 @@ def compare_execution(snippets: dict[str, str], stdin: str = "", timeout: int = 
     the same convention `errors.ensure_code` applies to the top-level
     `execute_code` envelope itself (see its own docstring).
 
+    `outputs_differ` compares the stdout of the languages that ran (see
+    `_outputs_differ`). When it is true `fastest` is null: a program that
+    computed something else is not a faster way to the answer, and which one
+    is right is not known here. The same when it is null, as nothing shows that
+    they agree. Every row keeps its `duration_ms`.
+
     No per-run dependency installs happen here (see the `compare_execution`
     MCP tool's own docstring for why) — but a python3 snippet carrying a PEP
     723 `# /// script` block is still detected and DISCLOSED, never silently
@@ -58,6 +79,7 @@ def compare_execution(snippets: dict[str, str], stdin: str = "", timeout: int = 
     order `snippets` iterates.
     """
     results = []
+    ran: dict[str, dict] = {}  # language -> whole result, for the runs that did not fail
     total = len(snippets)
     for i, (language, code) in enumerate(snippets.items(), start=1):
         r = executor.execute(language, code, stdin=stdin, timeout=timeout)
@@ -80,6 +102,8 @@ def compare_execution(snippets: dict[str, str], stdin: str = "", timeout: int = 
             retry = executor.execute(language, code, stdin=stdin, timeout=timeout)
             cold_retry_recovered = not retry.get("timed_out")
             r = retry
+        if translation._ran(r):
+            ran[language] = r
         row = {
             "language": language,
             "ok": r.get("ok"),
@@ -88,6 +112,7 @@ def compare_execution(snippets: dict[str, str], stdin: str = "", timeout: int = 
             "exit_code": r.get("exit_code"),
             "duration_ms": r.get("duration_ms"),
             "timed_out": r.get("timed_out", False),
+            "output_truncated": bool(r.get("output_truncated")),
             "cold_retry": cold_retry,
         }
         # The executor's own `error` (a spawn failure — no runtime/compiler
@@ -127,6 +152,16 @@ def compare_execution(snippets: dict[str, str], stdin: str = "", timeout: int = 
     # slowest. Compare against None explicitly.
     ok_runs = [r for r in results if r["ok"] and r["duration_ms"] is not None]
     fastest = min(ok_runs, key=lambda x: x["duration_ms"])["language"] if ok_runs else None
+    # Nor a run that answered something else (THE-2205): python printing 45
+    # beside node printing 0 gave `fastest: node`.
+    differ = _outputs_differ(list(ran.values()))
+    fastest_note = None if ok_runs else "no language ran successfully"
+    if differ is not False and ok_runs:
+        fastest = None
+        why = ("stdout differs" if differ else
+               "stdout was cut at the output cap, so it cannot be shown to agree")
+        fastest_note = (f"{why} between the languages that ran ({', '.join(ran)}), "
+                        "so none is called fastest; each row's duration_ms still stands")
 
     # VANISHED OUTPUT (/ #42).
     #
@@ -245,7 +280,9 @@ def compare_execution(snippets: dict[str, str], stdin: str = "", timeout: int = 
         "succeeded": len(ok_runs),
         "results": results,
         "fastest": fastest,
-        "fastest_note": None if ok_runs else "no language ran successfully",
+        "fastest_note": fastest_note,
+        "outputs_differ": differ,
+        "output_truncated": sum(row["output_truncated"] for row in results),
         # Always present, empty when there is nothing to disclose — the same
         # rule `unenforced` follows. A field that appears only on trouble is a
         # field a caller forgets to read.
@@ -672,7 +709,10 @@ def _measure(language: str, code: str, sizes: list[int], timeout: int, repeats: 
 
     `on_run(n, result)`, if given, gets every execution's whole result, failed
     ones too. The rows returned here keep 200 characters of the last run's
-    stdout, which is not enough to tell whether two programs agree.
+    stdout, which is not enough to tell whether two programs agree. Each row
+    does say whether its own repeats printed different things
+    (`outputs_differ`, from the whole output) and whether any of them was cut
+    at the output cap (`output_truncated`).
     """
     runs = []
     total = len(sizes)
@@ -681,6 +721,7 @@ def _measure(language: str, code: str, sizes: list[int], timeout: int, repeats: 
             return runs, {"ok": False,
                           "error": f"measurement deadline exceeded before n={n} could run"}
         durations = []
+        printed = []
         last = None
         timed_out = False
         for _ in range(repeats):
@@ -698,6 +739,7 @@ def _measure(language: str, code: str, sizes: list[int], timeout: int, repeats: 
                 break
             if not r.get("ok"):
                 break
+            printed.append(r)
             d = r.get("duration_ms")
             if d is not None:
                 durations.append(d)
@@ -729,10 +771,19 @@ def _measure(language: str, code: str, sizes: list[int], timeout: int, repeats: 
             "all_runs_ms": durations,
             "stdout": (last or {}).get("stdout", "")[:200],
             "stderr": ((last or {}).get("stderr") or "")[:200],
+            "outputs_differ": _outputs_differ(printed),
+            "output_truncated": any(r.get("output_truncated") for r in printed),
         })
         if on_progress is not None:
             on_progress(i, total, f"measured n={n} ({i}/{total})")
     return runs, None
+
+
+def _repeat_summary(runs: list[dict]) -> dict:
+    """benchmark's two output fields, over the sizes it reports."""
+    differ = [r.get("outputs_differ", False) for r in runs]
+    return {"outputs_differ": True if True in differ else None if None in differ else False,
+            "output_truncated": sum(bool(r.get("output_truncated")) for r in runs)}
 
 
 def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000,100000",
@@ -747,6 +798,13 @@ def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000
     Sizes auto-scale: if the measured work is below ~20ms at the largest size,
     sizes are multiplied by 10 and re-measured (up to 4x) so the fit sees real
     compute, not subprocess spawn noise.
+
+    A program that prints something else on a repeat of the same size is not
+    doing the same work each time: `outputs_differ` says so, on the result and
+    on the row in `runs`, and `output_truncated` counts the sizes where output
+    was cut. The estimate is computed from the timings either way. A row's
+    `stdout` shows the first 200 characters; the comparison is of all that was
+    kept.
 
     3 is the accepted MINIMUM (unchanged, for backward compatibility — see
     `MIN_FIT_POINTS`/`MIN_ROBUST_RATIOS`'s comments for the GH #327 history of
@@ -849,6 +907,7 @@ def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000
             "auto_scaled": scale_steps > 0,
             "candidate_scores": [],
             "doubling_ratios": [],
+            **_repeat_summary(runs),
             "runs": runs,
         }
 
@@ -937,5 +996,6 @@ def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000
         ),
         "baseline_ms": round(baseline, 2),
         "auto_scaled": scale_steps > 0,
+        **_repeat_summary(runs),
         "runs": runs,
     }
