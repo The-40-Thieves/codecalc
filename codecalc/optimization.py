@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import collections
 import json
 import re
 import secrets
@@ -247,9 +248,13 @@ def _candidate_at(after: dict, fixes: list[tuple[int, int]]) -> dict:
     """
     after = {**after, **{key: list(after[key])
                          for key in ("sizes", "durations_ms", "all_runs_ms")}}
+    taken = collections.Counter()
     for i, n in fixes:
+        # Two positions can meet at one n (2000 scaled up, and 20000): each has
+        # run there itself, so each takes its own runs.
+        start, taken[n] = taken[n], taken[n] + REPEATS
         timed = [max(float(r["duration_ms"]), 1.0)
-                 for r in after.get("outputs", {}).get(n, [])
+                 for r in after.get("outputs", {}).get(n, [])[start:start + REPEATS]
                  if r.get("ok") and r.get("duration_ms") is not None]
         if timed:
             after["sizes"][i] = n
@@ -1049,6 +1054,33 @@ def _compare_outputs(before: dict, after: dict) -> list[tuple[int, str, str, dic
     return rows
 
 
+#: How many sizes a sentence or a list in the result names.
+_LISTED = 5
+
+#: How many timed sizes get a row in `verification.cases`, by whether their
+#: outputs matched. The counts beside it cover them all.
+_MATCH_ROWS, _OTHER_ROWS = 20, 5
+
+
+def _listed(sizes: list[int]) -> str:
+    more = len(sizes) - _LISTED
+    return ", ".join(map(str, sizes[:_LISTED])) + (f" and {more} more" if more > 0 else "")
+
+
+def _size_cases(rows: list[tuple]) -> list[dict]:
+    """The `verification.cases` rows for the timed sizes: what was printed only
+    where it did not match, since every size and rescaling adds one."""
+    nothing = {"stdout": "", "stdout_raw": "", "stderr": ""}
+    same = [case_row(f"{n}\n", outcome,
+                     f"timed at size {n}: the outputs match and are not shown",
+                     {**b, **nothing}, {**a, **nothing})
+            for n, outcome, _, b, a in rows if outcome == "match"]
+    other = [case_row(f"{n}\n", *row) for n, *row in rows if row[0] != "match"]
+    # a proven difference is not the row to leave out
+    other.sort(key=lambda c: c["outcome"] != "mismatch")
+    return same[:_MATCH_ROWS] + other[:_OTHER_ROWS]
+
+
 #: The four phases `verify_optimization` reports progress for, in order —
 #: named here once so the tool docstring, this function and any test
 #: asserting the sequence all read the same four strings.
@@ -1134,7 +1166,8 @@ def verify_optimization(original: str, candidate: str, language: str,
     #
     # Cost of the change, measured: 0.38s -> 0.67s per call.
     inputs = test_inputs if test_inputs else DEFAULT_EDGE_INPUTS
-    size_list = sizes or [2000, 5000, 10000, 20000]
+    # a size given twice would count the same runs as two sizes
+    size_list = list(dict.fromkeys(sizes or [2000, 5000, 10000, 20000]))
 
     ver = verify_translation(language, original, language, candidate, inputs,
                              timeout=timeout)
@@ -1197,31 +1230,34 @@ def verify_optimization(original: str, candidate: str, language: str,
     positions = _testable_positions(before, after)
 
     # The small inputs above agreed. A candidate can still be wrong only at the
-    # larger sizes, and its time there is then the time of a wrong answer.
-    rows = _compare_outputs(before, after)
-    cases = [*ver.get("cases", []),
-             *(case_row(f"{n}\n", *row) for n, *row in rows)]
-    ver = {**aggregate([(c["outcome"], c["reason"]) for c in cases],
-                       truncated=sum(bool(b.get("output_truncated") or a.get("output_truncated"))
-                                     for *_, b, a in rows)),
-           "cases": cases}
+    # larger sizes, and its time there is then the time of a wrong answer. A
+    # difference counts at any size; no verdict only where the time is used.
+    used = {n for e in positions[0] for n in (e["size"], e.get("size_after", e["size"]))}
+    rows = [row for row in _compare_outputs(before, after)
+            if row[1] != "inconclusive" or row[0] in used]
     matched = {n for n, outcome, *_ in rows if outcome == "match"}
     differ = [n for n, outcome, *_ in rows if outcome == "mismatch"]
     unsure = {n: why for n, outcome, why, *_ in rows if outcome == "inconclusive"}
-    for e in positions[0]:
-        for n in (e["size"], e.get("size_after", e["size"])):
-            if n not in matched and n not in differ:
-                unsure.setdefault(n, "the two programs were not both run there")
+    for n in used - matched - set(differ):
+        unsure.setdefault(n, "the two programs were not both run there")
+    cases = ver.get("cases", [])
+    ver = {**aggregate([*((c["outcome"], c["reason"]) for c in cases),
+                        *((outcome, why) for _, outcome, why, *_ in rows)],
+                       truncated=sum(bool(b.get("output_truncated") or a.get("output_truncated"))
+                                     for *_, b, a in rows)),
+           "cases": [*cases, *_size_cases(rows)]}
     if differ or unsure:
-        at = ", ".join(map(str, differ or sorted(unsure)))
         if differ:
-            reason = f"not equivalent: the outputs differ at size {at}"
+            reason = f"not equivalent: the outputs differ at size {_listed(differ)}"
             detail = ("the candidate does not reproduce the original's output at every "
                       "size it was timed at, and a faster wrong answer is not an "
                       "optimisation; see the last cases of verification")
         else:
-            reason = f"equivalence not verified at size {at}"
-            detail = "; ".join(f"size {n}: {unsure[n]}" for n in sorted(unsure))
+            sizes = sorted(unsure)
+            reason = f"equivalence not verified at size {_listed(sizes)}"
+            detail = "; ".join(f"size {n}: {unsure[n]}" for n in sizes[:_LISTED])
+            if len(sizes) > _LISTED:
+                detail += f"; and {len(sizes) - _LISTED} more"
             ver.update(passed=False, reason=ver["reason"] or f"could not verify: {detail}")
         return {"ok": True, "accepted": False, "reason": reason,
                 "verification": ver, "detail": detail, "language": language}
@@ -1229,6 +1265,12 @@ def verify_optimization(original: str, candidate: str, language: str,
     sp = _speedup(before, after, comparable=positions[0])
     inference = _infer_speedup(before, after, min_speedup=min_speedup, positions=positions)
     accepted, reason = _accept_decision(sp, min_speedup, inference)
+    not_compared = sorted(after["outputs"].keys() - matched)
+    if accepted:
+        reason += f"; outputs compared up to size {max(matched)}"
+        if not_compared:
+            reason += (f", and the candidate also ran at size {_listed(not_compared)}, "
+                       "where they were not compared")
     return {
         "ok": True,
         "accepted": accepted,
@@ -1236,6 +1278,9 @@ def verify_optimization(original: str, candidate: str, language: str,
         "speedup": sp,
         "inference": inference,
         "min_speedup": min_speedup,
+        "outputs_compared": {"up_to": max(matched, default=None),
+                             "not_compared": not_compared[:_LISTED],
+                             "not_compared_count": len(not_compared)},
         "verification": ver,
         "language": language,
     }

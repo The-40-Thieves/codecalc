@@ -20,6 +20,7 @@ that gets checked.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import sys
 import time
@@ -2406,6 +2407,12 @@ check("  ...and verification shows the timed sizes as compared inputs",
       [c["input"] for c in _v["verification"]["cases"][-3:]] == ["1000\n", "2000\n", "3000\n"]
       and _v["verification"]["matched"] == _v["verification"]["total"] == 10,
       f"-> {_v['verification']['matched']}/{_v['verification']['total']}")
+check("  ...in rows that do not repeat what was printed",
+      all(c["source"]["stdout"] == c["target"]["stdout_raw"] == "" and "not shown" in c["reason"]
+          for c in _v["verification"]["cases"][-3:]))
+check("  ...and nothing else ran, so nothing is left to disclose",
+      _v["reason"].endswith("outputs compared up to size 3000")
+      and _v["outputs_compared"]["not_compared_count"] == 0, f"-> {_v['reason']!r}")
 check("  ...with no run beyond the five per side and size",
       all(_seen[code, n] == 4 for code in ("original", "candidate") for n in (1000, 2000, 3000)),
       f"-> {_seen}")
@@ -2460,6 +2467,16 @@ check("  ...on its own runs at the original's sizes, each counted as 1 ms",
       [(r["n"], r["after_ms"], "n_after" in r) for r in _v["speedup"]["per_size"]]
       == [(1000, 1.0, False), (2000, 1.0, False), (3000, 1.0, False)],
       f"-> {(_v.get('speedup') or {}).get('per_size')}")
+check("  ...and it says up to which size the outputs were compared",
+      "; outputs compared up to size 3000, and the candidate also ran at size 10000, 20000, "
+      "30000, 100000, 200000 and 7 more, where they were not compared" in _v["reason"],
+      f"-> {_v['reason']!r}")
+check("  ...as data, and in the grade basis",
+      _v["outputs_compared"] == {"up_to": 3000, "not_compared_count": 12,
+                                 "not_compared": [10000, 20000, 30000, 100000, 200000]}
+      and "outputs compared up to size 3000, not at 12 other size(s)"
+      in grades.grade_verify_optimization(_v, "python3")["grade_basis"],
+      f"-> {_v['outputs_compared']}")
 check("  ...and the original is never run at the larger sizes",
       ("original", 10000) not in _seen and ("candidate", 10000) in _seen)
 
@@ -2476,6 +2493,43 @@ _v, _ = _fake_verify(lambda n, k: (2 + k / 10 if n == 500 else 100 + k, rte() if
                      lambda n, k: (20 + k, str(n * 2)), sizes=(500, 2000, 3000))
 check("timed sizes: a size the original cannot finish is no evidence against the candidate",
       _v.get("accepted") is True, f"-> {_v.get('reason')!r} {_v.get('error')}")
+# a small size that both find too fast to time is no evidence of speed
+_v, _ = _fake_verify(*[lambda n, k, ms=ms: (2 + k / 10 if n < 1000 * 10**4 and str(n)[0] == "7"
+                                            else ms + k, "" if str(n)[0] == "7" else str(n))
+                       for ms in (100, 20)], sizes=(7, 1000, 2000))
+check("timed sizes: no verdict at a size not used for speed does not block",
+      _v.get("accepted") is True and "also ran at size 7, 70, 700" in _v["reason"],
+      f"-> {_v.get('reason')!r}")
+_v, _ = _fake_verify(*[lambda n, k, ms=ms, out=out: (2 + k / 10 if str(n)[0] == "7" else ms + k,
+                                                     out if str(n)[0] == "7" else str(n))
+                       for ms, out in ((100, "a"), (20, "b"))], sizes=(7, 1000, 2000))
+check("  ...but a difference there does",
+      _v.get("accepted") is False
+      and _v["reason"] == "not equivalent: the outputs differ at size 7, 70, 700, 7000, 70000",
+      f"-> {_v.get('reason')!r}")
+_v, _seen = _fake_verify(_slow, _fast, sizes=(1000, 2000, 1000, 2000, 1000))
+check("timed sizes: a repeated size is one size",
+      [r["n"] for r in _v["speedup"]["per_size"]] == [1000, 2000] and _seen["candidate", 1000] == 4,
+      f"-> {_v['speedup']['per_size']}")
+_twice = optimization._candidate_at(
+    {"sizes": [200, 200], "durations_ms": [0, 0], "all_runs_ms": [[], []],
+     "outputs": {20: [ok(duration_ms=10 + i) for i in range(10)]}}, [(0, 20), (1, 20)])["all_runs_ms"]
+check("timed sizes: two positions that meet at one size keep their own runs",
+      _twice == [[10.0, 11.0, 12.0, 13.0, 14.0], [15.0, 16.0, 17.0, 18.0, 19.0]], f"-> {_twice}")
+
+_many = tuple(range(1000, 31000, 1000))
+for _name, _cand in (("matching", lambda n, k: (0, "y" * 5000)),
+                     ("differing", lambda n, k: (0, "y" * 4999 + "n"))):
+    _v, _ = _fake_verify(lambda n, k: (100 + k, "y" * 5000),
+                         lambda n, k, c=_cand: c(n, k) if n >= 1000 else (0, "y" * 5000), sizes=_many)
+    _size = len(json.dumps(_v))
+    check(f"timed sizes: 30 {_name} sizes keep the result small",
+          _size < 45000 and _v["verification"]["total"] == 37, f"-> {_size} bytes")
+    if _name == "differing":
+        check("  ...and the sentence short", _v["reason"].endswith("4000, 5000 and 25 more"), _v["reason"])
+        check("  ...with full rows for the first five",
+              len(_v["verification"]["cases"]) == 12
+              and _v["verification"]["cases"][-1]["target"]["stdout"].startswith("yyy"))
 _real = optimization._timed
 optimization._timed = lambda *a, **k: {key: v for key, v in _real(*a, **k).items() if key != "outputs"}
 try:
