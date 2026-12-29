@@ -24,6 +24,7 @@ languages than the registry defines is a failure, not a quiet skip.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import pathlib
@@ -40,7 +41,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from _helpers import resolve_native_executor
 
-from codecalc import doctor, errors, executor, packages, registry, runtimes, sessions
+from codecalc import doctor, errors, executor, packages, providers, registry, runtimes, sessions
 
 #: Resolved the SAME way codecalc/executor.py resolves it at import time
 #: (CODECALC_EXEC_BIN first, then bin/) — see _helpers.resolve_native_executor.
@@ -1606,6 +1607,49 @@ check("python fallback: non-code-page Unicode stdout (U+2028) succeeds cleanly",
       _utf8_py.get("ok") is True
       and (_utf8_py.get("stdout") or "").replace("\r\n", "\n") == "A\u2028B\n",
       f"-> {_utf8_py}")
+
+
+# ═══ stdin reaches the program with the caller's own line breaks ══════════
+# The native binary reads stdin from a file, which was written in text mode: on
+# Windows every "\n" arrived as "\r\n", and "\r\n" as "\r\r\n". The program looks
+# at the bytes, because Python's own text stdin would hide it.
+_BREAKS = "a\nb\r\nc\rd\n"
+_BYTES_PROG = "import sys; print(sys.stdin.buffer.read().hex())"
+
+
+def _stdin_bytes(result: dict) -> bytes | None:
+    return bytes.fromhex(result["stdout"].strip()) if result.get("ok") else None
+
+
+for _label, _rust_path in (("rust", executor._rust), ("python fallback", None)):
+    if _label == "rust" and not _rust_path:
+        skip("rust: stdin keeps the caller's line breaks", "no native executor built")
+        continue
+    _saved_rust = executor._rust
+    executor._rust = _rust_path
+    try:
+        _plain = executor.execute("python3", _BYTES_PROG, stdin=_BREAKS)
+        _streamed = asyncio.run(executor.execute_stream(providers.ComputationSpec(
+            language="python3", code=_BYTES_PROG, stdin=_BREAKS)))
+    finally:
+        executor._rust = _saved_rust
+    for _how, _r in (("execute", _plain), ("execute_stream", _streamed)):
+        check(f"{_label}: {_how} passes stdin with the caller's own line breaks",
+              _stdin_bytes(_r) == _BREAKS.encode(), f"-> {_stdin_bytes(_r)} {_r.get('error')}")
+
+# The same for the program's own text, which the program reads back.
+_SOURCE_PROG = "import sys\nprint(open(sys.argv[0], 'rb').read().count(b'\\r'))\n"
+for _label, _rust_path in (("rust", executor._rust), ("python fallback", None)):
+    if _label == "rust" and not _rust_path:
+        continue
+    _saved_rust = executor._rust
+    executor._rust = _rust_path
+    try:
+        _r = executor.execute("python3", _SOURCE_PROG)
+    finally:
+        executor._rust = _saved_rust
+    check(f"{_label}: the source file has the caller's own line breaks",
+          _r.get("ok") and _r["stdout"].strip() == "0", f"-> {_r.get('stdout')!r} {_r.get('error')}")
 
 
 # ═══ run times must not move in polling steps ═════════════════════════════
