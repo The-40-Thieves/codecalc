@@ -502,8 +502,9 @@ out["hits_prefetch"] = len(hits) - out["hits_analysis"]
 cache = pathlib.Path(pack_module.Pack.default().cache_dir())
 cache.mkdir(parents=True, exist_ok=True)
 # The pack refuses a cache directory that others can write (a umask of 002).
-for d in (cache, *cache.parents[:2]):
-    d.chmod(0o700)
+for d in (cache, *cache.parents):
+    if d.is_relative_to(pathlib.Path(sys.argv[1]).resolve()) or d.is_relative_to(sys.argv[1]):
+        d.chmod(0o700)
 for f in warm_dir.glob("*tree_sitter_python*"):
     shutil.copy(f, cache / f.name)
 out["after_warm"] = complexity.analyze(SOURCE, "python3")["analysis"]
