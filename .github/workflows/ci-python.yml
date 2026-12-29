@@ -538,6 +538,7 @@ jobs:
         run: |
           set -euo pipefail
           for suite in \
+            tests/test_algebra_names.py \
             tests/test_bits_symbolic.py \
             tests/test_branch_reachability.py \
             tests/test_branch_reachability_differential.py \

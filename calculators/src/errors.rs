@@ -109,6 +109,8 @@ pub(crate) const MESSAGE_HINTS: &[(&str, Code)] = &[
     ("negative", Code::Validation),
     (">=", Code::Validation),
     ("unknown", Code::Validation),
+    ("when the argument is not real", Code::Validation),
+    ("no algorithms are implemented", Code::Validation),
 ];
 
 /// The code a message suggests, for a failure whose code was not chosen where

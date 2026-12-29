@@ -189,6 +189,8 @@ with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
     spy: dict = {}
 
     def _spy_replace(self, dest, _real=real_replace, _spy=spy):
+        if pathlib.Path(dest) != target.resolve():
+            return _real(self, dest)  # the backup goes through a rename too
         _spy["tmp_dir"] = self.parent
         _spy["dest_dir"] = pathlib.Path(dest).parent
         _spy["tmp_existed"] = self.exists()
@@ -1089,6 +1091,21 @@ else:
         check("...and an explicit --client still writes", "✓ wrote" in out,
               f"-> {out[-300:]}")
 
+
+# The config may hold a key: neither it nor its backup is readable by others.
+if os.name != "nt":
+    with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
+        config = pathlib.Path(d) / ".mcp.json"
+        config.write_text(_SEEDED, encoding="utf-8")
+        config.chmod(0o600)
+        for label in ("a new", "a readable older"):
+            result = setup.write_config(config, "claude-code")
+            backup = pathlib.Path(result["backup"])
+            check(f"{label} config backup is readable by its owner only",
+                  backup.stat().st_mode & 0o777 == 0o600
+                  and config.stat().st_mode & 0o777 == 0o600,
+                  f"-> {oct(backup.stat().st_mode)} {oct(config.stat().st_mode)}")
+            backup.chmod(0o644)
 
 # The skill holds no secret: it keeps the mode a plain write would give it.
 if os.name != "nt":

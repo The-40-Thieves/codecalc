@@ -130,6 +130,11 @@ def broker_run(spec: ComputationSpec, provider, *,
         rejection = contract.stamp(capabilities.rejection_result(
             decision, provider_id=provider.provider_id))
         return spec, decision, rejection
+    # Every tool that takes a program or its stdin from a caller comes through
+    # here, and the receipt hashes both as UTF-8, so this cannot wait for the run.
+    refused = executor.refuse_unencodable(spec.code, spec.stdin)
+    if refused is not None:
+        return spec, decision, contract.stamp(refused)
     if decision.brokered:
         audit.emit(
             audit_module.CAPABILITY_DENIED if decision.denied

@@ -21,9 +21,9 @@ from decimal import Decimal, getcontext
 from fractions import Fraction
 
 from . import errors
-from .guarded import guarded_call
+from .guarded import guarded_call, run_guarded
 from .optional import require
-from .safe_expr import MAX_NUMERIC_DIGITS, classify_unsafe, safe_parse
+from .safe_expr import MAX_NUMERIC_DIGITS, classify_unsafe, names_alone, read_names, safe_parse
 
 getcontext().prec = 50
 
@@ -1327,21 +1327,26 @@ def _algebraic_equiv(a: str, b: str) -> dict:
     if (_long := _too_long(a, b)):
         return _long
     sp = _sympy()
+    alone = names_alone([a, b])
     _parsed = {}
     for _name, _val in (("a", a), ("b", b)):
-        _value, _err = safe_parse(_val)
+        _value, _err = safe_parse(_val, alone=alone)
         if _err:
             _category, _message = _err
             return errors.error_result(
                 errors.code_for_safe_expr_category(_category), f"{_name}: {_message}")
         _parsed[_name] = _value
+    note, refusal = read_names([a, b])
+    if refusal:
+        return errors.error_result(errors.VALIDATION, refusal)
     ea, eb = _parsed["a"], _parsed["b"]
     diff = sp.simplify(ea - eb)
     identical = diff == 0
     return {"ok": True, "a": str(ea), "b": str(eb),
             "identical": bool(identical), "difference": str(diff),
             "caveat": ("identity over symbolic reals says nothing about float "
-                       "rounding, integer truncation or modular overflow") if not identical else None}
+                       "rounding, integer truncation or modular overflow") if not identical else None,
+            **({"note": note} if note else {})}
 
 
 def _solve_expression(expr: str, var: str = "x") -> dict:
@@ -1356,23 +1361,28 @@ def _solve_expression(expr: str, var: str = "x") -> dict:
         return _long
     sp = _sympy()
     try:
-        if "=" in expr and "==" not in expr:
-            lhs, rhs = expr.split("=", 1)
-            lhs_val, _err = safe_parse(lhs)
+        sides = expr.split("=", 1) if "==" not in expr else [expr]
+        alone = names_alone(sides, [var.strip()])
+        if len(sides) == 2:
+            lhs, rhs = sides
+            lhs_val, _err = safe_parse(lhs, alone=alone)
             if _err:
                 _category, _message = _err
                 return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
-            rhs_val, _err = safe_parse(rhs)
+            rhs_val, _err = safe_parse(rhs, alone=alone)
             if _err:
                 _category, _message = _err
                 return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
             eq = sp.Eq(lhs_val, rhs_val)
         else:
-            val, _err = safe_parse(expr)
+            val, _err = safe_parse(expr, alone=alone)
             if _err:
                 _category, _message = _err
                 return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
             eq = sp.Eq(val, 0)
+        note, refusal = read_names(sides, [var.strip()])
+        if refusal:
+            return errors.error_result(errors.VALIDATION, refusal)
         sym = sp.Symbol(var.strip())
         solutions = sp.solve(eq, sym)
     except Exception as exc:
@@ -1381,7 +1391,39 @@ def _solve_expression(expr: str, var: str = "x") -> dict:
         # digit-limit ValueError reports as `internal` (GH #326, THE-1091).
         return errors.error_result(errors.classify(exc), str(exc))
     return {"ok": True, "equation": str(eq), "variable": var,
-            "solutions": [str(s) for s in solutions]}
+            "solutions": [str(s) for s in solutions],
+            **({"note": note} if note else {})}
+
+
+def _side_unconfirmed(sp, e, value) -> str | None:
+    """Why `value` cannot support a claim about the two sides, or None."""
+    if e.has(sp.Piecewise):
+        # sympy 1.14: limit(Piecewise((1, x < 0), (2, True)), x, 0, "-") is 2.
+        return "SymPy does not reliably take the left limit of a Piecewise"
+    if value.has(sp.zoo):
+        return "SymPy gives an infinity without a sign, and the two sides may have opposite ones"
+    if value.has(sp.Limit):
+        return "SymPy could not compute it"
+    if value.has(sp.AccumBounds) or value.has(sp.nan):
+        return "SymPy gives a range of values, not a limit"
+    return None
+
+
+def _left_limit(expr: str, var: str, point: str, right: str) -> dict:
+    """The keys that say how the limit from the left compares with `right`."""
+    sp = _sympy()
+    alone = names_alone([expr, point], [var.strip()])
+    e, pt = (safe_parse(text, alone=alone)[0] for text in (expr, point.strip()))
+    sym = sp.Symbol(var.strip())
+    left = sp.limit(e, sym, pt, "-")
+    unconfirmed = _side_unconfirmed(sp, e, left)
+    if unconfirmed:
+        return {"direction": "right", "note": f"limit from the right; the left side is not confirmed: {unconfirmed}"}
+    if str(left) == right or sp.simplify(left - sp.limit(e, sym, pt)) == 0:
+        return {"direction": "both"}
+    return {"direction": "right", "left_limit": str(left),
+            "note": (f"the two sides differ, so there is no two-sided limit: {right} from the "
+                     f"right, {left} from the left")}
 
 
 def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
@@ -1396,8 +1438,9 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
     if (_long := _too_long(expr, point)):
         return _long
     sp = _sympy()
+    alone = names_alone([expr, point], [var.strip()])
     try:
-        e, _err = safe_parse(expr)
+        e, _err = safe_parse(expr, alone=alone)
         if _err:
             _category, _message = _err
             return errors.error_result(
@@ -1406,11 +1449,14 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
         if point.strip() == "oo":
             pt = sp.oo
         else:
-            pt, _err = safe_parse(point.strip())
+            pt, _err = safe_parse(point.strip(), alone=alone)
             if _err:
                 _category, _message = _err
                 return errors.error_result(
                     errors.code_for_safe_expr_category(_category), f"point: {_message}")
+        note, refusal = read_names([expr, point], [var.strip()])
+        if refusal:
+            return errors.error_result(errors.VALIDATION, refusal)
         result = sp.limit(e, sym, pt)
     except Exception as exc:
         # errors.classify(), not a bare str(exc) -- see _eval_exact's catch
@@ -1418,7 +1464,8 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
         # digit-limit ValueError reports as `internal` (GH #326, THE-1091).
         return errors.error_result(errors.classify(exc), str(exc))
     return {"ok": True, "expression": str(e), "variable": var,
-            "point": str(pt), "limit": str(result)}
+            "point": str(pt), "limit": str(result),
+            **({"note": note} if note else {})}
 
 
 def _simplify_expression(expr: str) -> dict:
@@ -1432,11 +1479,15 @@ def _simplify_expression(expr: str) -> dict:
     if _err:
         _category, _message = _err
         return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
+    note, refusal = read_names([expr])
+    if refusal:
+        return errors.error_result(errors.VALIDATION, refusal)
     try:
         return {"ok": True, "original": str(e),
                 "simplified": str(sp.simplify(e)),
                 "factored": str(sp.factor(e)),
-                "expanded": str(sp.expand(e))}
+                "expanded": str(sp.expand(e)),
+                **({"note": note} if note else {})}
     except Exception as exc:
         # errors.classify(), not a bare str(exc) -- see _eval_exact's catch
         # above for why a catch-all that skips it is how a CPython
@@ -1487,10 +1538,32 @@ def solve_expression(expr: str, var: str = "x") -> dict:
     return guarded_call(_solve_expression, expr, var)
 
 
+#: For the left side of a limit, after the right one has been found.
+_LEFT_LIMIT_SECONDS = 4
+
+
 def limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
-    """Asymptotic behaviour: limit of EXPR as var -> point (default oo)."""
+    """Asymptotic behaviour: limit of EXPR as var -> point (default oo).
+
+    SymPy's limit() looks from the right unless asked, and a bare `1` for
+    Abs(x)/x at 0 reads as a two-sided limit that does not exist. So at a
+    finite point the left side is computed as well, in a guarded call of its
+    own: one that does not finish must not cost the answer already found.
+    """
     _warm_exact()
-    return guarded_call(_limit_expression, expr, var, point)
+    result = guarded_call(_limit_expression, expr, var, point)
+    if not result["ok"] or result["point"] in ("oo", "-oo"):
+        return result  # there is one way to approach infinity
+    try:
+        outcome = run_guarded(_left_limit, expr, var, point, result["limit"],
+                              cpu_seconds=_LEFT_LIMIT_SECONDS, wall_seconds=_LEFT_LIMIT_SECONDS)
+    except OSError as exc:  # no process to spare
+        outcome = {"ok": False, "error": f"it could not be computed ({exc.strerror or exc})"}
+    sides = outcome["value"] if outcome["ok"] else {
+        "direction": "right",
+        "note": f"limit from the right; the left side is not confirmed: {outcome['error']}"}
+    notes = [n for n in (sides.get("note"), result.get("note")) if n]
+    return {**result, **sides, **({"note": "; ".join(notes)} if notes else {})}
 
 
 def simplify_expression(expr: str) -> dict:

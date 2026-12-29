@@ -1607,6 +1607,71 @@ for _backend_name, _force_fallback in (("rust", False), ("python fallback", True
           and _compact_rte.get("exit_code") == 3,
           f"-> {_compact_rte}")
 
+# ── stdin and source reach the program whatever encoding the host prefers ──
+# A large input goes to the native binary as a file. That file was written in
+# the locale's encoding and read as UTF-8, so on a host that prefers cp1252 or
+# ISO-8859-1 a stdin with an accent became an empty one and the program ran on that.
+# UTF-8 mode is switched off, which leaves Windows on its code page and POSIX on
+# the C locale's ASCII. In a process of its own, because the encoding is fixed
+# at start-up. Everything is printed as ASCII, so only codecalc's own hand-over
+# is under test.
+_ENCODING_CHILD = r"""
+import asyncio, json, locale, sys
+from codecalc import executor, server
+ECHO = "import sys; print(ascii(sys.stdin.read()))"
+TEXT, LONE = "\u00e9t\u00e9 \u20ac", "a\ud800"
+if sys.argv[1] == "python":
+    executor._rust = None
+def answer(call):
+    try:
+        r = call()
+        return {k: r.get(k) for k in ("ok", "stdout", "code", "error", "backend")}
+    except Exception as exc:
+        return {"raised": type(exc).__name__}
+def stream(code, stdin=""):
+    return asyncio.run(server.execute_code_stream("python3", code, stdin=stdin))
+run = server.execute_code
+print(json.dumps({
+    "encoding": locale.getpreferredencoding(False),
+    "stdin": answer(lambda: run("python3", ECHO, stdin=TEXT)),
+    "stream stdin": answer(lambda: stream(ECHO, TEXT)),
+    "source": answer(lambda: run("python3", f"print(ascii({TEXT!r}))")),
+    "traced source": answer(lambda: server.trace_execution("python3", f"print(ascii({TEXT!r}))")),
+    "lone stdin": answer(lambda: run("python3", ECHO, stdin=LONE)),
+    "lone source": answer(lambda: run("python3", f"print('{LONE}')")),
+    "lone stream stdin": answer(lambda: stream(ECHO, LONE)),
+    "lone traced source": answer(lambda: server.trace_execution("python3", f"x = '{LONE}'")),
+    "lone background source": answer(lambda: server.run_submit("python3", f"x = '{LONE}'")),
+    "lone direct stdin": answer(lambda: executor.execute("python3", ECHO, stdin=LONE)),
+}))
+"""
+for _backend_name in ("rust", "python"):
+    if _backend_name == "rust" and executor._rust is None:
+        skip("rust: text in a non-UTF-8 locale", "no Rust binary resolved")
+        continue
+    _p = subprocess.run(
+        [sys.executable, "-c", _ENCODING_CHILD, _backend_name],
+        cwd=pathlib.Path(__file__).resolve().parents[1],
+        env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+        capture_output=True, timeout=180)
+    try:
+        _enc = json.loads(_p.stdout)
+    except json.JSONDecodeError:
+        check(f"{_backend_name}: the non-UTF-8 locale run answers", False, f"-> {_p.stderr[-300:]!r}")
+        continue
+    if _enc["encoding"].lower().replace("-", "") == "utf8":
+        skip(f"{_backend_name}: CONTROL, a non-UTF-8 locale", "this host prefers UTF-8 regardless")
+    for _what in ("stdin", "stream stdin", "source", "traced source"):
+        _got = _enc[_what]
+        check(f"{_backend_name}, {_enc['encoding']} locale: {_what} arrives whole",
+              _got.get("ok") is True and _got["stdout"].strip() == r"'\xe9t\xe9 \u20ac'",
+              f"-> {_got}")
+    for _what in [k for k in _enc if k.startswith("lone ")]:
+        _got = _enc[_what]
+        check(f"{_backend_name}: a lone surrogate in {_what[5:]} is refused, not raised",
+              _got.get("ok") is False and _got.get("code") == errors.VALIDATION
+              and "lone surrogate at character" in (_got.get("error") or ""), f"-> {_got}")
+
 print(f"\n=== {len(FAILS)} FAILURE(S), {len(SKIPS)} skipped ===" if FAILS else
       f"\n=== PLATFORM CONTRACT HOLDS ({len(SKIPS)} skipped) ===")
 sys.exit(1 if FAILS else 0)

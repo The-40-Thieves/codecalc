@@ -345,6 +345,9 @@ class DockerGVisorRuntime:
             try:
                 proc = self._runner(
                     argv, input=source, capture_output=True, text=True,
+                    # The executor inside reads UTF-8 and answers in it; the
+                    # default here is the host locale's encoding.
+                    encoding="utf-8",
                     timeout=timeout + 5, check=False, shell=False,
                 )
                 if proc.returncode != 0:

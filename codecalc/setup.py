@@ -415,7 +415,7 @@ def _write_config(path: Path, client: str, written: dict[str, str]) -> dict:
             return {"ok": False, "path": str(target), "backup": None,
                     "error": section_error}
         backup = _sibling_backup_path(target)
-        backup.write_text(raw, encoding="utf-8")
+        _replace_file(backup, raw)  # the original may hold a key
         written["backup"] = str(backup)
     else:
         existing = {}
