@@ -445,7 +445,9 @@ try:
     _saved3 = executor._rust
     executor._rust = None
     try:
-        _fb_compile = server.execute_code("c", "int main(){ bad }")
+        # 60s: the first gcc start on a cold hosted Windows runner can outlast
+        # the 10s default, and a TLE has other keys than a compile error.
+        _fb_compile = server.execute_code("c", "int main(){ bad }", timeout=60)
         _fb_compact = server.execute_code("python3", "print(1)", compact=True)
     finally:
         executor._rust = _saved3
@@ -457,7 +459,7 @@ try:
     check("fallback compact validates", not errors_for(_fb_compact))
 
     # Key-set parity on the COMPILE path, which check_parity cannot reach.
-    _rust_compile = server.execute_code("c", "int main(){ bad }")
+    _rust_compile = server.execute_code("c", "int main(){ bad }", timeout=60)
     check("both backends agree on the compile-failure key set",
           set(_rust_compile) == set(_fb_compile),
           f"-> rust-only={sorted(set(_rust_compile) - set(_fb_compile))} "
