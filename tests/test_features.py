@@ -672,6 +672,44 @@ check("  ...and the durations it reasoned over are exactly the canned ones (the 
       [r["duration_ms"] for r in _pub.get("runs", [])] == [49.0, 56.0, 107.0],
       f"-> {[r.get('duration_ms') for r in _pub.get('runs', [])]}")
 
+# THE-999: sizes whose work is hidden in the start-up time, then a step. All
+# three ratios exist, so the median used to decide alone.
+_STEP_SIZES = [250, 500, 1000, 2000, 4000]
+
+
+def _step(times):
+    return _public_benchmark(",".join(map(str, _STEP_SIZES)),
+                             dict(zip(_STEP_SIZES, times, strict=True)))
+
+
+_flat = _step([120.0, 124.0, 170.0, 1200.0, 1250.0])
+check("flat sizes and then a step: insufficient resolution, not O(c^n)",
+      _flat.get("estimate_basis") == "inconclusive"
+      and "insufficient resolution" in _flat.get("estimate", ""),
+      f"-> {_flat.get('estimate')!r} ratios={_flat.get('doubling_ratios')}")
+check("  ...and the start-up time and the scaling are in the result",
+      _flat.get("baseline_ms") == 120.0 and _flat.get("auto_scaled") is False,
+      f"-> baseline_ms={_flat.get('baseline_ms')} auto_scaled={_flat.get('auto_scaled')}")
+_hidden = _step([120.0, 124.0, 170.0, 720.0, 2520.0])
+check("two hidden sizes and then O(n^2) growth: the curve fit decides, not O(c^n)",
+      _hidden.get("estimate_basis") == "curve-fit"
+      and _hidden.get("estimate", "").startswith("O(n^2"),
+      f"-> {_hidden.get('estimate')!r} ratios={_hidden.get('doubling_ratios')}")
+# Real timings of the O(n^2) program in test_security.py on a hosted macOS runner.
+_mac = _step([165.0, 73.0, 178.0, 314.0, 1320.0])
+check("a slow first start does not turn O(n^2) into O(n)",
+      not _mac.get("estimate", "").startswith("O(n)"),
+      f"-> {_mac.get('estimate')!r} ratios={_mac.get('doubling_ratios')}")
+_exp = _step([120.0, 130.0, 160.0, 640.0, 40000.0])
+check("control: exponential growth past the start-up time is still O(c^n)",
+      _exp.get("estimate", "").startswith("O(c^n)"),
+      f"-> {_exp.get('estimate')!r} ratios={_exp.get('doubling_ratios')}")
+_idle = _public_benchmark("100000000,200000000,400000000",
+                          {100_000_000: 90.0, 200_000_000: 91.0, 400_000_000: 90.0})
+check("work below the noise floor reports the start-up time too",
+      _idle.get("estimate_basis") == "noise-floor" and _idle.get("baseline_ms") == 90.0,
+      f"-> {_idle.get('estimate_basis')!r} baseline_ms={_idle.get('baseline_ms')}")
+
 # Round-3 cross-vendor review's own repro, through the SAME public path: sizes
 # [10,20,40] / durations [1000,1004,1064] (quadratic-ish, startup-dominated,
 # NOT exponential) -- on the code this fixes, the lone ratio (16.0) vacuously

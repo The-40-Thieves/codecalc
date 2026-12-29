@@ -350,6 +350,21 @@ STRONG_EXPONENTIAL_RATIO = 12.0
 MIN_STRONG_EXPONENTIAL_RATIOS = 2
 
 
+#: The ratio median must also describe the measurements: its class may miss them
+#: by at most this much more, on average, than the best-fitting class does.
+#: Sizes whose work is hidden in the start-up time give ratios of noise over
+#: noise, and three of those have a median too (THE-999). Chosen on the timings
+#: that 1140 hosted macOS and Windows runs printed for one O(n^2) program:
+#: together with the limit below, answers of another class fell from 72 to 5 and
+#: 2 became "inconclusive".
+RATIO_FIT_MARGIN = 0.10
+
+#: How well the curve fit must describe the data to replace a ratio median that
+#: was refused. Such data has a step in it, and some class always fits a step
+#: least badly: 120, 124, 170, 1200, 1250 ms is "O(n)" with an error of 0.50.
+MAX_ERROR_AFTER_REFUSED_RATIOS = 0.35
+
+
 def _fit_class(sizes: list[int], times_ms: list[float]) -> dict:
     """Least-squares fit of t = intercept + coefficient·f(n) (relative error).
 
@@ -469,7 +484,23 @@ def _classify_by_ratio(ratios: list[float]) -> str:
 ESTIMATE_BASES = ("ratio-median", "curve-fit", "noise-floor", "inconclusive")
 
 
-def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float]) -> tuple[str, str]:
+def _ratios_describe_data(label: str, ratios: list[float], fit: dict,
+                          resolved: list[bool]) -> bool:
+    """Does the class from the ratio median hold up against the measurements?
+
+    The curve fit has no exponential candidate to compare with, so that class
+    needs one ratio past every polynomial from a pair whose smaller size did
+    work that can be seen (`resolved`).
+    """
+    errors_by_class = {s["class"]: s["relative_error"] for s in fit.get("scores", [])}
+    if label in errors_by_class:
+        return errors_by_class[label] <= min(errors_by_class.values()) + RATIO_FIT_MARGIN
+    return any(seen and _classify_by_ratio([r]) == label
+               for r, seen in zip(ratios, resolved, strict=True))
+
+
+def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
+                     resolved: list[bool] | None = None) -> tuple[str, str]:
     """Pick the growth-class estimate and say which estimator actually produced it.
 
     This is the exact decision GH #327 found broken: the old
@@ -507,6 +538,11 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float]) ->
     overhead outright. `raw_ratios` must be the same length as `ratios`, in
     the same pair order — `benchmark()` builds both from one loop for exactly
     that reason.
+
+    `resolved`, in the same order again, says for each pair whether the smaller
+    size's work was at least as long as the start-up time; without it every pair
+    counts as resolved. A ratio median that the measurements contradict is
+    refused (`_ratios_describe_data`), and then only a close curve fit is used.
     """
     if (len(ratios) >= MIN_STRONG_EXPONENTIAL_RATIOS
             and len(raw_ratios) == len(ratios)
@@ -514,21 +550,33 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float]) ->
             and all(r >= STRONG_EXPONENTIAL_RATIO for r in raw_ratios)):
         return "O(c^n) (exponential or worse)", "ratio-median"
 
+    refused = None
     if len(ratios) >= MIN_ROBUST_RATIOS:
-        return _classify_by_ratio(ratios), "ratio-median"
+        label = _classify_by_ratio(ratios)
+        if _ratios_describe_data(label, ratios, fit,
+                                 [True] * len(ratios) if resolved is None else resolved):
+            return label, "ratio-median"
+        refused = label
+    max_error = (MAX_TRUSTED_RELATIVE_ERROR if refused is None
+                 else MAX_ERROR_AFTER_REFUSED_RATIOS)
 
     best = fit.get("best_score")
     n_pts = fit.get("n_points", 0)
     fit_is_trustworthy = (
         best is not None
         and n_pts >= MIN_FIT_POINTS
-        and best["relative_error"] <= MAX_TRUSTED_RELATIVE_ERROR
+        and best["relative_error"] <= max_error
         and best["intercept"] >= -INTERCEPT_NOISE_TOLERANCE_MS
     )
     if fit_is_trustworthy:
         return fit["estimate"], "curve-fit"
 
-    reasons = [f"{len(ratios)} doubling ratio(s) (<{MIN_ROBUST_RATIOS} needed for a robust median)"]
+    if refused is not None:
+        reasons = [(f"insufficient resolution: the doubling ratios point to {refused}, which does "
+                   "not describe the measurements; the smaller sizes are mostly start-up time, "
+                   "so try larger ones")]
+    else:
+        reasons = [f"{len(ratios)} doubling ratio(s) (<{MIN_ROBUST_RATIOS} needed for a robust median)"]
     if not fit.get("scores"):
         reasons.append("the curve fit found no viable candidate class")
     elif n_pts < MIN_FIT_POINTS:
@@ -738,6 +786,7 @@ def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000
             # a caller able to tell which one produced the answer, and here
             # it is neither — the noise floor decided it before either ran).
             "estimate_basis": "noise-floor",
+            "baseline_ms": round(baseline, 2),
             "auto_scaled": scale_steps > 0,
             "candidate_scores": [],
             "doubling_ratios": [],
@@ -760,12 +809,14 @@ def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000
     # corrected ratio baseline subtraction alone manufactured (see that
     # constant's docstring for the round-3 review repro).
     raw_ratios = []
+    resolved = []
     for (na, ta, tra), (nb, tb, trb) in zip(
             zip(sizes_n, corrected, times), zip(sizes_n[1:], corrected[1:], times[1:])):
         if nb == 2 * na and ta > 3.0:  # ignore ratios from sub-noise baselines
             ratios.append(round(tb / ta, 2))
             raw_ratios.append(round(trb / tra, 2))
-    estimate, estimate_basis = _decide_estimate(ratios, fit, raw_ratios)
+            resolved.append(ta >= baseline)
+    estimate, estimate_basis = _decide_estimate(ratios, fit, raw_ratios, resolved)
 
     return {
         "ok": True,

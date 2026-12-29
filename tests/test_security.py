@@ -268,12 +268,16 @@ else:
 # iterations — about 6ms — so the third ratio costs nothing and buys the outlier
 # rejection the classifier was always documented to have.
 #
+# Five repeats, not three: on hosted macOS all three runs of a small size have
+# been slow together (37, 166, 214, 347, 1131 ms), and the minimum of the
+# repeats is the only thing that removes such a start (THE-999).
+#
 # Deliberately NOT done: widening the tolerance. Every observed failure landed
 # on `O(c^n)`, two classes away, because dividing by a small denominator can
 # only ever inflate — a wider band would have hidden that rather than fixed it.
 _BENCH_SIZES = "250,500,1000,2000,4000"
 r = tools.benchmark("import sys\nn=int(sys.stdin.readline())\ns=0\nfor i in range(n):\n    for j in range(n): s+=i*j\nprint(s)",
-                    sizes=_BENCH_SIZES, timeout=15)
+                    sizes=_BENCH_SIZES, timeout=15, repeats=5)
 est = r.get("estimate", "")
 
 
