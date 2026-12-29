@@ -277,8 +277,16 @@ check("run timeout is the remainder of the budget",
       "saturating_sub" in src and "spent_secs" in src)
 check("compile time is reported separately", '"compile_ms"' in src and '"total_ms"' in src)
 
+#
+# 120s, because this is the first gcc start of the job and these checks are not
+# about its speed: on hosted Windows the compile took 3.4s in the median of 198
+# runs, over 19s in two, and once all of the 30s it had. Without a run there is
+# no split to check, so the first check below says which phase ate the budget.
 if EXE and shutil.which("gcc"):
-    r = run_exec('#include <stdio.h>\nint main(){printf("hi\\n");return 0;}', lang="c")
+    r = run_exec('#include <stdio.h>\nint main(){printf("hi\\n");return 0;}', lang="c",
+                 timeout=120)
+    check("the C program compiled and ran, so there are two phases to time",
+          r.get("ok") is True and r.get("phase") == "run", f"-> {r}")
     for k in ("compile_ms", "duration_ms", "total_ms"):
         check(f"c run reports {k}", isinstance(r.get(k), int), f"-> {r.get(k)}")
     check("duration_ms EXCLUDES compile time",
@@ -954,6 +962,9 @@ check("budget: compile failure keeps its diagnostics (phase compile, RTE, exit 1
 # Real compile and run, no stubs: a spinning program must come back TLE from the
 # run phase. Sanity only: a compile this cheap cannot show the 2x overrun by
 # itself, so the fake-clock checks above carry the assertion.
+#
+# The budget has to outlast the compile, or no program ever spins: with 2s a
+# hosted Windows runner once spent all of it in gcc (phase compile, 2.22s).
 _gcc = shutil.which("gcc")
 if _gcc is None:
     skip("fallback e2e: spinning C program under one budget", "no gcc on PATH")
@@ -962,14 +973,15 @@ else:
     try:
         _t0 = time.monotonic()
         _r = executor._execute_python("c", "int main(void) { for (;;) { } }",
-                                      timeout=2, workdir=_e2e_dir)
+                                      timeout=10, workdir=_e2e_dir)
         _elapsed = time.monotonic() - _t0
     finally:
         shutil.rmtree(_e2e_dir, ignore_errors=True)
     check("fallback e2e: spinning C program is TLE in phase run, inside 2x the budget",
           _r.get("verdict") == "TLE" and _r.get("phase") == "run"
-          and _r.get("timed_out") is True and _elapsed < 4.0,
-          f"-> verdict={_r.get('verdict')} phase={_r.get('phase')} elapsed={_elapsed:.2f}s")
+          and _r.get("timed_out") is True and _elapsed < 20.0,
+          f"-> verdict={_r.get('verdict')} phase={_r.get('phase')} "
+          f"compile_ms={_r.get('compile_ms')} elapsed={_elapsed:.2f}s")
 
 
 # ═══ THE-1012: PYTHONUTF8/PYTHONIOENCODING force UTF-8 stdout on both backends ═
