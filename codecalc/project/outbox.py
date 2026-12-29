@@ -401,7 +401,7 @@ def _create(path: Path) -> None:
         try:
             os.link(new, path)
         except FileExistsError:
-            pass
+            pass        # another process made it first, with the same layout
     finally:
         new.unlink(missing_ok=True)
     _sync_folder(folder)

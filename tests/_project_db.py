@@ -269,7 +269,7 @@ def _start(folder: pathlib.Path) -> dict:
             try:
                 os.kill(int(pid.read_text()), signal.SIGTERM)
             except (OSError, ValueError):
-                pass
+                pass        # it has ended already
         try:
             run(folder / "pg_ctl", "-D", data, "-m", "immediate", "stop")
         except (RuntimeError, subprocess.TimeoutExpired) as exc:

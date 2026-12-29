@@ -138,7 +138,7 @@ def _reach() -> None:
 try:
     _reach()
 except OSError:
-    pass
+    pass        # no route here: that it was tried is what counts
 check("CONTROL: a socket opened here is seen", any("192.0.2.1" in e for e in drain()))
 if hasattr(os, "fork"):
     _pid = os.fork()

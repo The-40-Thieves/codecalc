@@ -588,7 +588,6 @@ def probe(text: str = SECRET, verdict: str = "failed", scope: str = "visible", *
 old = [probe(source_hash="sha256:" + "0" * 64) for _ in range(5)]
 check("a run of older source with such a text changes nothing that shows", {getattr(a, "outcome", a) for a in old}
       == {"judge_again"} and job(url, only)["status"] == "claimed" and counted() == 5, (old, counted()))
-other = next(ident for ident in jobs.values() if ident != only)
 answer = probe()
 check("at the next try the job goes to a person", (answer.outcome, answer.job_status, answer.tries_used)
       == ("counted", "needs_person", 1), answer)

@@ -240,7 +240,7 @@ def _close(con: Any) -> None:
     try:
         con.close()
     except Exception:
-        pass
+        pass        # it is given up anyway, and what went wrong before matters more
 
 
 def _failure(exc: BaseException, *, connecting: bool = False) -> errors.ProjectError:
