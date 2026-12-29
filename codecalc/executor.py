@@ -34,6 +34,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from . import contract, errors, registry
 
@@ -402,11 +403,15 @@ def _kill_group(proc: subprocess.Popen) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
-        try:
-            proc.kill()
-        except Exception:
-            # Process already terminated.
-            pass
+        # Nothing in the group to signal; the process itself is signalled below.
+        pass
+    try:
+        # By its own pid as well. `kill()` polls first, so it never signals a
+        # pid that has already been reaped.
+        proc.kill()
+    except OSError:
+        # Process already terminated.
+        pass
 
 
 def _reap_group(proc: subprocess.Popen) -> None:
@@ -583,6 +588,15 @@ def _feed_stdin(proc: subprocess.Popen, data: bytes) -> None:
             pass
 
 
+class _Seen(NamedTuple):
+    """How much a program printed. A stream's own count is exact, or None if it
+    was not read to its end; `at_least` is what was read of both by then."""
+
+    stdout: int | None
+    stderr: int | None
+    at_least: int
+
+
 class _BoundedDrain:
     """Reads one pipe, in a background thread, into a buffer capped at
     cap+1 bytes — never more, regardless of how much the child writes.
@@ -625,7 +639,7 @@ class _BoundedDrain:
     def drain(self) -> None:
         try:
             while True:
-                chunk = self._stream.read(65536)
+                chunk = self._stream.read1(65536)  # `read` would wait for all 64 KiB
                 if not chunk:
                     return
                 self._seen += len(chunk)
@@ -642,6 +656,11 @@ class _BoundedDrain:
 
     def data(self) -> bytes:
         return bytes(self._buf)
+
+    @property
+    def read_so_far(self) -> int:
+        """Bytes read by now, whether or not the pipe was read to its end."""
+        return self._seen
 
     @property
     def seen(self) -> int | None:
@@ -734,7 +753,11 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
             if time.monotonic() >= deadline:
                 timed_out = True
                 _kill_group(proc)
-                proc.wait()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    # Killed but not gone yet; the caller is not kept waiting.
+                    pass
                 break
             time.sleep(0.02)
 
@@ -756,12 +779,15 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         # returned it was still blocked when the 5s cap gave up on it.
         _reap_group(proc)
 
+        # After a timeout the output is dropped and only its size is reported,
+        # so the caller waits less for it: 2 seconds in all.
+        join_deadline = time.monotonic() + 2
         for t in threads:
-            t.join(timeout=5)
+            t.join(timeout=max(0.0, join_deadline - time.monotonic()) if timed_out else 5)
         # A drain thread that did not finish is still reading, so its running
         # total is a sample of a moving number rather than a measurement. The
-        # join has always had this five-second bound; what is new is checking
-        # it, because the byte counts are the first thing to be REPORTED from
+        # join has always had a bound; what is new is checking it, because the
+        # byte counts are the first thing to be REPORTED from
         # these threads rather than merely collected. `_seen` would look like an
         # exact figure and be a snapshot of an unfinished read.
         _out_thread, _err_thread = threads[1], threads[2]
@@ -769,6 +795,8 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
 
         def _seen_of(reader, thread) -> int | None:
             return None if thread.is_alive() else reader.seen
+        seen = _Seen(_seen_of(out_reader, _out_thread), _seen_of(err_reader, _err_thread),
+                     out_reader.read_so_far + err_reader.read_so_far)
         if timed_out:
             # The byte counts are still REAL here, and are the drains' own
             # totals rather than zero: a program killed at the wall clock had
@@ -777,7 +805,7 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
             # this path — the stderr below is ours — but what the child produced
             # was still measured.
             return (-1, b"", b"<killed: exceeded wall-clock timeout>", True, cpu_ms, None,
-                    (_seen_of(out_reader, _out_thread), _seen_of(err_reader, _err_thread)))
+                    seen)
         # The drains' failures ride out with their data. Same reasoning as the
         # Rust backend's read_capture (#80): output that could not be fully read
         # is indistinguishable from output that was simply short, so the caller
@@ -789,7 +817,7 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         if parts:
             drain_error = "; ".join(parts)
         return (proc.returncode, out_reader.data(), err_reader.data(), False, cpu_ms,
-                drain_error, (_seen_of(out_reader, _out_thread), _seen_of(err_reader, _err_thread)))
+                drain_error, seen)
 
 
 #: Appended, outside the budget, to each stream the cap cut. The Rust executor
@@ -856,10 +884,9 @@ def _capped_streams(cap: int, out: bytes, err: bytes) -> tuple[str, str, bool]:
             truncated)
 
 
-def _over_cap(cap: int, seen: tuple[int | None, int | None]) -> bool:
-    """Whether the two streams' byte counts are over the combined cap. A count
-    that is None was not measured and proves nothing."""
-    return sum(count or 0 for count in seen) > cap
+def _over_cap(cap: int, seen: _Seen) -> bool:
+    """Whether the two streams together are known to be over the combined cap."""
+    return seen.at_least > cap
 
 
 def _fallback_verdict(rc: int, timed_out: bool, truncated: bool) -> str:
@@ -1012,7 +1039,7 @@ def _fallback_compile_failure(name: str, *, stdout: str, stderr: str,
                               truncated: bool, elapsed_ms: int, workdir: str,
                               output_error: str | None, no_net: bool,
                               max_memory_mb: int, max_cpu: int,
-                              seen: tuple[int, int]) -> dict:
+                              seen: _Seen) -> dict:
     """A failed compile, in the SAME shape as every other result.
 
     The run path already carries the note explaining why this matters — it once
@@ -1862,7 +1889,10 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                 out, err = proc.communicate(input=code.encode(), timeout=timeout + 30)
             except subprocess.TimeoutExpired:
                 _kill_group(proc)
-                out, err = proc.communicate()
+                try:
+                    _, err = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired as exc:
+                    err = exc.stderr  # what was read by then, if anything
                 return {"ok": False, "error": "executor timed out",
                         "timed_out": True, "exit_code": None,
                         "stderr": (err or b"").decode(errors="replace")[:400]}
