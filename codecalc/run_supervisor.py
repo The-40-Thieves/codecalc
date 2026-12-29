@@ -1169,7 +1169,7 @@ class RunSupervisor:
         unowned: int | None = None
         remotes = _Remotes()
         try:
-            self._owners.mkdir(mode=executor.PRIVATE_DIR_MODE, exist_ok=True)
+            executor.make_private_dir(self._owners)
             unowned = _lock_file(self._owners / "unowned", os.O_CREAT)
         except OSError:
             pass  # cannot exclude another server: leave those records
