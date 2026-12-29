@@ -27,7 +27,7 @@ MAX_FALLBACK_CHARS = 200_000
 LOOP_RE = re.compile(
     r"\b(?:for|while|foreach|until|loop|repeat)\b(?!\s*=[^=])"
     r"|\bfor\s*\("          # C-style for(
-    r"|\.forEach\(|\.map\(|\.filter\(|\.reduce\("   # JS/iterable methods
+    r"|\.(?:forEach|map|filter|reduce)\s*\("       # JS/iterable methods
     r"|(?<!\.)\b(?:map|reduce)\s*\("                 # bare map()/reduce()
     r"|for\s+\w+\s+in\b"    # python/ruby for x in
     r"|for\s+\w+\s*:="      # go for x :=

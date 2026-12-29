@@ -128,12 +128,14 @@ def parser_for(language: str):
     that used to work.
     """
     name = grammar_name(language)
-    if name is None or not _grammar_available(name):
+    if name is None:
         return None
     cache = getattr(_local, "parsers", None)
     if cache is None:
         cache = _local.parsers = {}
     if name not in cache:
+        if not _grammar_available(name):
+            return None  # not remembered: a prefetch takes effect at once
         cache[name] = require("tree_sitter").Parser(_cached_language(name))
     return cache[name]
 

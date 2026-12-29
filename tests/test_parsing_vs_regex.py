@@ -406,6 +406,11 @@ for _lbl, _src in _HOSTILE:
 _src = "a.forEach(function (r) {\n  f(r);\n});\nb.filter(g);\n"
 check("a callback left open on its line keeps its brace: the next loop is not nested",
       complexity._count_loops(_src) == (2, 1), f"-> {complexity._count_loops(_src)}")
+for _src, _want in (("const o = xs.map (f).filter (g);", (1, 1)),
+                    ("xs.map (x => x.filter (g))", (2, 2)),
+                    ("xs\n  .map (f)\n  .filter (g)", (2, 1))):
+    check(f"a space before the bracket does not hide the loop: {_src!r}",
+          complexity._count_loops(_src) == _want, f"-> {complexity._count_loops(_src)}")
 check("fallback finds the cycle through every function",
       _regex_only(_CHAIN + f"def f{_N}():\n    f0()\n", "python3")["recursion"] is True)
 check("...and none in the chain without it",
