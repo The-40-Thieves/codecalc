@@ -970,6 +970,19 @@ NUM_SHARDS = len(_SHARD_KEYS)
 #: magnitude regression (a name that used to be a few ms and is now
 #: hundreds).
 REGRESSION_MS_TOLERANCE = FAST_MS * 4.0
+#: How often a name is measured in all before being slow counts.
+SLOW_READINGS = 5
+
+
+def _only_slow(shape: dict) -> bool:
+    """Answered, with an answer of an allowed size."""
+    return shape["verdict"] == "OK" and shape["digits"] <= MAX_RESULT_DIGITS
+
+
+def _still_bad(name: str, shapes: list[dict]) -> bool:
+    """Slow in this reading too, or worse. A shape that is missing is not fast."""
+    return not any(s["shape"] == name and _only_slow(s) and s["ms"] < REGRESSION_MS_TOLERANCE
+                   for s in shapes)
 
 
 def _shard_id(num_shards: int = NUM_SHARDS) -> int:
@@ -1057,6 +1070,14 @@ def shard_check(num_shards: int = NUM_SHARDS) -> list[str]:
                      and (s["ms"] >= REGRESSION_MS_TOLERANCE
                           or (s["digits"] >= 0 and s["digits"] > MAX_RESULT_DIGITS))))
         ]
+        if bad_shapes and all(_only_slow(s) for s in bad_shapes):
+            # A busy machine makes one reading slow. A name that did get slower
+            # is slow every time, so its fastest reading decides. The answer
+            # itself was right: a crash, a timeout or too many digits is never
+            # given another try.
+            again = [measure_name(name, repeats=1)["shapes"] for _ in range(SLOW_READINGS - 1)]
+            bad_shapes = [s for s in bad_shapes
+                          if all(_still_bad(s["shape"], shapes) for shapes in again)]
         if nondeterministic_shapes:
             print(f"NONDETERMINISTIC COST: {name!r} -> {nondeterministic_shapes} "
                   "(hit the process-wall bound on a re-probe of a name this "
