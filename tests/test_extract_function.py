@@ -19,6 +19,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from codecalc import executor, optimization
 from codecalc.optimization import _py_extract, extract_function
 
+# Some checks print an emoji, which a Windows console's code page lacks: that
+# must not end the run.
+sys.stdout.reconfigure(errors="backslashreplace")
+
 FAILS = []
 
 
@@ -496,6 +500,70 @@ judged("a text and an object that only looks like it",
        "class S:\n    def __repr__(self): return \"'a'\"\n    def __str__(self): return 'a'\n"
        "def setup():\n    global K\n    K = S()\nK = 'a'\nsetup()\ndef f(): return K",
        False, "different")
+
+# ── leftovers of the run-both review (THE-2187) ─────────────────────────────
+judged("a failing run that prints its own path repeats itself",
+       "def f():\n    print(__file__)\n    raise ValueError", None, "original does not complete")
+judged("  ...and a difference beside the path still counts",
+       "def setup():\n    global K\n    K = 2\nK = 1\nsetup()\n"
+       "def f():\n    print(__file__)\n    raise ValueError(K)", False, "differently")
+judged("a printed traceback, whose line numbers extracting changes, is no verdict",
+       "import traceback\ndef f():\n    try: 1 / 0\n    except ZeroDivisionError:\n"
+       "        print(__file__); traceback.print_exc(file=__import__('sys').stdout)\n        raise",
+       None, "program's own file")
+_SETUP = "def setup():\n    global K\n    K = False\nK = True\nsetup()\n"
+judged("the text <dir> is not a path, so a difference beside it counts",
+       _SETUP + "def f():\n    print(K, '<dir>')\n    raise ValueError", False, "differently")
+judged("  ...nor is it equal to one",
+       _SETUP + "def f():\n    print(__import__('os').path.dirname(__file__) if K else '<dir>')\n"
+       "    raise ValueError", False, "differently")
+r = judged("a __cc_args that is never assigned is not the module's",
+           "if False: __cc_args = [7]\ndef f(x): return x", True, call="f(*__cc_args)",
+           inputs=["2"], printed="2")
+_alone = executor.execute("python3", r["extracted_program"], stdin="2")
+check("  ...in the extracted program run alone too", _alone["stdout"].strip() == "2",
+      f"-> {_alone['stdout']!r} {_alone['stderr'][-200:]}")
+r = extract_function("import sys\n__cc_args = [7]\ndef f(x, y): return x, y", "python3", "f",
+                     call="f(*__cc_args, sys.stdin.read())", test_inputs=["2"])
+_alone = executor.execute("python3", r["extracted_program"], stdin="2")
+check("  ...and the module's own leaves stdin to the call",
+      r["passed"] is True and _alone["stdout"].strip() == "(7, '2')", f"-> {r['passed']} {_alone['stdout']!r}")
+_LATE = "def setup():\n    global T\n    T = {}\nT = {}\nsetup()\n"
+_PAIR, _ONE, _TEXT = r"'\ud83d\ude00'", r"'\U0001f600'", r"'\\ud83d\\ude00'"
+for _a, _b in ((_PAIR, _ONE), (_PAIR, _TEXT), (_ONE, _PAIR)):
+    judged(f"{_a} is not {_b}", _LATE.format(_a, _b) + "def f(): return T", False, "different result")
+    judged("  ...nor in an exception's message",
+           _LATE.format(_a, _b) + "def f(): raise ValueError(T)", False, "differently")
+judged("a lone surrogate equals itself", r"def f(): return 'a\ud83d'", True)
+_AT = (_LATE.format("'state at 0x1>'", "'state at 0x2>'")
+       + "def f(x=0):\n    if x < 0:\n        print(T)\n        raise ValueError\n    return x")
+judged("printed text shaped like an address, before a failure", _AT, None, "address", inputs=["-1"])
+defaults("  ...is not set aside as the same failure", _AT, None, "address")
+
+
+# ── what a failing call prints beside its own path (review of #453) ─────────
+_apart = lambda first, second: optimization._judge(*(  # noqa: E731
+    {"cut": False, "done": False, "ran": True, "value": None, "stdout": "", "stderr": "",
+     "raised": (text.replace("@", optimization._HOME + "/main.py"), "builtins.ValueError", "no", "")} for text in (first, second)))
+_FRAME = 'Traceback (most recent call last):\n  File "@", line {}, in f\n    {}\n    {}\nZeroDivisionError: {}\n'
+for _name, _x, _y, _want in (
+        ("a value printed beside the path", "@ 1\n", "@ 2\n", False),
+        ("a value printed after a traceback", _FRAME.format(3, "1/0", "~^~", "x") + "1\n", _FRAME.format(9, "1 / 0", "~~^~~", "x") + "2\n", False),
+        ("the message in a traceback", _FRAME.format(3, "1/0", "~^~", "x"), _FRAME.format(9, "1 / 0", "~~^~~", "y"), False),
+        ("the function in a traceback", _FRAME.format(3, "1/0", "~^~", "x"), _FRAME.format(3, "1/0", "~^~", "x").replace("in f", "in g"), False),
+        ("only the place in a traceback", _FRAME.format(3, "1/0", "~^~", "x"), _FRAME.format(9, "1 / 0", "~~^~~", "x"), None),
+        ("a path with its line", "@:3: note\n", "@:9: note\n", None),
+        ("a stack summary", "<FrameSummary file @, line 3 in f>\n", "<FrameSummary file @, line 9 in f>\n", None)):
+    _got = _apart(_x, _y)
+    check(f"both raise the same after printing {_name}: {_want}", _got[0] is _want, f"-> {_got}")
+judged("a value printed beside __file__, before a failure",
+       _LATE.format("1", "2") + "def f():\n    print(__file__, T)\n    raise ValueError('no')", False, "differently")
+judged("the caller's own traceback, and a value after it",
+       _LATE.format("1", "2") + "import sys, traceback\ndef f():\n    try: 1/0\n    except Exception: traceback.print_exc(file=sys.stdout)\n"
+       "    print(T)\n    raise ValueError('no')", False, "differently")
+for _quoted, _plain in ((r"'a\ud83d\ude00'", r'''"'a\\ud83d\\ude00'"'''),):
+    judged("an escaped message and one that spells the escape are not equal",
+           _LATE.format(_quoted, _plain) + "def f(): raise ValueError(T)", False, "differently")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else

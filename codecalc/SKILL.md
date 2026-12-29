@@ -91,7 +91,14 @@ a result's shape is exactly as unreliable as confidence about arithmetic.
   still your error; `execute_code` with an import is the closest available check.
 - `verify_translation` proves equivalence **on the inputs it ran**, which are
   `DEFAULT_EDGE_INPUTS` unless you pass your own. It is evidence, not proof.
-  Pass inputs that would distinguish your port if it were wrong.
+  Pass inputs that would distinguish your port if it were wrong. The proof field says how
+  much was shown: `PROVEN` takes ten different matching inputs, at least one of
+  them from your own test inputs, because codecalc cannot know the program's input
+  format; without them it is `PARTLY` at best. Even then a wrong
+  threshold between two tested numbers is not seen.
+- `extract_function` seeds Python's random module again just before the call. A
+  pass can miss that the extraction left out code which changed the state of the
+  module's generator at import.
 - `analyze_complexity` reads structure. It cannot see work hidden inside a
   library call, and it does not evaluate loop bounds: `range(10)` reports O(n).
   Its `regex-fallback` can count two sibling comprehensions on one line as

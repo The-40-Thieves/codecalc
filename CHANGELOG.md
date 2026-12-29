@@ -10,9 +10,9 @@ This project versions **two** things, and they are not the same number.
 | What | Where | Current |
 |---|---|---|
 | The **package** — the tool surface, the CLI, the Python API | `pyproject.toml`, `executor/Cargo.toml`, this file | see `version` in [`pyproject.toml`](pyproject.toml) — this cell is not re-typed on every release |
-| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.25.0` |
+| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.26.0` |
 
-The contract is at `1.25.0` and the package is at `0.x` because those claims are
+The contract is at `1.26.0` and the package is at `0.x` because those claims are
 genuinely different. The result contract has a published JSON Schema, a
 documented MAJOR/MINOR/PATCH policy, a twelve-month deprecation window, and a
 gate that fails if the schema drifts from the code — it is stable and says so.
@@ -34,6 +34,13 @@ behind it.
 ## [Unreleased]
 
 ### Added
+
+- **`verify_translation` and `verify_optimization` say how much they showed (THE-1429):** `proof` is `PROVEN`, `PARTLY` or `NOT`, with `proof_reasons`. `PROVEN` takes ten different inputs that match, with at least two different outputs, and one of the caller's own `test_inputs` among them; without those the best is `PARTLY`. It is about standard output on the inputs that were run, not about other inputs, files, stderr or later runs, so a wrong threshold between two tested numbers is not seen.
+- **Generated inputs and a canary (THE-1430):** `generate_inputs` adds boundary numbers, huge, reordered, ordinary, malformed and blank inputs, text with accents and an emoji, CSV and JSON. `canary_code` is a port broken on purpose; the result says whether any input caught it. A generated input on which both programs fail after the same output, or both print nothing, is set aside. Where both fail, the exit codes have to be equal for `PROVEN`, unless the source program appears to have crashed; `failed_differently` names codes that differ. Evidence that is missing on a generated input, such as a source program that runs out of time or memory there, does not fail the port, but the result is not `PROVEN`.
+- **Masks and a float tolerance (THE-1427):** `mask` leaves out text that matches regular expressions, such as timestamps (5 seconds in all per call). `float_tolerance` needs a reason and is only for numbers that stand alone and have a decimal point on both sides; whole numbers, `1e5`, versions and addresses are compared exactly. Both are off by default and named in the result and in `grade_basis`.
+- **The comparison checks itself (THE-1428):** each matched output is changed in several places, one at a time, and `self_check` says whether every change was noticed. The result does not pass if not.
+- **The result contract describes `benchmark`'s success result (THE-1005)** as `benchmark_result`. The result itself is unchanged.
+- Result contract `1.26.0`, one step for all of the above.
 
 - **The plain calculators as a Rust crate (`calculators/`):** exact arithmetic, percentages, statistics, bases, bits, dates and truth tables, with a WebAssembly build for the browser. The codecalc server does not use it yet, and it is not published or released. CI compares it with the Python calculators.
 
@@ -142,6 +149,16 @@ behind it.
 
 ### Fixed
 
+- **`verify_optimization` no longer accepts identical code because the machine got faster (`codecalc/optimization.py`, THE-2219):** it timed all runs of the original first and then all runs of the candidate, so a change of the machine's speed in between looked like a speedup at every size. Before it accepts, it now times both again in turns, and only those times count. An accepted call takes about twice as long to measure; if the time runs out, the result is not accepted, the reason says so, and it has no `speedup` or `inference`.
+
+- **`verify_translation` no longer calls missing evidence a difference (THE-1011, THE-2136):** a timeout, a source program that is seen to run out of memory, a missing runtime or compiler, output that could only partly be read, equal output with bytes that are not UTF-8 (different bytes look the same there), and a source program that is seen not to repeat its own output are inconclusive. On an input that `generate_inputs` did not add, the check does not pass because of them; on a generated one the result is only not `PROVEN`. A port that alone runs out of time fails on any input. The source program is run again on up to three differences, so one that prints something else only rarely can go unnoticed.
+- **A known difference in what is printed always counts (THE-1011):** two programs that both fail after printing different output are a mismatch, and so are outputs that already differed before a time or memory limit ended a program. Both were inconclusive, and the check could pass.
+- **`verify_translation`, `verify_optimization` and `compare_edge_cases` compare leading spaces, tabs and blank lines (THE-2136),** which they dropped although the documented tolerance never said so. A Fortran port that prints with `print *`, which pads with leading spaces, now differs from a program that prints without them: write the format out (`print '(I0)', n`).
+- **`verify_translation` says why a side could not run (THE-1005):** `source` and `target` carry `error`, `code` and `remedy` when there was no runtime, the language is unknown, or the program timed out. A program that ran and failed carries none of them.
+- **`extract_function` (THE-2187)** no longer passes when the module only seems to define `__cc_args`, when a result differs only in surrogate pairs, or when printed text shaped like an address differs before a failure. A failing program that prints its own path is no longer said not to repeat itself. `compare_edge_cases` no longer calls a cut output ending in blank lines a content difference when only the order may differ.
+- **Spaces at the end of a cut output are compared (THE-2187):** `verify_translation`, `verify_optimization` and `compare_edge_cases` dropped them as if they ended a line, so a letter in the other output at that place was not seen as a difference. The same holds for a program that was stopped at a time or memory limit.
+- **`extract_function` says where a caller reads it that `random` is seeded again just before the call (THE-2187),** so a pass can miss a change that the import made to its state.
+
 - **`calc_exact` accepts `//` inside a larger expression again (`codecalc/exact.py`, THE-2121):** `7//2 + 1` failed with an internal error, and `7//2` alone was marked `exact: false`. A floor division now gives a rational marked exact, like `7%2`. No published release had the internal error.
 
 - **`duration_ms` follows a program's real run time (`executor/src/platform/unix.rs`, `codecalc/executor.py`, THE-2133):** the executor checked every 10 ms (20 ms in the Python fallback) whether a program had finished, so programs of 12 ms and 19 ms were both reported as 21 ms. On Linux and macOS it now waits for the exit itself.
@@ -175,7 +192,7 @@ behind it.
 
 - **Kotlin is no longer listed as available without its compiler (`codecalc/executor.py`, `executor/src/main.rs`, THE-2162):** `list_languages` and `--probe` now need `kotlinc` as well as `java`.
 
-- **`verify_optimization` compares the output at every size it times (`codecalc/optimization.py`, THE-2128):** it compared outputs only on the small test inputs, so a candidate that was wrong only at larger sizes was accepted as "verified faster". It is now rejected, and `reason` names the sizes. Output that was cut, or empty on both sides, at a timed size is not accepted either. An accepted result says up to which size the outputs were compared (`outputs_compared`), and a candidate too fast to time is judged on its runs at the original's sizes. Sizes that end up equal after scaling, such as 1000 and 10000 for a fast program, count as one, and the answer then suggests other steps. Result contract 1.23.0.
+- **`verify_optimization` compares the output at every size it times (`codecalc/optimization.py`, THE-2128):** it compared outputs only on the small test inputs, so a candidate that was wrong only at larger sizes was accepted as "verified faster". It is now rejected, and `reason` names the sizes. Output that was cut, or empty on both sides, at a timed size is not accepted either, and a candidate that crashes there is said to have crashed. An accepted result says up to which size the outputs were compared (`outputs_compared`), and a candidate too fast to time is judged on its runs at the original's sizes. Sizes that end up equal after scaling, such as 1000 and 10000 for a fast program, count as one, and the answer then suggests other steps. Result contract 1.23.0.
 
 - **Starting a second codecalc no longer cancels or deletes the live background runs of the first (`codecalc/run_supervisor.py`, `codecalc/server.py`, THE-2142):** each server now holds an operating system lock for as long as it lives, and a starting server recovers only runs whose owner's lock is free. Importing codecalc or running `codecalc status` no longer creates or touches the run journal. Do not run older codecalc versions on the same folder at the same time: they still cancel other servers' live runs, and their own runs carry no owner, so this version judges them by age.
 

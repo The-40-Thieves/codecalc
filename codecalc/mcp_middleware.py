@@ -167,6 +167,11 @@ TOOL_TIMEOUTS: dict[str, float] = {
     # could not afford failed via the budget in ~11s rather than the
     # up-to-150s a per-execution-only timeout allowed. See
     # `tests/test_translation_verify.py`'s O(n^2)-vs-O(1) live sections.
+    #
+    # Before it accepts, the tool times both programs again in turns
+    # (`optimization._time_in_turns`): 40 more executor calls at the default
+    # four sizes, so at most 274, inside the same 120s budget. Without time left
+    # for them it does not accept, and says so.
     "verify_translation": 120,
     "verify_optimization": 180,
     # run_submit/run_inspect/run_cancel are RunSupervisor control-

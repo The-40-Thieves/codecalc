@@ -151,6 +151,13 @@ function esc(s) {
     return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
   });
 }
+
+// A refused or failed request: there is nothing to compare, only why.
+function refusal(result) {
+  return '<div class="summary"><span class="badge fail">NO RESULT</span> ' + esc(result.error) +
+         (result.code ? "<br>code: " + esc(result.code) : "") +
+         (result.remedy ? "<br>" + esc(result.remedy) : "") + "</div>";
+}
 """
 
 
@@ -196,6 +203,7 @@ function highlightLines(text, idx) {
 function render(result) {
   var root = document.getElementById("root");
   if (!result) { root.innerHTML = '<p id="empty">No result.</p>'; return; }
+  if (result.ok === false && result.error) { root.innerHTML = refusal(result); return; }
   var passed = !!result.passed;
   var cases = Array.isArray(result.cases) ? result.cases : [];
   var html = "";
@@ -207,6 +215,9 @@ function render(result) {
   html += "matched " + esc(result.matched) + " / mismatched " + esc(result.mismatched) +
           " / inconclusive " + esc(result.inconclusive) + " / total " + esc(result.total);
   if (result.reason) { html += "<br>" + esc(result.reason); }
+  if (result.proof) {
+    html += "<br>proof: <b>" + esc(result.proof) + "</b> &mdash; " + esc((result.proof_reasons || []).join("; "));
+  }
   html += "</div>";
   html += "<table><thead><tr><th>input</th><th>source stdout</th><th>source raw</th>" +
           "<th>target stdout</th><th>target raw</th><th>outcome</th><th>reason</th></tr></thead><tbody>";
@@ -299,6 +310,7 @@ function buildChart(perSize) {
 function render(result) {
   var root = document.getElementById("root");
   if (!result) { root.innerHTML = '<p id="empty">No result.</p>'; return; }
+  if (result.ok === false && result.error) { root.innerHTML = refusal(result); return; }
   var accepted = !!result.accepted;
   var speedup = result.speedup || {};
   var inference = result.inference || {};
