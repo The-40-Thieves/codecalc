@@ -1327,11 +1327,14 @@ def _calibrate_unit(probe_fn, cand_ms: float, unit0: int, exponent: int) -> dict
         # its square — `_CALIB_GROWTH ** exponent` covers both — so a step
         # that would already blow the budget is skipped without spending
         # the wall time to confirm it.
-        projected_next_unit_ms = (unit_ms or 1.0) * (_CALIB_GROWTH ** exponent)
-        if _calib_project_total_s(projected_next_unit_ms, cand_ms, exponent) \
-                > _CALIB_PROJECTION_BOUND_S:
+        # Where the full step is too much, one that just clears the floor may do.
+        to_floor = (1.15 * floor_ms / (unit_ms or 1.0)) ** (1 / exponent)
+        growth = next((g for g in (_CALIB_GROWTH, min(_CALIB_GROWTH, to_floor))
+                       if _calib_project_total_s((unit_ms or 1.0) * g ** exponent, cand_ms, exponent)
+                       <= _CALIB_PROJECTION_BOUND_S), None)
+        if growth is None:
             break
-        unit = int(unit * _CALIB_GROWTH)
+        unit = int(unit * growth) + 1
         unit_ms = probe_fn(unit)
         steps += 1
     projection_s = _calib_project_total_s(unit_ms or 0.0, cand_ms, exponent)
@@ -1339,6 +1342,13 @@ def _calibrate_unit(probe_fn, cand_ms: float, unit0: int, exponent: int) -> dict
     return {"unit": unit, "unit_ms": unit_ms, "steps": steps, "floor_ms": floor_ms,
            "cand_ms": cand_ms, "projection_s": projection_s, "floor_met": floor_met,
            "sizes": [int(unit * m) for m in _CALIB_MULTIPLIERS]}
+
+
+_calib = _calibrate_unit(lambda unit: 280 * (unit / 1000) ** 2, 29, 1000, 2)
+check("calibration: a smaller step is taken where the full one would cost too much",
+      _calib["floor_met"] and _calib["projection_s"] < _CALIB_PROJECTION_BOUND_S, f"-> {_calib}")
+_calib = _calibrate_unit(lambda unit: 900 * (unit / 1000) ** 2, 200, 1000, 2)
+check("  ...and none where even that would", not _calib["floor_met"] and _calib["steps"] == 0, f"-> {_calib}")
 
 
 def _print_calib_skip(label: str, calib: dict) -> None:
@@ -2657,6 +2667,9 @@ _crashes = lambda n, k: (100 + k, str(n * 2) if k < 5 else rte(stdout=str(n * 2)
 _v, _ = _fake_verify(_crashes, _fast)
 check("  ...one that crashes in turns after the same text is not said to print something else",
       _v["reason"] == "not confirmed: the original failed at n=1000 when the two were timed in turns", f"-> {_v['reason']!r}")
+_v, _ = _fake_verify(lambda n, k: (100 + k, str(n * 2) if k < 5 else rte(stdout="9")), _fast)
+check("  ...one that crashes after other text does not repeat itself", _v["accepted"] is False and
+      "the original does not repeat its own output" in [c["reason"] for c in _v["verification"]["cases"]], f"-> {_v['reason']!r}")
 _v, _ = _fake_verify(_crashes, lambda n, k: (20 + k, "0" if n == 1000 else str(n * 2)))
 check("  ...and does not hide a difference that was seen before",
       _v["reason"] == "not equivalent: the outputs differ at size 1000", f"-> {_v['reason']!r}")
