@@ -12,7 +12,13 @@ The org convention (see the organization's CONTRIBUTING): semver tags `vX.Y.Z`, 
    - both versions in the "Published as" note of `README.md`;
    - a `## [X.Y.Z] — YYYY-MM-DD` heading in `CHANGELOG.md`, right under `## [Unreleased]`, so that the entries there become this version's. The brackets are needed: the script does not see a heading without them.
 
-   It does not read these, which need the version too: `server.json` and `SECURITY.md` (twice each), `docs/security/ostif-application.md`, and the lock files, which `uv lock` and `cargo update --manifest-path executor/Cargo.toml -p codecalc-exec` rewrite.
+   It does not read these, which need the version too: `server.json` and `SECURITY.md` (twice each), `docs/security/ostif-application.md`, the links at the end of `CHANGELOG.md` (a new `[X.Y.Z]`, and `[Unreleased]` compared with `vX.Y.Z`), and the lock files. These commands rewrite those:
+
+   ```bash
+   uv lock
+   cargo update --manifest-path executor/Cargo.toml -p codecalc-exec
+   cargo update --manifest-path executor/fuzz/Cargo.toml -p codecalc-exec
+   ```
 2. Tag the merge commit on `main` and push the tag:
 
    ```bash
