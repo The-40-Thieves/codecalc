@@ -20,6 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use codecalc_exec::args::{Args, Limits, parse_args};
 use codecalc_exec::bounds::{keep_stream, remaining_run_timeout_secs, split_output_budget};
 use serde_json::json;
 
@@ -801,30 +802,6 @@ fn source_arg(language: &str, file: &str, windows: bool) -> String {
         _ => file,
     };
     format!("{RUN_SCRATCH_DIRNAME}/{base}")
-}
-
-/// Per-call resource limits (defaults applied by the caller).
-#[derive(Clone, Copy)]
-struct Limits {
-    timeout: u64,       // wall-clock seconds
-    max_cpu: u64,       // RLIMIT_CPU seconds (0 = timeout + grace)
-    max_memory_mb: u64, // RLIMIT_AS, 0 = 2 TiB default
-    max_output_kb: u64, // stdout/stderr cap + FSIZE, 0 = 64 KiB
-    no_net: bool,       // block network egress: seccomp filter, or LD_PRELOAD shim fallback
-                        // Precomputed in main() BEFORE any fork. apply_limits runs inside pre_exec,
-                        // which must be async-signal-safe — it cannot walk /proc or allocate there.
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Limits {
-            timeout: 10,
-            max_cpu: 0,
-            max_memory_mb: 0,
-            max_output_kb: 0,
-            no_net: false,
-        }
-    }
 }
 
 /// Result of one exec step, including resource usage (wait4 rusage).
@@ -1923,79 +1900,13 @@ fn main() {
         return;
     }
 
-    let mut lang = String::new();
-    let mut stdin_data = String::new();
-    let mut stdin_file: Option<String> = None;
-    let mut workdir: Option<String> = None;
-    // NOT measured here. Sizing RLIMIT_NPROC means walking /proc for every
-    // process on the machine, and doing it during argument parsing charged that
-    // cost to invocations that never spawn anything: `--lang notalanguage`
-    // performed 6379 syscalls to produce a one-line error, ~11ms of it system
-    // time on a box with 590 processes. It is measured lazily instead, at the
-    // point a step is actually about to run, and cached for the rest of the
-    // invocation. apply_limits() still cannot walk /proc — it runs in pre_exec —
-    // so the measurement remains a parent-side one.
-    let mut limits = Limits::default();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--lang" => {
-                i += 1;
-                if i < args.len() {
-                    lang = args[i].clone();
-                }
-            }
-            "--timeout" => {
-                i += 1;
-                if i < args.len() {
-                    limits.timeout = args[i].parse().unwrap_or(10);
-                }
-            }
-            "--max-cpu" => {
-                i += 1;
-                if i < args.len() {
-                    limits.max_cpu = args[i].parse().unwrap_or(0);
-                }
-            }
-            "--max-memory-mb" => {
-                i += 1;
-                if i < args.len() {
-                    limits.max_memory_mb = args[i].parse().unwrap_or(0);
-                }
-            }
-            "--max-output-kb" => {
-                i += 1;
-                if i < args.len() {
-                    limits.max_output_kb = args[i].parse().unwrap_or(0);
-                }
-            }
-            "--stdin" => {
-                i += 1;
-                if i < args.len() {
-                    stdin_data = args[i].clone();
-                }
-            }
-            "--stdin-file" => {
-                // stdin too large for argv (E2BIG) — read from a file instead
-                i += 1;
-                if i < args.len() {
-                    stdin_file = Some(args[i].clone());
-                }
-            }
-            "--workdir" => {
-                i += 1;
-                if i < args.len() {
-                    workdir = Some(args[i].clone());
-                }
-            }
-            "--no-net" => {
-                limits.no_net = true;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
+    let Args {
+        lang,
+        mut stdin_data,
+        stdin_file,
+        workdir,
+        limits,
+    } = parse_args(&args);
 
     if let Some(path) = stdin_file {
         stdin_data = fs::read_to_string(&path).unwrap_or_default();
