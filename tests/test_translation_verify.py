@@ -1299,13 +1299,14 @@ def _calib_project_total_s(unit_ms: float, cand_ms: float, exponent: int) -> flo
     O(1) candidate arm costs `REPEATS * 4 * cand_ms` regardless of size
     (constant per run); one extra baseline-sized allowance covers a single
     `_align_sizes`/`_timed` rescale round (the mocked test further below
-    shows a real baseline CAN need one).
+    shows a real baseline CAN need one). A win is timed twice: once to find it,
+    and once in turns to confirm it (`_time_in_turns`).
     """
     sum_mult_pow = sum(m ** exponent for m in _CALIB_MULTIPLIERS)
     baseline_s = optimization.REPEATS * unit_ms * sum_mult_pow / 1000.0
     candidate_s = optimization.REPEATS * len(_CALIB_MULTIPLIERS) * cand_ms / 1000.0
     rescale_allowance_s = baseline_s / len(_CALIB_MULTIPLIERS)
-    return baseline_s + candidate_s + rescale_allowance_s
+    return 2 * (baseline_s + candidate_s) + rescale_allowance_s
 
 
 def _calibrate_unit(probe_fn, cand_ms: float, unit0: int, exponent: int) -> dict:
@@ -2652,6 +2653,13 @@ _v, _ = _fake_verify(lambda n, k: (100 + k, str(n * 2) if k < 5 else tle(stdout=
 check("  ...an original that prints something else before a timeout does not repeat itself",
       _v["accepted"] is False and _v["verification"]["passed"] is False
       and "the original does not repeat its own output" in [c["reason"] for c in _v["verification"]["cases"]], f"-> {_v['reason']!r}")
+_crashes = lambda n, k: (100 + k, str(n * 2) if k < 5 else rte(stdout=str(n * 2)))  # noqa: E731
+_v, _ = _fake_verify(_crashes, _fast)
+check("  ...one that crashes in turns after the same text is not said to print something else",
+      _v["reason"] == "not confirmed: the original failed at n=1000 when the two were timed in turns", f"-> {_v['reason']!r}")
+_v, _ = _fake_verify(_crashes, lambda n, k: (20 + k, "0" if n == 1000 else str(n * 2)))
+check("  ...and does not hide a difference that was seen before",
+      _v["reason"] == "not equivalent: the outputs differ at size 1000", f"-> {_v['reason']!r}")
 _v, _ = _fake_verify(lambda n, k: (100 + k if n < 3000 or k < 5 else 2 + k / 10, str(n * 2) if n < 3000 or k % 2 else "x"), _fast)
 check("  ...a size that is too fast to count by then is still checked",
       _v["accepted"] is False and _v["reason"] == "equivalence not verified at size 3000", f"-> {_v['reason']!r}")

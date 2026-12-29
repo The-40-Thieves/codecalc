@@ -1125,7 +1125,7 @@ def _compare_outputs(before: dict, after: dict, rules: Rules = STRICT) -> list[t
             continue
         first = b_runs[0]
         # A run that timed out counts if it had printed something else by then.
-        varies = next((r for r in b_outputs[n] if r is not first and not r.get("error")
+        varies = next((r for r in b_outputs[n] if r is not first and (r.get("ok") or r.get("timed_out"))
                        and judge(first, r, rules)[0] == "mismatch"), None)
         if varies is not None:
             rows.append((n, "inconclusive", "the original does not repeat its own output",
