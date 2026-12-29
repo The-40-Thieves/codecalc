@@ -72,7 +72,8 @@ on:
           after an initial manual publishing of a crate", and pending configs
           are listed only as a future possibility. So the first release needs
           `cargo publish` with a scoped token; every one after it can come from
-          here with no secret at all.
+          here with no secret at all. Runs on a vX.Y.Z tag only; from a branch
+          the upload is skipped.
         type: boolean
         default: false
       publish_to_pypi:
@@ -84,7 +85,8 @@ on:
           repo has not registered one yet. Leave false to validate the
           build/verify/checksum pipeline without touching PyPI at all.
           IRREVERSIBLE: a version uploaded to PyPI is burned even if the file
-          is later deleted. Rehearse with publish_to_testpypi first.
+          is later deleted. Rehearse with publish_to_testpypi first. Runs on
+          a vX.Y.Z tag only; from a branch the upload is skipped.
         type: boolean
         default: false
       publish_to_testpypi:
@@ -865,12 +867,22 @@ jobs:
     # dispatches it. The PyPI name `codecalc` is confirmed available
     # (HTTP 404 as of writing) but no trusted publisher is registered yet, so
     # this job is wired and left off rather than attempted-and-failing.
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_to_pypi
+    #
+    # And only on a version tag: an upload is final, so the commit it came from
+    # has to be one that a tag names. A dispatch from a branch skips this job.
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_to_pypi && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write
     steps:
+      # check_version.py compares the tag only when it runs on one, and
+      # ci-security.yml, its other caller, does not run on tags.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the tag names the version in the tree
+        run: python3 scripts/check_version.py
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
@@ -962,14 +974,17 @@ jobs:
     # reason this lives here rather than being run from a laptop.
     #
     # `inputs.publish_to_crates` does not exist on a `push` trigger, so a tag
-    # push can never reach this — the same guard publish-pypi uses.
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_to_crates
+    # push can never reach this — the same guard publish-pypi uses. So is the
+    # version tag, and the check that it names the version in the tree.
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_to_crates && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: the tag names the version in the tree
+        run: python3 scripts/check_version.py
       - uses: ./.github/actions/setup-rust
       # Short-lived token from crates.io in exchange for the workflow's OIDC
       # identity. The action's own post step revokes it when the job ends, so
@@ -1001,13 +1016,16 @@ jobs:
     # always() is required because a plain `needs:` skips this job whenever
     # publish-pypi is skipped. Never runs if publish-pypi actually failed.
     # `verify` is asked for by name because a failed verify ALSO leaves
-    # publish-pypi skipped, and that version never reached PyPI.
+    # publish-pypi skipped, and that version never reached PyPI. So does a
+    # dispatch that asks for PyPI from a branch: there a skip is not a
+    # registry-only run either.
     if: >-
       always()
       && github.event_name == 'workflow_dispatch'
       && inputs.publish_to_mcp_registry
       && needs.verify.result == 'success'
-      && (needs.publish-pypi.result == 'success' || needs.publish-pypi.result == 'skipped')
+      && (needs.publish-pypi.result == 'success'
+      || (needs.publish-pypi.result == 'skipped' && !inputs.publish_to_pypi))
     runs-on: ubuntu-latest
     # Mirrors publish-pypi/publish-testpypi/publish-crates above: an
     # `environment:` scopes the OIDC token's `sub` claim to

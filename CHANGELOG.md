@@ -87,6 +87,12 @@ behind it.
 
 ### Security
 
+- **The secret scan covers the history as well as the tree (`.github/workflows/ci-security.yml`):** a credential that was committed and removed again is found too.
+
+- **The base images of the strict executor image are pinned by digest (`docker/executor.Dockerfile`):** both `FROM` lines name the multi-architecture index they were read from, so a build uses the bases that were reviewed.
+
+- **Uploads to PyPI and crates.io run from a version tag only (`.github/workflows/release.yml`):** a dispatch from a branch skips them, and each first checks that the tag names the version in the tree. The TestPyPI rehearsal and an update of the MCP Registry alone run from any ref.
+
 - **OAuth JWKS outage backoff & fresh strict executor image lock (`codecalc/auth/oauth_verifier.py`, `docker/executor-image.lock`, THE-1503):**
   - Added application-level failure backoff (`jwks_failure_backoff_s = 30.0`) and shorter outbound fetch timeout (`jwks_timeout_s = 10.0`) in `JWTTokenVerifier` (`_backoff_client`) so unknown-`kid` floods cannot hammer an unreachable JWKS endpoint while cached known-`kid` tokens continue verifying offline.
   - Pinned the rebuilt multi-arch `ghcr.io/the-40-thieves/codecalc-exec` digest (`sha256:57c02206385826ed99b5c8c940b34457f82287b06d8340c598f6c66c0e0fbbdb`) in `docker/executor-image.lock`.

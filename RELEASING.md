@@ -14,7 +14,14 @@ The org convention (see the organization's CONTRIBUTING): semver tags `vX.Y.Z`, 
 
 3. `release.yml` builds the wheels and binaries for the tag, verifies each wheel in a clean environment, and creates the GitHub Release with the artifacts and checksums attached.
 4. Edit the Release body so it is the `CHANGELOG.md` section for this version, nothing else. The hub shows the first paragraph of it.
-5. Confirm the PyPI publish finished and `uvx 'codecalc[full]' --version` reports the new version.
+5. Publish to the registries. The tag push does not do this: it takes a dispatch, made from the tag.
+
+   ```bash
+   gh workflow run release.yml --ref vX.Y.Z -f publish_to_pypi=true -f publish_to_crates=true
+   ```
+
+   Without `--ref vX.Y.Z` the run starts from `main`, and the PyPI and crates.io jobs are skipped. On the tag, each of them first checks that the tag names the version in the tree. Add `-f publish_to_mcp_registry=true` to update the MCP Registry in the same run. The TestPyPI rehearsal (`-f publish_to_testpypi=true`) runs from any ref.
+6. Confirm the PyPI publish finished and `uvx 'codecalc[full]' --version` reports the new version.
 
 ## Updating the PyPI publisher image
 

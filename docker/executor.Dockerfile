@@ -23,8 +23,17 @@
 # tag). This local `codecalc-exec:strict` tag is the DIAGNOSTIC artifact (doctor,
 # the conformance suite); it is not the execution-path image.
 
+# BASE IMAGES are pinned by digest, because a tag can move between the review of
+# a build and the build. The digest is that of the multi-arch index, so both
+# platforms resolve from it; Docker ignores the tag beside it, which says what to
+# ask for. Nothing refreshes them on its own. To do it, take the `Digest:` that
+#   docker buildx imagetools inspect rust:1-slim-trixie
+#   docker buildx imagetools inspect python:3.13-slim-trixie
+# print, and build the image. Do it before publishing a new one: this is also
+# how Debian's fixes to the base arrive. Both read 2026-12-29.
+
 # ── builder: compile codecalc-exec + blocknet.so from source ────────────────
-FROM rust:1-slim-trixie AS builder
+FROM rust:1-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS builder
 
 # cc for build.rs's blocknet shim (-shared -fPIC). Nothing else is needed:
 # the crate has no system dependencies of its own.
@@ -46,7 +55,7 @@ RUN RUSTC_WRAPPER= cargo build --release --locked \
     && test -f target/release/blocknet.so
 
 # ── runtime: minimal, non-root, python3 + the executor ──────────────────────
-FROM python:3.13-slim-trixie
+FROM python:3.13-slim-trixie@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 
 # tini is an init, and it is REQUIRED, not cosmetic. `DockerGVisorRuntime` runs
 # `codecalc-exec` as the container command, which would otherwise be PID 1 — and

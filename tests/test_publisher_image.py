@@ -18,10 +18,13 @@ import contextlib
 import copy
 import hashlib
 import io
+import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -87,6 +90,8 @@ for job in cpi.JOBS:
                   "          attestations: 'true'\n          entrypoint: /bin/sh\n"), job)
     rejected(f"{job}: a dropped environment is refused",
              seed(f"    environment: {cpi.JOBS[job]['environment']}\n", ""), job)
+    rejected(f"{job}: a changed condition is refused",
+             seed(f"&& {cpi.JOBS[job]['condition']}", "&& true"), job)
     rejected(f"{job}: a dropped OIDC permission is refused",
              seed("      id-token: write\n", ""), job)
     rejected(f"{job}: no longer waiting for verify is refused",
@@ -202,6 +207,58 @@ check("publish-mcp-registry needs verify to have succeeded",
       "      && needs.verify.result == 'success'\n" in registry_job)
 check("publish-mcp-registry still accepts a version PyPI got in an earlier run",
       "needs.publish-pypi.result == 'skipped'" in registry_job)
+
+check("publish-mcp-registry does not take a refused PyPI upload for one",
+      "(needs.publish-pypi.result == 'skipped' && !inputs.publish_to_pypi)" in registry_job)
+
+# ── a final upload comes from a version tag that names the version ──────────
+CODE = cpi.code_only(WORKFLOW)
+CHECK = "      - name: the tag names the version in the tree\n        run: python3 scripts/check_version.py\n"
+
+
+def runs(job: str, event: str, ref: str, **inputs: bool) -> bool:
+    """Whether GitHub would start `job`, worked out from the `if:` in the workflow.
+
+    Knows the three kinds of term these jobs use, and stops on any other.
+    """
+    condition = re.search(r"^    if: (.*)$", cpi.job_body(CODE, job), re.M)[1]
+    results = []
+    for term in condition.split(" && "):
+        if m := re.fullmatch(r"github\.event_name == '(\w+)'", term):
+            results.append(event == m[1])
+        elif m := re.fullmatch(r"inputs\.(\w+)", term):
+            results.append(event == "workflow_dispatch" and inputs.get(m[1], False))
+        elif m := re.fullmatch(r"startsWith\(github\.ref, '([^']+)'\)", term):
+            results.append(ref.startswith(m[1]))
+        else:
+            raise AssertionError(f"{job}: cannot work out {term!r}")
+    return all(results)
+
+
+ASKED = {"publish_to_pypi": True, "publish_to_testpypi": True, "publish_to_crates": True}
+for job in ("publish-pypi", "publish-crates"):
+    check(f"{job}: a dispatch from a version tag uploads", runs(job, "workflow_dispatch", "refs/tags/v1.2.3", **ASKED))
+    for ref in ("refs/heads/main", "refs/heads/v1.2.3", "refs/tags/1.2.3", "refs/pull/1/merge"):
+        check(f"{job}: a dispatch from {ref} is skipped", not runs(job, "workflow_dispatch", ref, **ASKED))
+    check(f"{job}: a tag push alone is skipped", not runs(job, "push", "refs/tags/v1.2.3"))
+    check(f"{job}: a dispatch that did not ask is skipped", not runs(job, "workflow_dispatch", "refs/tags/v1.2.3"))
+    body = cpi.job_body(CODE, job)
+    upload = body.find("docker://" if job == "publish-pypi" else "crates-io-auth-action")
+    check(f"{job}: the version is checked before anything is uploaded", 0 < body.find(CHECK) < upload)
+check("publish-testpypi: a rehearsal runs from a branch",
+      runs("publish-testpypi", "workflow_dispatch", "refs/heads/main", **ASKED))
+rejected("publish-pypi: a dropped version check is refused",
+         WORKFLOW.replace(CHECK, "", 1), "publish-pypi")
+rejected("publish-pypi: a version check that may fail is refused",
+         WORKFLOW.replace(CHECK, CHECK + "        continue-on-error: true\n", 1), "publish-pypi")
+
+VERSION = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+for tag, code in ((f"v{VERSION}", 0), ("v9.9.9", 1)):
+    done = subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "check_version.py")],
+                          capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "GITHUB_REF": f"refs/tags/{tag}", "PYTHONUTF8": "1"})
+    check(f"check_version.py exits {code} on the tag {tag}", done.returncode == code,
+          done.stdout[-300:] if done.returncode != code else "")
 
 # ── the registry check, against a stub: no network here ─────────────────────
 MANIFEST = b'{"schemaVersion": 2}'
