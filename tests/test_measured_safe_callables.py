@@ -31,6 +31,8 @@ full rationale.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import pathlib
 import sys
 
@@ -94,6 +96,49 @@ if __name__ == "__main__":
         check(f"this box's own shard ({shard}/{NUM_SHARDS}) of the allowlist "
               f"({shard_size} names) shows no TIMEOUT/CRASH/over-digit regression",
               not regressions, f"-> regressions={regressions!r}")
+
+    # One slow reading is a busy machine. Slow every time is a regression, and a
+    # wrong result is one at once.
+    import measure_safe_callables as msc
+
+    # what a callable does not take, and what this platform cannot probe
+    others = [{"shape": v, "verdict": v, "ms": 0.0, "digits": 0}
+              for v in ("UNSUPPORTED_TYPE", "UNSUPPORTED_VALUE", "SETUP_FAILED")]
+
+    def readings(*rows):
+        """What shard_check says when each measurement of one name gives the next row, and how many it took."""
+        left, real = list(rows), msc.measure_name
+        only = sorted(data["allowlist"])[0]
+        shard_of, taken = msc._shard_id, []
+
+        def measure(name, repeats):
+            verdict, ms, digits = left.pop(0) if name == only else ("OK", 1.0, 1)
+            if name == only:
+                taken.append(name)
+            return {"shapes": [{"shape": "x", "verdict": verdict, "ms": ms, "digits": digits}, *others]}
+        msc.measure_name, msc._shard_id = measure, lambda _=0: 0
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):     # it prints what it finds
+                return bool(msc.shard_check()), len(taken)
+        finally:
+            msc.measure_name, msc._shard_id = real, shard_of
+
+    if DATA_PATH.exists():
+        slow, fast = ("OK", 317.0, 3), ("OK", 9.0, 3)
+        for title, rows, want in (
+                ("a fast name is measured once", [fast], (False, 1)),
+                ("one slow reading is no regression, and the next fast one ends it", [slow, fast], (False, 2)),
+                ("four of five are none either", [slow, slow, slow, slow, fast], (False, 5)),
+                ("slow every time is one", [slow] * 5, (True, 5)),
+                ("a probe that cannot run later clears nothing", [slow, *[("SETUP_FAILED", 0.0, 0)] * 4], (True, 5)),
+                ("... and a fast answer after it does", [slow, ("SETUP_FAILED", 0.0, 0), fast], (False, 3)),
+                ("so is a crash, at once", [("CRASH", 5.0, -1)], (True, 1)),
+                ("so is a timeout, at once", [("TIMEOUT", 5.0, -1)], (True, 1)),
+                ("so are too many digits, at once", [("OK", 5.0, msc.MAX_RESULT_DIGITS + 1)], (True, 1)),
+                ("slow and then a crash is one, at once", [slow, ("CRASH", 5.0, -1)], (True, 2)),
+                ("so is slow and then too many digits", [slow, slow, ("OK", 5.0, msc.MAX_RESULT_DIGITS + 1)], (True, 3))):
+            got = readings(*rows)
+            check(title, got == want, f"-> {got}")
 
     # THE-1095 round 16 (coordinator addendum, item 6): the probe child
     # must NEVER exit with empty stdout — that is exactly what made a
