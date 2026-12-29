@@ -2640,6 +2640,13 @@ def execute(session_id: str, code: str, language: str | None = None,
         asked = {"max_memory_mb": max_memory_mb, "max_cpu": max_cpu,
                  "no_net": no_net, "max_output_kb": max_output_kb}
         out = w.run(code, stdin=stdin, timeout=timeout)
+        if out.get("verdict") == "TLE":
+            # `run` killed the worker, and the state went with it. Said here and
+            # not in `run`, which also serves the warm-up of a session that does
+            # not exist yet.
+            out["error"] = (f"{w.language} worker timed out after {timeout}s; the session has "
+                            "ended and its variables and imports are gone. Files in its "
+                            "workspace stay until session_stop. Start a new session to go on")
         # Any call is activity, whether the executed code itself succeeded or
         # not — an idle SESSION is one nothing has called into, not one whose
         # last call happened to error. Shared with every other entry point:

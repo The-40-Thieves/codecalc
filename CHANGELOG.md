@@ -56,6 +56,8 @@ behind it.
   - Fixed Z3 `5.5` symbolic string witness extraction (`str.++` / `str.power`) in `codecalc/branch_reachability.py`, excluded worker `.tmp` internal directories from `session_snapshot` archiving on Windows in `codecalc/sessions.py`, and handled unencodable console glyphs cleanly in `codecalc/setup.py` on Windows `cp1252` terminals.
   - Added a Rust MSRV (`1.97`) `cargo check --locked` matrix job to `.github/workflows/ci-rust.yml`, added `python3.13` / `python3.15` aliases in `codecalc/registry.py` and `executor/src/main.rs`, and synced `CHANGELOG.md`, `SECURITY.md`, `README.md`, and `ci-python.yml` docs.
 
+- **A timeout in a `python3` or `node` session now says that the session has ended.** The error names the timeout and says that the variables and imports are gone and that the workspace files stay until `session_stop`. Before, only the next call told you (THE-2136).
+
 - **Major stack upgrades (`codecalc/parsing.py`, `codecalc/prefetch.py`, `codecalc/doctor.py`, `executor/Cargo.toml`, `docker/*.Dockerfile`, `.github/workflows/ci-python.yml`, `.github/workflows/release.yml`):**
   - Upgraded `tree-sitter-language-pack` to `>=2.2,<3` (`2.2.0` + `tree-sitter` `0.27.0`), migrating `parser_for()` and grammar cache discovery from removed top-level `get_parser()`/`cache_dir()` helpers to `Pack.default().parser()` and `Pack.default().cache_dir()`.
   - Added Python `3.15` classifier in `pyproject.toml` and added `3.15` to the `ci-python.yml` OS test matrix.
@@ -137,6 +139,8 @@ behind it.
 - **`symbolic(op="limit")` says which side it used (THE-2136):** the limit of `Abs(x)/x` at 0 was reported as `1` and of `1/x` as `oo`, both right-hand limits. At a finite point the result now has `direction`: `both` when the two sides agree, otherwise `right`. Where they differ it adds `left_limit` and a note that there is no two-sided limit; where SymPy's left side cannot be trusted (a `Piecewise`, an infinity without a sign, a range of values) or does not finish within 4 seconds, the note says so. `limit` itself is unchanged.
 
 - **`analyze_complexity` no longer calls loops in a row O(1) (`codecalc/complexity.py`, THE-2134):** two or more loops one after another were reported as O(1), "no loops". They are now O(n), like a single loop, in both analysers.
+
+- **`benchmark` no longer names a growth class that its own timings contradict.** When the smaller sizes were mostly start-up time, noise could make an O(n²) program come out as `O(c^n)` or `O(n)`. The class must now also describe the measured times. Otherwise the curve fit decides, or the estimate is `inconclusive (insufficient resolution: …)`. `ratio_confidence` then says `refused (…)`, and the noise-floor result now reports `baseline_ms` too (THE-999).
 
 - **`physical_constants` says which values are codecalc's own (`codecalc/units.py`):** `rydberg`, `wien` and `astronomical_unit` are written out in codecalc, but were reported with `source: "sympy"`. The values are unchanged.
 
