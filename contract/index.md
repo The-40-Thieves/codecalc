@@ -1,8 +1,17 @@
 ---
 title: "The codecalc result contract"
 ---
-**Current version: `1.24.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/5f730de872a5623d10dab0165dfc9d7c1604d0e4/docs/contract/result-v1.schema.json) ·
-Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/5f730de872a5623d10dab0165dfc9d7c1604d0e4/codecalc/contract.py)
+**Current version: `1.25.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/efb8bd895922be3147364004c87b5d86da3dc488/docs/contract/result-v1.schema.json) ·
+Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/efb8bd895922be3147364004c87b5d86da3dc488/codecalc/contract.py)
+
+`1.25.0` is a MINOR bump over `1.24.0`. A run whose own input and output codecalc
+could not set up (a full disk, no free file descriptors) now reports `error`,
+`exit_code: null` and `code: internal` on both backends. The native backend
+reported `exit_code: -2` and no code, which reads as a program killed by SIGINT;
+the fallback reported a missing runtime or `resource_exhausted`. A stdin that
+cannot be stored or read back in full gives the same `error` and `code`, where
+the program used to run on the part that was there. No field was added or removed
+and no enum changed.
 
 `1.24.0` is a MINOR bump over `1.23.0`. A `compare_execution` result says
 whether the languages printed the same thing:
@@ -1402,6 +1411,13 @@ shape with `"phase": "compile"` instead. `stdout_bytes`/`stderr_bytes` are
 program output to have counted (see "Truncation, and how much was cut"
 above).
 
+The same shape reports codecalc failing to set up a run's own input and output
+(a full disk, no free file descriptors). Nothing ran there either, so
+`exit_code` and both byte counts are `null`, but no runtime is missing: `error`
+says `codecalc could not set up its own I/O for the run phase; stderr has the
+reason`, `stderr` carries the operating system's reason, and the code is
+`internal`.
+
 ### Rejected before execution
 
 No `verdict`, because nothing ran.
@@ -1589,8 +1605,8 @@ identity is a byte encoding plus a digest over it:
 
 | Artifact | Where |
 |---|---|
-| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/5f730de872a5623d10dab0165dfc9d7c1604d0e4/docs/contract/computation-spec-v1.schema.json) |
-| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/5f730de872a5623d10dab0165dfc9d7c1604d0e4/docs/contract/computation-spec-v1.vectors.json) |
+| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/efb8bd895922be3147364004c87b5d86da3dc488/docs/contract/computation-spec-v1.schema.json) |
+| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/efb8bd895922be3147364004c87b5d86da3dc488/docs/contract/computation-spec-v1.vectors.json) |
 | Implementation | `codecalc/spec_identity.py` |
 | Version | `COMPUTATION_SPEC_VERSION` — **1.0.0** |
 
