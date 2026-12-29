@@ -48,7 +48,7 @@ import math
 from . import errors
 from .guarded import guarded_call
 from .optional import require
-from .safe_expr import classify_unsafe, read_names, safe_parse
+from .safe_expr import classify_unsafe, names_alone, read_names, safe_parse
 
 #: Same DoS cap as logic.py/exact.py's expression-length guards, applied per
 #: CELL rather than to one big string — there is no single string here to cap.
@@ -122,7 +122,7 @@ def _screen_entry(entry, row_i: int, col_i: int):
         f"got {type(entry).__name__}")
 
 
-def _parse_entry(value: str, row_i: int, col_i: int):
+def _parse_entry(value: str, row_i: int, col_i: int, alone: frozenset):
     """(parsed sympy value, error dict) for one already-`classify_unsafe`-clean
     string entry.
 
@@ -148,7 +148,7 @@ def _parse_entry(value: str, row_i: int, col_i: int):
     the `entry [i][j]:` cell context this function's callers already depend
     on, so the result shape is unchanged.
     """
-    parsed, err = safe_parse(value)
+    parsed, err = safe_parse(value, alone=alone)
     if err is None:
         return parsed, None
     category, message = err
@@ -196,12 +196,13 @@ def _compute(rows, op: str) -> dict:
         screened.append(conv_row)
 
     sp = _sympy()
+    alone = names_alone([v for row in screened for v in row if isinstance(v, str)])
     built = []
     for i, row in enumerate(screened):
         conv_row = []
         for j, value in enumerate(row):
             if isinstance(value, str):
-                parsed, err = _parse_entry(value, i, j)
+                parsed, err = _parse_entry(value, i, j, alone)
                 if err:
                     return err
                 conv_row.append(parsed)

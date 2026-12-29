@@ -14,7 +14,7 @@ import threading
 from . import errors
 from .guarded import guarded_call
 from .optional import require
-from .safe_expr import classify_unsafe, read_names, safe_parse
+from .safe_expr import classify_unsafe, names_alone, read_names, safe_parse
 from .smt_screen import screen as screen_smt
 from .z3_isolated import IsolatedZ3
 
@@ -430,7 +430,7 @@ def z3_check(smt2: str, timeout_ms: int = 5000) -> dict:
         return {"ok": False, "error": f"z3 error: {exc}"}
 
 
-def _parse_solve_piece(piece: str, evaluate: bool):
+def _parse_solve_piece(piece: str, evaluate: bool, alone: frozenset):
     """Parse one already-`classify_unsafe`-clean piece of a solve_linear
     system through the same safe pipeline `_evaluate_expression` uses:
     `parse_expr(global_dict=safe_global_dict())` instead of bare `sp.sympify`,
@@ -471,7 +471,7 @@ def _parse_solve_piece(piece: str, evaluate: bool):
     plain parse error (left for `ensure_code`'s message-match fallback, same
     as before this change) — does not change for `_solve_linear`'s callers.
     """
-    value, err = safe_parse(piece, evaluate=evaluate)
+    value, err = safe_parse(piece, evaluate=evaluate, alone=alone)
     if err is None:
         return value, None
     category, message = err
@@ -509,6 +509,9 @@ def _solve_linear(system: str, variables: str | list[str]) -> dict:
         # makes symbols() always return a sequence, one name or many, so
         # every downstream `list(syms)` / iteration is uniform.
         syms = sp.symbols(",".join(variables), seq=True)
+        sides = [side for raw in system.split(";") for side in raw.strip().split("=", 1)]
+        asked = [str(s) for s in syms]
+        alone = names_alone(sides, asked)
         eqs = []
         for raw in system.split(";"):
             raw = raw.strip()
@@ -524,10 +527,10 @@ def _solve_linear(system: str, variables: str | list[str]) -> dict:
                     if _cls:
                         return errors.error_result(
                             errors.code_for_safe_expr_category(_cls[0]), _cls[1])
-                lhs_val, err = _parse_solve_piece(lhs, evaluate=True)
+                lhs_val, err = _parse_solve_piece(lhs, evaluate=True, alone=alone)
                 if err:
                     return err
-                rhs_val, err = _parse_solve_piece(rhs, evaluate=True)
+                rhs_val, err = _parse_solve_piece(rhs, evaluate=True, alone=alone)
                 if err:
                     return err
                 eqs.append(sp.Eq(lhs_val, rhs_val))
@@ -536,13 +539,11 @@ def _solve_linear(system: str, variables: str | list[str]) -> dict:
                 if _cls:
                     return errors.error_result(
                         errors.code_for_safe_expr_category(_cls[0]), _cls[1])
-                val, err = _parse_solve_piece(raw, evaluate=False)
+                val, err = _parse_solve_piece(raw, evaluate=False, alone=alone)
                 if err:
                     return err
                 eqs.append(val)
-        names, refusal = read_names([side for raw in system.split(";")
-                                     for side in raw.strip().split("=", 1)],
-                                    [str(s) for s in syms])
+        names, refusal = read_names(sides, asked)
         if refusal:
             return errors.error_result(errors.VALIDATION, refusal)
         sol = sp.solve(eqs, list(syms), dict=True)

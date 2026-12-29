@@ -23,7 +23,7 @@ from fractions import Fraction
 from . import errors
 from .guarded import guarded_call
 from .optional import require
-from .safe_expr import MAX_NUMERIC_DIGITS, classify_unsafe, read_names, safe_parse
+from .safe_expr import MAX_NUMERIC_DIGITS, classify_unsafe, names_alone, read_names, safe_parse
 
 getcontext().prec = 50
 
@@ -1327,9 +1327,10 @@ def _algebraic_equiv(a: str, b: str) -> dict:
     if (_long := _too_long(a, b)):
         return _long
     sp = _sympy()
+    alone = names_alone([a, b])
     _parsed = {}
     for _name, _val in (("a", a), ("b", b)):
-        _value, _err = safe_parse(_val)
+        _value, _err = safe_parse(_val, alone=alone)
         if _err:
             _category, _message = _err
             return errors.error_result(
@@ -1360,25 +1361,26 @@ def _solve_expression(expr: str, var: str = "x") -> dict:
         return _long
     sp = _sympy()
     try:
-        if "=" in expr and "==" not in expr:
-            lhs, rhs = expr.split("=", 1)
-            lhs_val, _err = safe_parse(lhs)
+        sides = expr.split("=", 1) if "==" not in expr else [expr]
+        alone = names_alone(sides, [var.strip()])
+        if len(sides) == 2:
+            lhs, rhs = sides
+            lhs_val, _err = safe_parse(lhs, alone=alone)
             if _err:
                 _category, _message = _err
                 return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
-            rhs_val, _err = safe_parse(rhs)
+            rhs_val, _err = safe_parse(rhs, alone=alone)
             if _err:
                 _category, _message = _err
                 return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
             eq = sp.Eq(lhs_val, rhs_val)
         else:
-            val, _err = safe_parse(expr)
+            val, _err = safe_parse(expr, alone=alone)
             if _err:
                 _category, _message = _err
                 return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
             eq = sp.Eq(val, 0)
-        note, refusal = read_names(expr.split("=", 1) if "==" not in expr else [expr],
-                                   [var.strip()])
+        note, refusal = read_names(sides, [var.strip()])
         if refusal:
             return errors.error_result(errors.VALIDATION, refusal)
         sym = sp.Symbol(var.strip())
@@ -1405,8 +1407,9 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
     if (_long := _too_long(expr, point)):
         return _long
     sp = _sympy()
+    alone = names_alone([expr, point], [var.strip()])
     try:
-        e, _err = safe_parse(expr)
+        e, _err = safe_parse(expr, alone=alone)
         if _err:
             _category, _message = _err
             return errors.error_result(
@@ -1415,7 +1418,7 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
         if point.strip() == "oo":
             pt = sp.oo
         else:
-            pt, _err = safe_parse(point.strip())
+            pt, _err = safe_parse(point.strip(), alone=alone)
             if _err:
                 _category, _message = _err
                 return errors.error_result(

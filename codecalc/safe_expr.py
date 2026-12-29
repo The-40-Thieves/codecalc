@@ -95,6 +95,7 @@ import math
 import re
 import tokenize
 import unicodedata
+from typing import NamedTuple
 
 #: Keywords that would reintroduce evaluation or control flow. `and`, `or`,
 #: `not`, `True` and `False` are deliberately ABSENT: evaluate_expression is
@@ -3462,7 +3463,9 @@ def _expression_touches_table_or_unprotected_operator(expression: str) -> bool:
 #                                 asks for an x that only occurs inside `xy`
 #   x3y (as in 2x3y)              refused: a name or a product, no way to tell
 #   abs(x), log10(x), ...         the SymPy function of that meaning, below
-#   foo(x), x(x+1)                refused: a call of a function nobody defined,
+#   x(x+1)                        a product, because x is also used on its own
+#                                 (or asked for); said in `note`
+#   foo(x), 1/x(x+1)              refused: a call of a function nobody defined,
 #                                 or a product missing its `*`; the caller knows
 #   beta, gamma, zeta             SymPy functions. They need their parentheses,
 #                                 and are refused as variables
@@ -3494,17 +3497,70 @@ _FUNCTION_HINTS = {
 _LETTER_DIGIT_LETTER = re.compile(r"[^\W\d_](?:[0-9]+[^\W\d_])+[0-9]*")
 
 
-def _names_in(expression: str) -> list[tuple[str, tuple[int, str]]]:
-    """Every NAME token, with the (type, text) of the token after it.
+#: What binds as tightly as `*` or tighter: `1/x(x+1)` and `2**x(x+1)` do not
+#: say where the product they imply would end.
+_TIGHT_OPERATORS = frozenset({"/", "//", "%", "**", "^"})
 
-    Line breaks and comments between the two are skipped: `(foo` newline
-    `(x))` is still a call of foo.
+
+class _Token(NamedTuple):
+    kind: int
+    text: str
+    start: int  # offsets into the expression, for `_make_explicit`'s edits
+    end: int
+
+
+def _significant_tokens(expression: str) -> list[_Token]:
+    """The tokens that carry meaning, always ending with ENDMARKER.
+
+    Line breaks and comments are left out, so `(foo` newline `(x))` still
+    shows a call of foo.
     """
     skip = (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT)
-    tokens = [(t.type, t.string)
-              for t in tokenize.generate_tokens(io.StringIO(expression).readline)
-              if t.type not in skip]
-    return [(tok[1], after) for tok, after in itertools.pairwise(tokens) if tok[0] == tokenize.NAME]
+    lines = list(itertools.accumulate((len(line) for line in io.StringIO(expression)), initial=0))
+    return [_Token(t.type, t.string, lines[min(t.start[0], len(lines)) - 1] + t.start[1],
+                   lines[min(t.end[0], len(lines)) - 1] + t.end[1])
+            for t in tokenize.generate_tokens(io.StringIO(expression).readline)
+            if t.type not in skip and t.string != " "]
+
+
+def _names_in(expression: str) -> list[tuple[str, str]]:
+    """Every NAME, with the text of the token after it."""
+    return [(tok.text, after.text)
+            for tok, after in itertools.pairwise(_significant_tokens(expression))
+            if tok.kind == tokenize.NAME]
+
+
+def names_alone(parts: list[str], variables: list[str] | tuple = ()) -> frozenset:
+    """Names one request uses as a value: the variables it asks for, and every
+    name not followed by "(". Such a name is no function, so `safe_parse`
+    reads `x(x+1)` as a product when x is among them.
+
+    Runs before `parts` are screened, so one that does not tokenise is left
+    for `safe_parse` to report.
+    """
+    alone = set(variables)
+    for part in parts:
+        try:
+            alone.update(name for name, after in _names_in(part) if after != "(")
+        except (tokenize.TokenError, SyntaxError, UnicodeError, SystemError):
+            continue
+    return frozenset(alone)
+
+
+def _single_argument_end(tokens: list[_Token], i: int) -> int | None:
+    """Index of the ")" closing the "(" at `i`, when exactly one argument is
+    between them; None for no argument, several, or no closing parenthesis."""
+    depth = 0
+    for j in range(i, len(tokens)):
+        if tokens[j].text == "(":
+            depth += 1
+        elif tokens[j].text == ")":
+            depth -= 1
+            if depth == 0:
+                return j if j > i + 1 else None
+        elif tokens[j].text == "," and depth == 1:
+            return None
+    return None
 
 
 def _is_word(name: str) -> bool:
@@ -3530,35 +3586,55 @@ def _is_greek(name: str) -> bool:
         return False
 
 
-def _name_violation(expression: str, local_dict: dict | None) -> str | None:
-    """Reason a name in this already-screened expression has no safe reading."""
+def _make_explicit(expression: str, local_dict: dict | None,
+                   alone: frozenset) -> tuple[str, str | None]:
+    """`(expression with implied products written out, None)`, or
+    `(expression, reason)` when a name in it has no safe reading."""
     namespace = safe_global_dict()
-    for name, (after_type, after) in _names_in(expression):
-        if _is_word(name) or name in (local_dict or {}):
+    tokens = _significant_tokens(expression)
+    inserts: list[tuple[int, str]] = []
+    for i, tok in enumerate(tokens[:-1]):
+        name, after = tok.text, tokens[i + 1]
+        if tok.kind != tokenize.NAME or _is_word(name) or name in (local_dict or {}):
             continue
         if not name.isidentifier():
             # Python 3.12's tokenizer hands `x²` over as one NAME. It is no
             # name, and as a symbol it would hide the power the caller wrote.
-            return f"'{name}' is not a name; write a power as x**2"
+            return expression, f"'{name}' is not a name; write a power as x**2"
         if _LETTER_DIGIT_LETTER.fullmatch(name) and name not in namespace:
-            return (f"'{name}' could be a name or a product: write "
-                    f"{'*'.join(re.findall('[0-9]+|[^0-9]', name))} for the product, or rename it")
-        called = after == "("
-        applied = after_type == tokenize.NUMBER or (
-            after_type == tokenize.NAME and not _is_word(after))
+            return expression, (
+                f"'{name}' could be a name or a product: write "
+                f"{'*'.join(re.findall('[0-9]+|[^0-9]', name))} for the product, or rename it")
+        called = after.text == "("
+        applied = after.kind == tokenize.NUMBER or (
+            after.kind == tokenize.NAME and not _is_word(after.text))
         if name in _FUNCTION_HINTS and (called or applied):
-            return _FUNCTION_HINTS[name]
+            return expression, _FUNCTION_HINTS[name]
         if name in _FUNCTION_ALIASES or name in _LOG_BASES:
             if applied:
-                return f"'{name}' needs parentheses around its argument: {name}(...)"
+                return expression, (
+                    f"'{name}' needs parentheses around its argument: {name}(...)")
         elif _is_sympy_name(name, namespace):
             if _is_greek(name) and callable(namespace[name]) and not called:
-                return (f"'{name}' is a SymPy function here, not a variable: call it as "
-                        f"{name}(...), or rename the variable, for example {name}_1")
+                return expression, (
+                    f"'{name}' is a SymPy function here, not a variable: call it as "
+                    f"{name}(...), or rename the variable, for example {name}_1")
         elif called:
-            return (f"unknown function '{name}': if a product was meant, write "
-                    f"{name}*(...); otherwise use a function SymPy defines")
-    return None
+            # After / or ** a product is still two readings: 1/x(x+1).
+            if (name in alone and _single_argument_end(tokens, i + 1)
+                    and not (i and tokens[i - 1].text in _TIGHT_OPERATORS)):
+                inserts.append((tok.end, "*"))
+                continue
+            return expression, (
+                f"unknown function '{name}': if a product was meant, write "
+                f"{name}*(...); otherwise use a function SymPy defines")
+    if inserts and any(expression[t.start:t.end] != t.text for t in tokens[:-1]):
+        # Tokenizers disagree on what ends a line (a lone \r). An edit at a
+        # wrong offset would change the expression, so there is none.
+        return expression, "write the expression on one line"
+    for at, text in reversed(inserts):
+        expression = expression[:at] + text + expression[at:]
+    return expression, None
 
 
 def read_names(parts: list[str], variables: list[str] | tuple = ()) -> tuple[str | None, str | None]:
@@ -3570,15 +3646,17 @@ def read_names(parts: list[str], variables: list[str] | tuple = ()) -> tuple[str
     `xy` compared with `x*y` is a product that lost its `*`.
     """
     namespace = safe_global_dict()
-    used, unknown = set(variables), []
+    used, unknown, products = set(variables), [], []
     for part in parts:
-        for name, (_, after) in _names_in(part):
+        for name, after in _names_in(part):
             if _is_word(name) or (after == "(" and (name in _FUNCTION_ALIASES
                                                     or name in _LOG_BASES)):
                 continue
             used.add(name)
             if not _is_sympy_name(name, namespace) and name not in unknown:
                 unknown.append(name)
+            if after == "(" and not _is_sympy_name(name, namespace) and name not in products:
+                products.append(name)
     # An underscore or a Greek letter's name was never split, and no one means
     # a product by it.
     whole = [n for n in unknown if len(n) > 1 and "_" not in n and not _is_greek(n)]
@@ -3596,10 +3674,14 @@ def read_names(parts: list[str], variables: list[str] | tuple = ()) -> tuple[str
                 if var in name:
                     return None, (f"'{var}' does not appear on its own: '{name}' is read as one "
                                   f"name; write {'*'.join(name)} if a product was meant")
-    if not whole:
-        return None, None
-    return ("read as one name each, not as a product of letters: "
-            f"{', '.join(whole)} (write x*y for a product)"), None
+    notes = []
+    if whole:
+        notes.append("read as one name each, not as a product of letters: "
+                     f"{', '.join(whole)} (write x*y for a product)")
+    if products:
+        notes.append("read as a product, because the name is also used on its own: "
+                     + ", ".join(f"{n}(...) as {n}*(...)" for n in products))
+    return "; ".join(notes) or None, None
 
 
 def _rename_functions(tokens: list, local_dict: dict, global_dict: dict) -> list:
@@ -3710,7 +3792,8 @@ def _reject_explosive_safely(tree) -> str | None:
         return _INTERNAL_SCAN_FAILURE_MESSAGE
 
 
-def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | None = None):
+def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | None = None,
+               alone: frozenset | None = None):
     """The full safe-parse pipeline, in one place — the ONLY place
     in this package that calls SymPy's `parse_expr` on a caller string.
     Every symbolic-parsing tool delegates to this: `logic._evaluate_expression`,
@@ -3723,8 +3806,10 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
     of a caller string reaching SymPy — this is that logic, factored out:
 
       1. `classify_unsafe` — the syntax denylist above (attribute access,
-         string literals, leading underscores, ...), then `_name_violation`
-         — a call of an unknown function has no reading worth guessing.
+         string literals, leading underscores, ...), then `_make_explicit`
+         — a call of an unknown function has no reading worth guessing, and
+         `x(x+1)` is written out as a product. `alone` is `names_alone` of
+         the whole request, by default of this expression.
       2. `parse_expr(..., evaluate=False)` through `_deferred_global_dict()`
          (`scan_shape`, inert stand-ins — see that function's own docstring
          and `_DEFERRED_STANDIN_NAMES`'s), fed to `reject_explosive`, FIRST
@@ -3812,7 +3897,9 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
     cls = classify_unsafe(expression)
     if cls:
         return None, cls
-    unreadable = _name_violation(expression, local_dict)
+    if alone is None:
+        alone = names_alone([expression])
+    expression, unreadable = _make_explicit(expression, local_dict, alone)
     if unreadable:
         return None, (CATEGORY_VALIDATION, unreadable)
     from sympy.parsing.sympy_parser import parse_expr

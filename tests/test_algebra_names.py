@@ -14,7 +14,8 @@ The reading asserted here, for every tool that parses through
   * where the request itself shows the product was meant (`xy` next to `x` and
     `y`), or asks for a variable that only occurs inside a longer name, the
     call is refused instead of answered;
-  * a call of an unknown function is refused, `x(x+1)` included.
+  * a call of an unknown function is refused, unless the request also uses the
+    name on its own: `x(x+1)` is `x*(x+1)`, and `note` says so.
 
 Standalone runner (check()/FAILS/sys.exit), no pytest.
 """
@@ -100,6 +101,35 @@ r = server.symbolic(op="solve", expr="E = m*c**2", var="E")
 check("solving for a name SymPy defines is refused, not 'no solutions'",
       refused(r, "'E'"), f"-> {r}")
 
+# ═══ a name used on its own is no function: x(x+1) is a product ═══════════
+for label, r, key, want in (
+    ("evaluate x(x+1)", ev("x(x+1)"), "expanded", "x**2 + x"),
+    ("evaluate rate (rate+1)", ev("rate (rate+1)"), "expanded", "rate**2 + rate"),
+    ("evaluate x(x+1)(x-1)", ev("x(x+1)(x-1)"), "expanded", "x**3 - x"),
+    ("evaluate 2x(x(x+1)+1)**2 at the same precedence as *", ev("2x(x(x+1)+1)**2 - 2*x*(x**2+x+1)**2"),
+     "simplified", "0"),
+    ("algebraic_equiv, x alone in the other side", server.algebraic_equiv("x(y+1)", "x*y + x"),
+     "identical", True),
+    ("solve, the variable asked for", server.symbolic(op="solve", expr="k(3+1) = 8", var="k"),
+     "solutions", ["2"]),
+    ("solve_linear", server.symbolic(op="solve_linear", system="x(1+1) = 6; x + y = 5",
+                                     variables="x, y"), "solutions", ["{x: 3, y: 2}"]),
+    ("simplify", server.symbolic(op="simplify", expr="x(x+1)"), "expanded", "x**2 + x"),
+    ("limit", server.symbolic(op="limit", expr="n(1+1)/n", var="n"), "limit", "2"),
+    ("matrix, x alone in another entry", server.matrix([["x(1+1)", 0], [0, "x"]], "det"),
+     "value", "2*x**2"),
+):
+    check(f"{label} is a product and says so",
+          r.get("ok") is True and r[key] == want and "product" in r.get("note", "")
+          and "*(...)" in r["note"], f"-> {r}")
+
+r = ev("(1 +\n x(x+1))")
+check("the product is written in the right place on a second line",
+      r.get("expanded") == "x**2 + x + 1", f"-> {r}")
+r = ev("(1 +\r x(x+1))")
+check("a lone carriage return never moves it: right answer or refusal",
+      r.get("ok") is False or r.get("expanded") == "x**2 + x + 1", f"-> {r}")
+
 # ═══ every tool: disclosure, and unknown calls refused ════════════════════
 for label, r in (
     ("algebraic_equiv", server.algebraic_equiv("rate + 1", "tear + 1")),
@@ -127,7 +157,8 @@ for label, r in (
     ("matrix", server.matrix([["foo(x)"]], "det")),
 ):
     check(f"{label}: an unknown function call is refused by name", refused(r, "'foo'"), f"-> {r}")
-for expr, word in (("x(x+1)", "x*(...)"), ("rate (x+1)", "'rate'"), ("input()", "'input'"),
+for expr, word in (("f(x)", "f*(...)"), ("rate (x+1)", "'rate'"), ("x(x, 1)", "'x'"),
+                   ("x + x()", "'x'"), ("1/x(x+1)", "'x'"), ("2**x(x+1)", "'x'"), ("input()", "'input'"),
                    ("pow(2, 3)", "a**b"), ("log10 1000", "log10(...)"), ("abs x", "abs(...)"),
                    ("round 2.5", "round"), ("gamma*2", "'gamma'"), ("gamma t", "'gamma'"),
                    ("beta", "'beta'"), ("2x3y", "x*3*y"), ("2x2x", "x*2*x"), ("(foo\n(x))", "'foo'")):
