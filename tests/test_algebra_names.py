@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import sys
 import time
+import tokenize
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -322,6 +323,61 @@ r = logic.evaluate_expression("xy + x + y", x=2, y=3)
 check("...the others do", refused(r, "'xy'"), f"-> {r}")
 check("a trailing comma after log10's argument", ev("log10(100,)").get("simplified") == "2",
       f"-> {ev('log10(100,)')}")
+
+# ═══ the parts, one by one (THE-1563: what mutants of them survived) ══════
+def explicit(expr: str, *alone: str) -> str | None:
+    text, reason = safe_expr._make_explicit(expr, None, frozenset(alone))
+    return None if reason else text
+
+
+for expr, want in (("sin x and y", "sin(x) and y"), ("not sin x or y", "not sin(x) or y"),
+                   ("sin^2 x", "sin(x)**2 "), ("sin cos", None),
+                   ("abs**2 + 1", "abs**2 + 1"), ("abs**(2)*x", "abs**(2)*x"), ("abs**(2)(x)", None),
+                   ("abs**(n+1) x", None), ("abs**2 and x", "abs**2 and x"), ("abs**2", "abs**2"),
+                   ("degree^2", None), ("x3yz + 1", "x3yz + 1"), ("x + x3yz", "x + x3yz"),
+                   ("2 x3yz", "2 x3yz"), ("k(1) + f(x)", None), ("k(1) + m(2)", "k*(1) + m*(2)")):
+    got = explicit(expr)
+    check(f"written out: {expr!r} -> {want!r}", got == want, f"-> {got!r}")
+for word in ("True", "False", "None", "and", "or", "not"):
+    check(f"{word} is a word, not a name", safe_expr._is_word(word) and not safe_expr._is_word(word + "x"))
+for expr, i, want in (("f(a, b, c)", 1, (3, 7)), ("f((a, b))", 1, (1, 7)), ("f()", 1, (0, 2)),
+                      ("(a)(b, c)", 3, (2, 7)), ("f(a", 1, (0, 0))):
+    try:
+        tokens = safe_expr._significant_tokens(expr)
+    except (SyntaxError, tokenize.TokenError):
+        continue  # newer tokenizers refuse the open parenthesis themselves
+    got = safe_expr._arguments_of(tokens, i)
+    check(f"arguments of {expr!r} at {i}", got == want, f"-> {got}")
+
+for expr, want in (
+    ("P(1+r) + k(r) + abc + de", ("read as one name each, not as a product of letters: abc, de (write x*y "
+     "for a product); read as a product, not as a function call: P(...) as P*(...), k(...) as k*(...)")),
+    ("abs(x) + xy", "read as one name each, not as a product of letters: xy (write x*y for a product)"),
+    ("sin(x) + sinx + x", "read as one name each, not as a product of letters: sinx (write x*y for a product)"),
+):
+    check(f"the whole note of {expr}", ev(expr).get("note") == want, f"-> {ev(expr).get('note')}")
+for expr, want in (
+    ("xy + x + y", "'xy' is read as one name, but x, y also appear on their own: write x*y for the product, or rename it"),
+    ("abs^2(x)", "'abs' needs parentheses around its argument: abs(...), or (abs(...))**2"),
+    ("abs**2(x)", "'abs' needs parentheses around its argument: abs(...), or (abs(...))**2"),
+    ("abs x", "'abs' needs parentheses around its argument: abs(...)"),
+    ("N(1-p)", safe_expr._N_IS_A_FUNCTION), ("x²", "'x²' is not a name; write a power as x**2"),
+):
+    check(f"the whole refusal of {expr}", ev(expr).get("error") == want, f"-> {ev(expr).get('error')}")
+# Asked directly: Python 3.11's tokenizer does not take it for a name, so there the parser refuses it.
+got = safe_expr._unsupported_character("×")
+check("the whole refusal of ×", got == "the character '×' is not supported; use + - * / ** ( ) and names", f"-> {got}")
+
+for expr, ok in (("integrate(ab*x, (x, 0, b))", True), ("series(ab*x, x, 0, b - b + 3)", None),
+                 ("diff(ab*x, x, 2)", True), ("diff(ax, (x))", False), ("solve((ax+b, y-1), (x, y))", False),
+                 ("solveset(ax+b, x)", False), ("nsolve((ax+b, y-1), (y, x), (0, 0))", False),
+                 ("collect(ax*(y+1), x)", False)):
+    r = ev(expr)
+    lost = "does not appear on its own" in r.get("error", "")
+    check(f"{expr}: variable {'found' if ok is not False else 'lost'}", lost is (ok is False)
+          and (not ok or r["ok"]), f"-> {r}")
+for expr in ("sqrt(factorial(1463))", "cbrt(factorial(1463))"):
+    check(f"{expr} keeps the cap for roots", "root has more digits" in ev(expr).get("error", ""), f"-> {ev(expr)}")
 
 # ═══ the screens must not get weaker ══════════════════════════════════════
 # An alias becomes the SymPy name BEFORE the tree is built, so every tree-level
