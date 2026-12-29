@@ -76,10 +76,9 @@ ATTEMPTS = 3
 BACKOFF_SECONDS = 2
 
 #: `codecalc[full]==X.Y.Z`, optionally followed by a PEP 508 environment
-#: marker (mcpb/pyproject.toml carries one to exclude Windows on ARM64 — see
-#: that file's own comment). Mirrors scripts/check_version.py's own
-#: extractor; this script only needs the VERSION out of it, not the marker
-#: text — tests/test_mcpb_manifest.py is what asserts the marker itself.
+#: marker. Mirrors scripts/check_version.py's own extractor; this script only
+#: needs the VERSION out of it — tests/test_mcpb_manifest.py is what asserts
+#: that there is no marker.
 _DEPENDENCY_PIN_RE = re.compile(r"^codecalc\[full\]==([^\s;]+)(?:\s*;.*)?$")
 
 

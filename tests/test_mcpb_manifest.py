@@ -36,12 +36,9 @@ MANIFEST_PATH = MCPB_DIR / "manifest.json"
 MCPB_PYPROJECT_PATH = MCPB_DIR / "pyproject.toml"
 STUB_SERVER_PATH = MCPB_DIR / "src" / "server.py"
 
-#: mcpb/pyproject.toml's own extractor regex — see that file's comment and
-#: scripts/check_version.py's mcpb_dependency_pin_version() for why this is
-#: `!=`/`or` (De Morgan's law) rather than a `not (...)` PEP 508 has no
-#: grammar for.
+#: Same shape as scripts/check_version.py's extractor; group 2 is a PEP 508
+#: marker, if there is one.
 _DEPENDENCY_PIN_RE = re.compile(r"^codecalc\[full\]==([^\s;]+)(?:\s*;\s*(.*))?$")
-_WIN_ARM64_MARKER = "sys_platform != 'win32' or platform_machine != 'ARM64'"
 
 FAILS: list[str] = []
 
@@ -107,61 +104,36 @@ check("mcpb/pyproject.toml pins the running codecalc[full] version",
       pin_match is not None and pin_match.group(1) == __version__,
       f"-> deps={deps!r}, expected version {__version__!r}")
 
-# ── the Windows ARM64 exclusion marker, structurally ────────────────────────
-# codecalc's own dependency chain (mcp -> pyjwt[crypto] -> cryptography) ships
-# no win_arm64 wheel on PyPI (confirmed against cryptography 50.0.1; see
-# mcpb/pyproject.toml's own comment and release.yml's windows-aarch64 leg,
-# which documents the same gap). Without this marker `uv run` would attempt
-# to build cryptography from source on that platform instead of failing
-# cleanly.
-check("mcpb/pyproject.toml's codecalc[full] pin excludes Windows on ARM64",
-      pin_match is not None and pin_match.group(2) == _WIN_ARM64_MARKER,
-      f"-> marker={pin_match.group(2) if pin_match else None!r}, "
-      f"expected {_WIN_ARM64_MARKER!r}")
+# ── nothing excludes Windows on ARM64 any more ──────────────────────────────
+# Until 0.14.0 a marker here, a guard in the stub and a note in the manifest all
+# refused that platform, because cryptography had no win_arm64 wheel. They have
+# to go together: the marker alone would leave codecalc uninstalled there and
+# the stub failing on a bare ModuleNotFoundError. Whether the bundle really
+# starts on that platform is mcpb-windows-arm64.yml's job, on a native runner.
+check("mcpb/pyproject.toml's codecalc[full] pin carries no marker",
+      pin_match is not None and pin_match.group(2) is None,
+      f"-> marker={pin_match.group(2) if pin_match else None!r}")
+check("the manifest does not say Windows on ARM64 is unsupported",
+      bool(manifest) and "ARM64" not in manifest.get("long_description", ""))
 
-# ── the Windows ARM64 guard in mcpb/src/server.py, BEHAVIORALLY ─────────────
-# Per this repo's own testing rule ("assert the value, not the shape" — see
-# README.md's "## Test" section): a text grep for `platform.machine()` would
-# pass even if the guard's condition were backwards, or if it forgot to
-# `raise SystemExit` before falling through to the codecalc import. This
-# actually RUNS the stub in a subprocess with sys.platform/platform.machine()
-# monkeypatched to Windows ARM64 — matching the marker above exactly — and
-# asserts it exits non-zero and never reaches the `codecalc` import (a
-# ModuleNotFoundError in stderr would mean the guard ran too late, after
-# `uv run` had already skipped installing codecalc on this platform).
+# The stub, RUN with the platform patched to Windows on ARM64 and a stand-in
+# `codecalc.server`, so that reaching main() is observed rather than inferred.
 _WIN_ARM64_PROBE = (
-    "import sys, runpy\n"
-    "sys.platform = 'win32'\n"
+    "import sys, runpy, types\n"
+    "server = types.ModuleType('codecalc.server')\n"
+    "server.main = lambda: print('REACHED main()')\n"
+    "sys.modules['codecalc'] = types.ModuleType('codecalc')\n"
+    "sys.modules['codecalc.server'] = server\n"
     "import platform\n"
+    "sys.platform = 'win32'\n"
     "platform.machine = lambda: 'ARM64'\n"
-    "try:\n"
-    f"    runpy.run_path({str(STUB_SERVER_PATH)!r}, run_name='__main__')\n"
-    "except SystemExit as e:\n"
-    "    sys.exit(e.code if isinstance(e.code, int) else 1)\n"
+    f"runpy.run_path({str(STUB_SERVER_PATH)!r}, run_name='__main__')\n"
 )
-try:
-    _probe = subprocess.run([sys.executable, "-c", _WIN_ARM64_PROBE],
-                             capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-    check("mcpb/src/server.py exits non-zero on a simulated Windows ARM64",
-          _probe.returncode != 0, f"-> exit_code={_probe.returncode}")
-    # A clean `raise SystemExit(1)` after a `print(..., file=sys.stderr)`
-    # produces NO Python traceback — just the printed message. Any traceback
-    # in stderr means the guard did NOT short-circuit and something further
-    # down (the `codecalc` import, or anything past it) blew up instead —
-    # regardless of which exception class that happens to be on this
-    # particular dev machine (verified: deliberately breaking the guard's
-    # condition here crashed with an unrelated _ssl ImportError, not
-    # ModuleNotFoundError — a traceback either way, which is the actual
-    # invariant this checks).
-    check("...and never falls through to the codecalc import (a clean exit, no traceback)",
-          "Traceback" not in _probe.stderr, f"-> stderr={_probe.stderr!r}")
-    check("...and names the actual cause in its message",
-          "ARM64" in _probe.stderr or "cryptography" in _probe.stderr,
-          f"-> stderr={_probe.stderr!r}")
-except subprocess.TimeoutExpired:
-    check("mcpb/src/server.py exits non-zero on a simulated Windows ARM64", False,
-          "-> the probe subprocess hung for 30s, which means the guard did not "
-          "short-circuit before reaching main()'s stdio server")
+_probe = subprocess.run([sys.executable, "-c", _WIN_ARM64_PROBE],
+                        capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+check("mcpb/src/server.py starts the server on a simulated Windows ARM64",
+      _probe.returncode == 0 and _probe.stdout.strip() == "REACHED main()",
+      f"-> exit_code={_probe.returncode} stdout={_probe.stdout!r} stderr={_probe.stderr!r}")
 
 # ── user_config, if declared, is well-formed (title/description on every
 # entry — an MCPB field that renders directly in Claude Desktop's install UI,
