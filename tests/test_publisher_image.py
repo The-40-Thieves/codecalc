@@ -253,7 +253,8 @@ rejected("publish-pypi: a version check that may fail is refused",
          WORKFLOW.replace(CHECK, CHECK + "        continue-on-error: true\n", 1), "publish-pypi")
 
 VERSION = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-for tag, code in ((f"v{VERSION}", 0), ("v9.9.9", 1)):
+for tag, code in ((f"v{VERSION}", 0), ("v9.9.9", 1), (f"vv{VERSION}", 1), (VERSION, 1),
+                  (f"v{VERSION}-rc1", 1), (f"V{VERSION}", 1)):
     done = subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "check_version.py")],
                           capture_output=True, text=True, timeout=60,
                           env={**os.environ, "GITHUB_REF": f"refs/tags/{tag}", "PYTHONUTF8": "1"})

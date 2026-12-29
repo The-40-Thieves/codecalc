@@ -146,7 +146,12 @@ def tag_version() -> str | None:
     ref = os.environ.get("GITHUB_REF", "")
     if not ref.startswith("refs/tags/"):
         return None
-    return ref.removeprefix("refs/tags/").lstrip("v")
+    tag = ref.removeprefix("refs/tags/")
+    # Exactly one `v`. `lstrip("v")` took all of them, or none: `vv0.13.0` and
+    # `0.13.0` both read as 0.13.0.
+    if not tag.startswith("v"):
+        fail(f"the tag is {tag!r}; a release tag is v<version>")
+    return tag.removeprefix("v")
 
 
 def init_version() -> str | None:

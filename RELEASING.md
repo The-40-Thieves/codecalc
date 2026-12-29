@@ -4,7 +4,15 @@ The org convention (see the organization's CONTRIBUTING): semver tags `vX.Y.Z`, 
 
 ## Steps
 
-1. Bump `version` in `pyproject.toml` and add the `## X.Y.Z - YYYY-MM-DD` section to `CHANGELOG.md`. Land that through a pull request like any other change.
+1. Write the new version everywhere it is declared, and land that through a pull request like any other change. `python3 scripts/check_version.py` compares these and names the ones that differ:
+   - `version` in `pyproject.toml`, `executor/Cargo.toml` and `mcpb/manifest.json`;
+   - `version` and the `codecalc[full]==X.Y.Z` pin in `mcpb/pyproject.toml`;
+   - `__version__` in `codecalc/__init__.py`;
+   - `ARG CODECALC_VERSION` in `docker/mcp-server.Dockerfile`;
+   - both versions in the "Published as" note of `README.md`;
+   - a `## [X.Y.Z] — YYYY-MM-DD` heading in `CHANGELOG.md`, right under `## [Unreleased]`, so that the entries there become this version's. The brackets are needed: the script does not see a heading without them.
+
+   It does not read these, which need the version too: `server.json` and `SECURITY.md` (twice each), `docs/security/ostif-application.md`, and the lock files, which `uv lock` and `cargo update --manifest-path executor/Cargo.toml -p codecalc-exec` rewrite.
 2. Tag the merge commit on `main` and push the tag:
 
    ```bash
