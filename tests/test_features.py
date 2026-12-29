@@ -725,7 +725,7 @@ def _in_orders(pairs):
             seen.append(_tools.benchmark("stubbed", sizes=",".join(str(n) for n, _ in given)))
         finally:
             _tools._measure = orig
-    return [(r.get("estimate"), r.get("doubling_ratios")) for r in seen]
+    return [(r.get("estimate"), r.get("doubling_ratios"), r.get("ratio_confidence")) for r in seen]
 
 
 for _what, _pairs, _class in (
@@ -741,6 +741,9 @@ for _what, _pairs, _class in (
         ("a plateau between two jumps",
          [(1, 100.0), (2, 110.0), (4, 1450.0), (5, 1460.0), (7, 1470.0), (14, 18000.0)],
          "inconclusive (insufficient resolution"),
+        ("twelvefold per doubling, exactly", [(2, 1.0), (5, 10.0), (10, 120.0), (20, 1440.0)], "O(c^n)"),
+        ("a last stretch a little slower than the doublings",
+         [(1, 1.0), (2, 5.0), (4, 65.0), (8, 845.0), (16, 10985.0), (20, 24094.0)], "O(c^n)"),
         ("a size too large for a float", [(1, 100.0), (2, 110.0), (4, 1450.0), (10**400, 18000.0)],
          "inconclusive"),
         ("a plateau after three jumps",
@@ -756,6 +759,9 @@ for _what, _pairs, _class in (
     _seen = _in_orders(_pairs)
     check(f"{_what}: the same answer in every order of the sizes",
           len({str(s) for s in _seen}) == 1 and str(_seen[0][0]).startswith(_class), f"-> {_seen}")
+    if _what == "a plateau between two jumps":
+        check("two jumps that are steps: the ratios are refused, not too few",
+              str(_seen[0][2]).startswith("refused (2 ratios"), f"-> {_seen[0][2]}")
 _poor = _public_benchmark("100,1000,10000,100000",
                           {100: 20.0, 1000: 80.0, 10_000: 140.0, 100_000: 200.0})
 check("a poor fit does not step in for an impossible one",

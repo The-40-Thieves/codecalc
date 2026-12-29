@@ -505,9 +505,17 @@ def _least_growth(in_order: list[tuple[int, float]], start: int) -> float:
     throughout: a size may be too large for a float.
     """
     later = [(n, t) for n, t in in_order if n >= start]
-    return min(((tb / ta) ** (1 / (math.log2(nb) - math.log2(na)))
+    return min((round((tb / ta) ** (1 / (math.log2(nb) - math.log2(na))), 2)
                 for i, (na, ta) in enumerate(later) for nb, tb in later[i + 1:]
                 if 4 * nb >= 5 * na and ta > 0), default=math.inf)
+
+
+def _strong_jumps(ratios: list[float], raw_ratios: list[float]) -> bool:
+    """Enough doublings for the exponential shortcut, every one of them large."""
+    return (len(ratios) >= MIN_STRONG_EXPONENTIAL_RATIOS
+            and len(raw_ratios) == len(ratios)
+            and all(r >= STRONG_EXPONENTIAL_RATIO for r in ratios)
+            and all(r >= STRONG_EXPONENTIAL_RATIO for r in raw_ratios))
 
 
 def _ratios_describe_data(label: str, ratios: list[float], fit: dict,
@@ -577,16 +585,13 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
     refused (`_ratios_describe_data`), and then only a close curve fit is used.
 
     `growth` is the slowest growth per doubling (`_least_growth`) from the first
-    pair on, and from the end of the last pair on. An exponential has to keep
-    growing at sizes that are nobody's double, too.
+    pair on, and from the end of the last pair on. An exponential has to stay
+    past every polynomial at sizes that are nobody's double, too.
     """
     refused = None
-    if (len(ratios) >= MIN_STRONG_EXPONENTIAL_RATIOS
-            and len(raw_ratios) == len(ratios)
-            and all(r >= STRONG_EXPONENTIAL_RATIO for r in ratios)
-            and all(r >= STRONG_EXPONENTIAL_RATIO for r in raw_ratios)):
-        label = "O(c^n) (exponential or worse)"
-        if growth[0] >= STRONG_EXPONENTIAL_RATIO:
+    if _strong_jumps(ratios, raw_ratios):
+        label = _classify_by_ratio(ratios)
+        if _classify_by_ratio([growth[0]]) == label:
             return label, "ratio-median"
         refused = label  # steps, so a loose curve fit is no answer either
 
@@ -924,6 +929,8 @@ def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000
             "robust" if estimate_basis == "ratio-median" and len(ratios) >= MIN_ROBUST_RATIOS else
             f"refused ({len(ratios)} ratios, but their median does not describe the measurements)"
             if len(ratios) >= MIN_ROBUST_RATIOS else
+            f"refused ({len(ratios)} ratios, but growth stops at a size between or after them)"
+            if _strong_jumps(ratios, raw_ratios) and estimate_basis != "ratio-median" else
             f"low ({len(ratios)} ratio(s); a median needs >= {MIN_ROBUST_RATIOS} "
             f"to reject an outlier, which needs >= {MIN_ROBUST_RATIOS + 2} "
             f"doubling sizes because the first gap is always discarded)"
