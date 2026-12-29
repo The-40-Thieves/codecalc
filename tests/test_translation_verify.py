@@ -3733,6 +3733,15 @@ for _name, _a, _b, _want in (
         ("the same after x and a space", rte(stdout="x ", verdict="MLE", exit_code=-9, **_long_err), rte(stdout="xy"), "mismatch"),
         ("the same after x and a space, which can end the line", rte(stdout="x ", verdict="MLE", exit_code=-9, **_long_err), rte(stdout="x\ny"), "inconclusive"),
         ("the same with other text", rte(stdout="a", verdict="MLE", exit_code=-9), rte(stdout="xyz", **_long_err), "mismatch"),
+        ("the source failed by itself after x and U+FFFD, with a cut stderr that made the verdict OLE",
+         rte(stdout="x\ufffd", verdict="OLE", **_long_err), rte(stdout="xy"), "mismatch"),
+        ("the same source beside a port that was stopped after xyz",
+         rte(stdout="x\ufffd", verdict="OLE", **_long_err), tle(stdout="xyz"), "mismatch"),
+        ("the same source beside a port that succeeds",
+         rte(stdout="x", verdict="OLE", **_long_err), ok("x"), "mismatch"),
+        ("two failures with the same text and one cut stderr",
+         rte(stdout="x", verdict="OLE", **_long_err), rte(stdout="x"), "inconclusive"),
+        ("a source stopped inside a character", tle(stdout="x\ufffd"), rte(stdout="xy"), "inconclusive"),
         ("the source was killed by a signal after x, which can lose the rest", rte(stdout="x", exit_code=-11), tle(stdout="xyz"), "inconclusive")):
     check(f"limit: {_name}: {_want}", classify_case(_a, _b)[0] == _want, f"-> {classify_case(_a, _b)}")
 

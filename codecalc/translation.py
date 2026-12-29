@@ -50,8 +50,8 @@ UNDECODED_REASON = "the output has bytes that are not UTF-8 text, which cannot b
 FAILED_REASON = "both programs failed at run time; their errors are not comparable"
 
 #: Why an input on which a limit of the sandbox ended a program says nothing.
-LIMIT_REASON = "a limit on memory or output, or a kill from outside, ended a program that fails there"
-SOURCE_LIMIT_REASON = ("a limit on memory or output, or a kill from outside, ended the source program, "
+LIMIT_REASON = "a limit such as memory, or a kill from outside, ended a program that fails there"
+SOURCE_LIMIT_REASON = ("a limit such as memory, or a kill from outside, ended the source program, "
                        "so nothing was compared")
 
 #: How much of each output a compare_edge_cases run shows.
@@ -163,12 +163,13 @@ _NO_MEMORY_SIGNAL = re.compile(
 
 
 def _limited(run: dict) -> bool:
-    """Was a failing run ended by a limit (time, memory, output, processor time,
-    file size) or a kill from outside? That says nothing about the program."""
+    """Was a failing run ended by a limit (time, memory, processor time, file size)
+    or a kill from outside? That says nothing about the program. The cap on output
+    is not one: it cuts what is kept, and the program runs on to its own exit code."""
     if _ran(run):
         return False
     text, code = (run.get("stderr") or "").replace("\r\n", "\n"), run.get("exit_code")
-    return (bool(run.get("timed_out")) or run.get("verdict") in ("TLE", "MLE", "OLE")
+    return (bool(run.get("timed_out")) or run.get("verdict") in ("TLE", "MLE")
             or code in (-9, -24, -25)  # SIGKILL, SIGXCPU, SIGXFSZ
             or text.rstrip().endswith("signal: killed")  # `go run`, of the program
             or (code == 1 and _NO_MEMORY_EXIT.search(text) is not None)
