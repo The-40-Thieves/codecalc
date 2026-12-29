@@ -399,7 +399,7 @@ def _align_sizes(before: dict, after: dict, original: str, candidate: str,
 
 
 def _time_in_turns(before: dict, after: dict, original: str, candidate: str, language: str,
-                   timeout: int, deadline: float | None = None) -> tuple[dict, dict] | str:
+                   timeout: int, deadline: float | None = None) -> tuple[dict, dict, str | None]:
     """Time both programs again at the sizes that count, taking turns: A B, B A, ...
 
     `_timed` runs all of one program and then all of the other. A machine that
@@ -408,37 +408,46 @@ def _time_in_turns(before: dict, after: dict, original: str, candidate: str, lan
     depend on when they were made. In turns, both get the same share of it.
 
     The new times take the place of the old ones, which had only to find the
-    sizes. Returns why not as a string if a program fails or the time runs out.
+    sizes. The third value says why that could not be finished, if a program
+    failed or the time ran out: then the times are of no use, but what was
+    printed until then still is.
     """
     before, after = ({**side, **{key: list(side[key]) for key in ("durations_ms", "all_runs_ms")}}
                      for side in (before, after))
     for side in (before, after):
         if side.get("outputs") is not None:
             side["outputs"] = {n: list(kept) for n, kept in side["outputs"].items()}
+    known: dict[tuple[int, int], tuple[list[float], list[float]]] = {}
     for i, baseline_ms in enumerate(before["durations_ms"]):
         if (baseline_ms is None or baseline_ms < _VISIBILITY_FLOOR_MS
                 or i >= len(after["durations_ms"]) or after["durations_ms"][i] is None):
             continue  # `_comparable_positions` leaves these out
-        limit, late = _bounded_timeout(timeout, deadline, 2 * REPEATS)
-        if late:
-            return _NO_TIME_FOR_TURNS
-        arms = [("the original", original, before, []), ("the candidate", candidate, after, [])]
-        for turn in range(REPEATS):
-            for who, code, side, times in arms if turn % 2 == 0 else reversed(arms):
-                n = side["sizes"][i]
-                result = executor.execute(language, code, stdin=f"{n}\n", timeout=limit)
-                if side.get("outputs") is not None:
-                    side["outputs"].setdefault(n, []).append(result)
-                if result.get("timed_out"):
-                    return (_NO_TIME_FOR_TURNS if limit < timeout else
-                            f"{who} timed out at n={n} when the two were timed in turns")
-                if not result.get("ok") or result.get("duration_ms") is None:
-                    return f"{who} failed at n={n} when the two were timed in turns"
-                # at least the clock's step, as in `_candidate_at`
-                times.append(max(float(result["duration_ms"]), 1.0))
-        for _who, _code, side, times in arms:
-            side["durations_ms"][i], side["all_runs_ms"][i] = min(times), times
-    return before, after
+        pair = before["sizes"][i], after["sizes"][i]
+        if pair not in known:  # two positions can meet at one size
+            times = known[pair] = [], []
+            arms = [("the original", original, before, 0), ("the candidate", candidate, after, 1)]
+            for turn in range(REPEATS):
+                for who, code, side, arm in arms if turn % 2 == 0 else reversed(arms):
+                    n = pair[arm]
+                    # not a share of what is left: one of the two can take most of it
+                    limit, late = _bounded_timeout(timeout, deadline, 1)
+                    if late:
+                        return before, after, _NO_TIME_FOR_TURNS
+                    result = executor.execute(language, code, stdin=f"{n}\n", timeout=limit)
+                    if side.get("outputs") is not None:
+                        side["outputs"].setdefault(n, []).append(result)
+                    if (deadline is not None and time.monotonic() > deadline) or (
+                            result.get("timed_out") and limit < timeout):
+                        return before, after, _NO_TIME_FOR_TURNS
+                    if result.get("timed_out"):
+                        return before, after, f"{who} timed out at n={n} when the two were timed in turns"
+                    if not result.get("ok") or result.get("duration_ms") is None:
+                        return before, after, f"{who} failed at n={n} when the two were timed in turns"
+                    # at least the clock's step, as in `_candidate_at`
+                    times[arm].append(max(float(result["duration_ms"]), 1.0))
+        for side, runs in zip((before, after), known[pair], strict=True):
+            side["durations_ms"][i], side["all_runs_ms"][i] = min(runs), list(runs)
+    return before, after, None
 
 
 def _comparable_positions(before: dict, after: dict) -> tuple[list[dict], list[dict]]:
@@ -1336,11 +1345,8 @@ def verify_optimization(original: str, candidate: str, language: str,
     first = _testable_positions(before, after)
     if _accept_decision(_speedup(before, after, comparable=first[0]), min_speedup,
                         _infer_speedup(before, after, min_speedup=min_speedup, positions=first))[0]:
-        again = _time_in_turns(before, after, original, candidate, language, timeout, deadline)
-        if isinstance(again, str):
-            unconfirmed = again
-        else:
-            before, after = again
+        before, after, unconfirmed = _time_in_turns(before, after, original, candidate, language,
+                                                    timeout, deadline)
     _progress(4)  # "alignment"
 
     # `speedup.ratio`/`per_size` are built from `_testable_positions`'s
@@ -1362,7 +1368,8 @@ def verify_optimization(original: str, candidate: str, language: str,
     # candidate that did not finish; another missing verdict only where the time is used.
     cut = {n for side in (before, after) for n, runs in (side.get("outputs") or {}).items()
            if any(r.get("output_truncated") for r in runs)}
-    used = {n for e in positions[0] for n in (e["size"], e.get("size_after", e["size"]))}
+    # A size that looked faster at first stays checked, also if its new time is too short to count.
+    used = {n for e in (*first[0], *positions[0]) for n in (e["size"], e.get("size_after", e["size"]))}
     try:
         compared_rows = _compare_outputs(before, after, rules)
         seen = {row[0]: noticed(row[3], row[4], rules) for row in compared_rows if row[1] == "match"}
@@ -1395,7 +1402,7 @@ def verify_optimization(original: str, candidate: str, language: str,
     not_compared = sorted((after.get("outputs") or {}).keys() - matched - set(differ))
     compared = {"up_to": max(matched, default=None), "not_compared": not_compared[:_LISTED],
                 "not_compared_count": len(not_compared)}
-    if differ or unsure or ver["self_check"]["passed"] is False:
+    if differ or unsure or unconfirmed or ver["self_check"]["passed"] is False:
         if differ:
             crashed = [n for n, outcome, _, _, a in rows if outcome == "mismatch" and _crashed(a)]
             printed = [n for n in differ if n not in crashed]
@@ -1405,6 +1412,11 @@ def verify_optimization(original: str, candidate: str, language: str,
             detail = ("the candidate does not reproduce the original's output at every "
                       "size it was timed at, and a faster wrong answer is not an "
                       "optimisation; see the last cases of verification")
+        elif unconfirmed:  # the first times are not shown: they are what could not be confirmed
+            reason, detail = f"not confirmed: {unconfirmed}", ("the candidate was faster while each version "
+                                                               "was timed on its own, which is not enough")
+            if unsure:
+                ver.update(passed=False, reason=ver["reason"] or f"could not verify at size {_listed(sorted(unsure))}")
         elif not unsure:
             reason, detail = "equivalence not verified", ver["reason"]
         else:
@@ -1421,8 +1433,6 @@ def verify_optimization(original: str, candidate: str, language: str,
     sp = _speedup(before, after, comparable=positions[0])
     inference = _infer_speedup(before, after, min_speedup=min_speedup, positions=positions)
     accepted, reason = _accept_decision(sp, min_speedup, inference)
-    if accepted and unconfirmed:
-        accepted, reason = False, f"not confirmed: {unconfirmed}"
     if accepted:
         reason += f"; outputs compared up to size {max(matched)}"
         if not_compared:

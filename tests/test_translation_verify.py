@@ -261,7 +261,7 @@ _orig_turns = optimization._time_in_turns
 
 def _same_times(before, after, *args):
     """Stands in for `_time_in_turns` where the times themselves are made up."""
-    return before, after
+    return before, after, None
 
 
 def _printed(sizes):
@@ -1210,13 +1210,13 @@ _orig_measure_328e2e = optimization.tools._measure
 optimization.verify_translation = lambda *a, **kw: {"passed": True, "matched": 1,
                                                      "mismatched": 0, "inconclusive": 0,
                                                      "total": 1, "results": []}
-optimization.tools._measure = _mock_measure_328e2e
+optimization.tools._measure, optimization._time_in_turns = _mock_measure_328e2e, _same_times
 try:
     _328e2e = optimization.verify_optimization(_328e2e_ORIG, _328e2e_CAND, "python3",
                                                sizes=[1000, 2000, 3000, 4000])
 finally:
     optimization.verify_translation = _orig_verify_translation_328e2e
-    optimization.tools._measure = _orig_measure_328e2e
+    optimization.tools._measure, optimization._time_in_turns = _orig_measure_328e2e, _orig_turns
 
 check("verify_optimization's own output: speedup.ratio is the tested pool's "
       "1.25x, not an excluded size's inflated one",
@@ -2628,27 +2628,71 @@ check("  ...a real speedup is still found, also when the machine changes speed",
 _v, _ = _fake_verify(_slow, lambda n, k: (20 + k, str(n * 2)) if k < 5 else (20 + k, "0"))
 check("timed in turns: an answer that is wrong only then counts too",
       _v["accepted"] is False and _v["reason"].startswith("not equivalent"), f"-> {_v['reason']!r}")
-_v, _ = _fake_verify(_slow, lambda n, k: (20 + k, str(n * 2)) if k < 5 else (20 + k, rte(exit_code=1)))
-check("  ...and so does a crash", _v["accepted"] is False, f"-> {_v['reason']!r}")
-_v, _ = _fake_verify(_slow, lambda n, k: (20 + k, str(n * 2)) if k < 5 else (20 + k, tle()))
-check("  ...or a timeout", _v["accepted"] is False, f"-> {_v['reason']!r}")
-_budget, _clock = optimization._MEASUREMENT_BUDGET_S, optimization.time
-_now = [0.0]
-optimization.time = types.SimpleNamespace(monotonic=lambda: time.monotonic() + _now[0])
 
 
-def _late(before, after, *args):
-    _now[0] = _budget + 1
-    return _orig_turns(before, after, *args)
+def _in_turns(then, original=_slow):
+    """verify_optimization of a candidate that is right and fast until the turns begin, and then does `then`."""
+    return _fake_verify(original, lambda n, k: (20 + k, str(n * 2) if k < 5 else then(n, k)))[0]
 
 
-optimization._time_in_turns = _late
-try:
-    _v, _ = _fake_verify(_slow, _fast)
-finally:
-    optimization.time, optimization._time_in_turns = _clock, _orig_turns
-check("  ...and where no time is left for the turns, nothing is accepted and the reason says so",
-      _v.get("accepted") is False and _v["reason"].startswith("not confirmed: the time ran out"), f"-> {_v}")
+_v = _in_turns(lambda n, k: rte(exit_code=1))
+check("  ...and so does a crash", _v["accepted"] is False
+      and _v["reason"] == "not equivalent: the candidate crashed at size 1000", f"-> {_v['reason']!r}")
+_v = _in_turns(lambda n, k: tle())
+check("  ...a timeout is not accepted, and the times that it could not confirm are not shown",
+      _v["accepted"] is False and "speedup" not in _v and "inference" not in _v and _v["reason"]
+      == "not confirmed: the candidate timed out at n=1000 when the two were timed in turns", f"-> {_v['reason']!r}")
+_v = _in_turns(lambda n, k: tle(stdout="9"))
+check("  ...one that had printed something else by then is a difference",
+      _v["reason"] == "not equivalent: the outputs differ at size 1000", f"-> {_v['reason']!r}")
+_v = _in_turns(lambda n, k: "9" if k == 5 else tle())
+check("  ...as is a wrong answer before it", _v["reason"] == "not equivalent: the outputs differ at size 1000"
+      and _v["verification"]["passed"] is False, f"-> {_v['reason']!r}")
+_v, _ = _fake_verify(lambda n, k: (100 + k if n < 3000 or k < 5 else 2 + k / 10, str(n * 2) if n < 3000 or k % 2 else "x"), _fast)
+check("  ...a size that is too fast to count by then is still checked",
+      _v["accepted"] is False and _v["reason"] == "equivalence not verified at size 3000", f"-> {_v['reason']!r}")
+_v, _seen = _fake_verify(lambda n, k: (n / 100, str(n)), lambda n, k: (n / 1000, str(n)), sizes=(100, 1000, 2000))
+check("  ...two positions that met at one size are timed in turns once",
+      _v["speedup"]["per_size"][0]["n"] == 1000 and _seen["original", 1000] == 14, f"-> {_seen['original', 1000]}")
+
+_real_time, _now = optimization.time, [0.0]
+
+
+def _with_clock(left, seconds):
+    """verify_optimization with `left` seconds left for the turns, where a run takes `seconds(program)` of them.
+    Returns the result and the time limit that each run in turns was given."""
+    limits = []
+
+    def turns(before, after, original, candidate, language, timeout, deadline):
+        _now[0] = deadline - left
+        run = executor.execute
+
+        def execute(language, code, stdin="", timeout=15, **kw):
+            limits.append(timeout)
+            _now[0] += min(seconds[code], timeout)
+            return run(language, code, stdin=stdin) if seconds[code] <= timeout else tle()
+
+        executor.execute = execute
+        try:
+            return _orig_turns(before, after, original, candidate, language, timeout, deadline)
+        finally:
+            executor.execute = run
+
+    optimization.time = types.SimpleNamespace(monotonic=lambda: _now[0] or time.monotonic())
+    optimization._time_in_turns, _now[0] = turns, 0.0
+    try:
+        return _fake_verify(_slow, _fast)[0], limits
+    finally:
+        optimization.time, optimization._time_in_turns = _real_time, _orig_turns
+
+
+for _name, _left, _seconds, _runs in (("none", 0, 1, 0), ("half a second", .5, 1, 1),
+                                      ("all but the last run", 29.5, 1, 30)):
+    _v, _limits = _with_clock(_left, {"original": _seconds, "candidate": _seconds})
+    check(f"timed in turns: time left: {_name}: not accepted, and the reason says so", _v.get("accepted") is False
+          and _v["reason"].startswith("not confirmed: the time ran out") and len(_limits) == _runs, f"-> {_v['reason']!r} {_limits}")
+_v, _limits = _with_clock(50, {"original": 3, "candidate": .02})
+check("  ...a slow original may use most of what is left", _v["accepted"] is True and min(_limits) >= 3, f"-> {_limits}")
 
 _v, _seen = _fake_verify(_slow, _fast, sizes=(1000, 2000, 1000, 2000, 1000))
 check("timed sizes: a repeated size is one size",
