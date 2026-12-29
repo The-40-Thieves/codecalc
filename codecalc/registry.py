@@ -123,7 +123,12 @@ def which(cmd: str) -> str | None:
     named pipe, and a runtime in a later folder still counts then. Not at all on
     Windows, where it looks in the current folder first whatever `path` says.
     main.rs's `on_path` applies the same rule.
+
+    A `cmd` that names its folder, as a program just compiled does, is taken as
+    it stands: it needs no search, and no extension from PATHEXT.
     """
+    if Path(cmd).name != cmd:
+        return cmd if _is_file(cmd) and os.access(cmd, os.X_OK) else None
     for directory in search_folders():
         if os.name == "nt":
             found = [str(Path(directory) / name) for name in _windows_names(cmd)]

@@ -756,6 +756,20 @@ try:
               registry.which("lua") is None, f"-> {registry.which('lua')!r}")
     finally:
         os.chdir(_saved_cwd)
+    # A program just compiled is named by its whole path: nothing to search for,
+    # and PATHEXT has no say in it.
+    _built = next(p for p in _only_here.iterdir() if p.stem == "lua")
+    _pathext = os.environ.get("PATHEXT")
+    os.environ["PATHEXT"] = ".XYZ"
+    try:
+        check("runtime path: a whole path is taken as it stands",
+              registry.which(str(_built)) == str(_built)
+              and registry.which(str(_built) + "-gone") is None)
+    finally:
+        if _pathext is None:
+            del os.environ["PATHEXT"]
+        else:
+            os.environ["PATHEXT"] = _pathext
     # A folder that this user may not look into is passed over.
     _real_stat = pathlib.Path.stat
 
