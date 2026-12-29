@@ -164,17 +164,26 @@ _NO_MEMORY_SIGNAL = re.compile(
 
 def _limited(run: dict) -> bool:
     """Was a failing run ended by a limit (time, memory, output, processor time,
-    file size) or a kill from outside? That says nothing about the program. Output
-    over the cap counts, though the program ran on: what ended it can be in the part
-    of stderr that was not kept, and the sandbox's file-size limit reads the same."""
+    file size) or a kill from outside? That says nothing about the program."""
     if _ran(run):
         return False
     text, code = (run.get("stderr") or "").replace("\r\n", "\n"), run.get("exit_code")
-    return (bool(run.get("timed_out")) or run.get("verdict") in ("TLE", "MLE", "OLE")
+    return (bool(run.get("timed_out")) or run.get("verdict") in ("TLE", "MLE")
+            or (run.get("verdict") == "OLE" and not _left_by_itself(run))
             or code in (-9, -24, -25)  # SIGKILL, SIGXCPU, SIGXFSZ
             or text.rstrip().endswith("signal: killed")  # `go run`, of the program
             or (code == 1 and _NO_MEMORY_EXIT.search(text) is not None)
             or (_aborted(run) and _NO_MEMORY_SIGNAL.search(text) is not None))
+
+
+def _left_by_itself(run: dict) -> bool:
+    """Did a run over the output cap end with an exit code of its own? The cap only
+    cuts what is kept: the program runs on. After a signal (from 128 a shell reports
+    one) the reason can be in the part of stderr that was not kept, and a stream as
+    long as the sandbox lets a file grow was stopped there."""
+    sizes = run.get("stdout_bytes"), run.get("stderr_bytes")
+    return (0 < (run.get("exit_code") or 0) < 128 and not _aborted(run)
+            and all(size is not None and size < executor.FSIZE_LIMIT_BYTES for size in sizes))
 
 
 def _aborted(run: dict) -> bool:
@@ -192,15 +201,6 @@ def _printed_all(run: dict) -> bool:
     return not _limited(run) and 0 <= (run.get("exit_code") or 0) < 0xC0000000 and not _kept_stdout(run)[1]
 
 
-def _whole_characters(run: dict) -> str:
-    """The stdout of a stopped run without a character it was stopped inside, which
-    reads as U+FFFD. One that left with an exit code of its own was not: there it is
-    text that the program wrote. From 128 a shell reports a signal."""
-    out, code = run.get("stdout", ""), run.get("exit_code")
-    left_by_itself = run.get("verdict") == "OLE" and not run.get("timed_out") and 0 < (code or 0) < 128
-    return out if left_by_itself else out.rstrip("\ufffd")
-
-
 def _stopped_after_other_text(a: dict, b: dict) -> bool:
     """Is it certain that two programs print different text, though a limit ended
     one or both? What a stopped program kept is a start of its output, or less: it
@@ -208,7 +208,8 @@ def _stopped_after_other_text(a: dict, b: dict) -> bool:
     if not (_limited(a) or _limited(b)) or any(
             run.get("phase") == "compile" or run.get("output_error") or _never_started(run) for run in (a, b)):
         return False
-    a_out, b_out = (_start_of(_whole_characters(run)) if _limited(run) and not _kept_stdout(run)[1]
+    # stopped inside a character, which then reads as U+FFFD
+    a_out, b_out = (_start_of(run.get("stdout", "").rstrip("\ufffd")) if _limited(run) and not _kept_stdout(run)[1]
                     else _kept_stdout(run)[0] for run in (a, b))
     if _printed_all(a):
         return not _may_begin(b_out, a_out)

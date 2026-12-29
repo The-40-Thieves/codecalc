@@ -3724,6 +3724,13 @@ check("  ...nor where both fail", classify_case(rte(stdout="1", **_long_err), rt
 check("  ...a stdout that was cut stays undecided under a mask",
       _pair_on(False, ok("1\n…[truncated]", output_truncated=True), ok("2"), mask=["zzz"])[1]["outcome"] == "inconclusive")
 
+
+def _flooded(stdout, **kw):
+    """A failed run whose stderr was over the cap, with the sizes both executors report."""
+    return rte(**{"stdout": stdout, "verdict": "OLE", "stdout_bytes": len(stdout.encode()),
+                  "stderr_bytes": 70000, **_long_err, **kw})
+
+
 for _name, _a, _b, _want in (
         ("the source failed by itself after x, the port was stopped after xyz", rte(stdout="x"), tle(stdout="xyz"), "mismatch"),
         ("the port failed by itself after x, the source was stopped after xyz", tle(stdout="xyz"), rte(stdout="x"), "mismatch"),
@@ -3733,21 +3740,24 @@ for _name, _a, _b, _want in (
         ("the same after x and a space", rte(stdout="x ", verdict="MLE", exit_code=-9, **_long_err), rte(stdout="xy"), "mismatch"),
         ("the same after x and a space, which can end the line", rte(stdout="x ", verdict="MLE", exit_code=-9, **_long_err), rte(stdout="x\ny"), "inconclusive"),
         ("the same with other text", rte(stdout="a", verdict="MLE", exit_code=-9), rte(stdout="xyz", **_long_err), "mismatch"),
-        ("the source failed by itself after x and U+FFFD, with a cut stderr that made the verdict OLE",
-         rte(stdout="x\ufffd", verdict="OLE", **_long_err), rte(stdout="xy"), "mismatch"),
-        ("the same source beside a port that was stopped after xyz",
-         rte(stdout="x\ufffd", verdict="OLE", **_long_err), tle(stdout="xyz"), "mismatch"),
-        ("a cut stderr can hide that memory ended the source",
-         rte(stdout="x", verdict="OLE", exit_code=-6, **_long_err), ok("x"), "inconclusive"),
-        ("...or that the file-size limit did", rte(stdout="x", verdict="OLE", **_long_err), ok("x"), "inconclusive"),
-        ("an abort with a cut stderr can lose the rest of stdout",
-         rte(stdout="x", verdict="OLE", exit_code=-6, **_long_err), rte(stdout="xy"), "inconclusive"),
-        ("...and can stop inside a character",
-         rte(stdout="x\ufffd", verdict="OLE", exit_code=-6, **_long_err), rte(stdout="xy"), "inconclusive"),
-        ("...also when a shell reports the abort",
-         rte(stdout="x\ufffd", verdict="OLE", exit_code=134, **_long_err), rte(stdout="xy"), "inconclusive"),
-        ("a crash with a cut stderr after x and a space",
-         tle(stdout="xy"), rte(stdout="x ", verdict="OLE", exit_code=-11, **_long_err), "mismatch"),
+        ("the source left with its own exit code after x and U+FFFD and a flood of stderr",
+         _flooded("x\ufffd"), rte(stdout="xy"), "mismatch"),
+        ("...the same beside a port that was stopped after xyz", _flooded("x\ufffd"), tle(stdout="xyz"), "mismatch"),
+        ("...a port that prints more", _flooded("x", exit_code=2), rte(stdout="xy", exit_code=2), "mismatch"),
+        ("...a source that prints more", rte(stdout="xy", exit_code=2), _flooded("x", exit_code=2), "mismatch"),
+        ("...a port that prints the same and succeeds", _flooded("x"), ok("x"), "mismatch"),
+        ("...a port that prints the same and fails", _flooded("x"), rte(stdout="x"), "inconclusive"),
+        ("the file-size limit ended the source",
+         _flooded("x", stderr_bytes=executor.FSIZE_LIMIT_BYTES), ok("x"), "inconclusive"),
+        ("...or can have, where the size is not known", _flooded("x", stderr_bytes=None), ok("x"), "inconclusive"),
+        ("the source aborted after a flood of stderr, which can hide the reason",
+         _flooded("x", exit_code=-6), ok("x"), "inconclusive"),
+        ("...and can have lost the rest of stdout", _flooded("x", exit_code=-6), rte(stdout="xy"), "inconclusive"),
+        ("...or stopped inside a character", _flooded("x\ufffd", exit_code=-6), rte(stdout="xy"), "inconclusive"),
+        ("...as a shell reports it", _flooded("x\ufffd", exit_code=134), rte(stdout="xy"), "inconclusive"),
+        ("...as Windows reports it",
+         _flooded("x\ufffd", exit_code=3, platform="windows"), rte(stdout="xy"), "inconclusive"),
+        ("a crash after x and a space, and a flood of stderr", tle(stdout="xy"), _flooded("x ", exit_code=-11), "mismatch"),
         ("a source stopped inside a character", tle(stdout="x\ufffd"), rte(stdout="xy"), "inconclusive"),
         ("the source was killed by a signal after x, which can lose the rest", rte(stdout="x", exit_code=-11), tle(stdout="xyz"), "inconclusive")):
     check(f"limit: {_name}: {_want}", classify_case(_a, _b)[0] == _want, f"-> {classify_case(_a, _b)}")
