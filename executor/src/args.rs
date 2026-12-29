@@ -4,6 +4,8 @@
 //! cargo-fuzz target `executor/fuzz/fuzz_targets/parse_args.rs` can reach it here.
 //! It reads no file, environment or clock.
 
+use std::ffi::OsString;
+
 /// Per-call resource limits (defaults applied by the caller).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -37,6 +39,13 @@ pub struct Args {
     pub limits: Limits,
 }
 
+/// The arguments as text, or the error to answer with if one is not valid Unicode.
+pub fn unicode_args(args: impl Iterator<Item = OsString>) -> Result<Vec<String>, String> {
+    args.map(OsString::into_string)
+        .collect::<Result<_, _>>()
+        .map_err(|bad| format!("argument {bad:?} is not valid Unicode"))
+}
+
 /// Parse the arguments after the program name.
 ///
 /// There is no error case, on purpose. An unknown argument is skipped, a flag
@@ -53,7 +62,15 @@ pub struct Args {
 /// invocation. It stays on the parent side: pre_exec must be async-signal-safe
 /// and cannot walk /proc.
 pub fn parse_args(args: &[String]) -> Args {
+    parse_with_others(args).0
+}
+
+/// `parse_args`, and with it the arguments that are neither a flag for a run nor
+/// the value of one. `--probe` and its like are asked for only there: the same
+/// text after `--stdin` is that program's input.
+pub fn parse_with_others(args: &[String]) -> (Args, Vec<&str>) {
     let mut out = Args::default();
+    let mut others = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -109,11 +126,11 @@ pub fn parse_args(args: &[String]) -> Args {
             "--no-net" => {
                 out.limits.no_net = true;
             }
-            _ => {}
+            other => others.push(other),
         }
         i += 1;
     }
-    out
+    (out, others)
 }
 
 #[cfg(test)]
@@ -161,6 +178,14 @@ mod tests {
         for flag in ["--timeout", "--workdir", "--stdin-file", "--lang", "--nope"] {
             assert_eq!(parse(&[flag]), none, "{flag}");
         }
+    }
+
+    #[test]
+    fn a_flags_value_is_not_among_the_others() {
+        let line = ["--stdin", "--probe", "--no-net", "--languages", "--lang"].map(String::from);
+        let (args, others) = parse_with_others(&line);
+        assert_eq!(args.stdin_data, "--probe");
+        assert_eq!(others, ["--languages"]);
     }
 
     #[test]
