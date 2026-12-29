@@ -55,6 +55,7 @@ SCRIPTS = [
     "test_error_codes.py",
     "test_security.py",
     "test_magnitude_boundaries.py",
+    "test_algebra_names.py",
 ]
 
 
