@@ -32,6 +32,7 @@ import json
 import os
 import pathlib
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -169,6 +170,10 @@ def main() -> int:
         if args.machine and ran["machine"] != args.machine:
             raise SystemExit(f"::error::expected a native {args.machine} interpreter")
         print(f"codecalc: {ran['version']} {ran['tags']}, {ran['backend']} backend, from {ran['package']}")
+        # The path source bypasses the bundle's own pin, so check it here.
+        pinned = re.search(r'"codecalc\[full\]==([^"]+)"', (bundle / "pyproject.toml").read_text(encoding="utf-8"))
+        if not pinned or pinned[1] != ran["version"]:
+            raise SystemExit(f"::error::the bundle pins {pinned and pinned[1]}, codecalc {ran['version']} ran")
         if wheel:
             check_is_wheel(wheel, pathlib.Path(ran["package"]))
 
