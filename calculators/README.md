@@ -125,6 +125,7 @@ Sizes are limited too:
   names reach that.
 - A request is at most 16 MiB. `call` and `call_json` refuse a longer one before
   reading it, and in the browser build `request` returns 0.
-- A request just under 16 MiB can use well over 1 GB of memory in the native
-  build. Give a process that takes requests from strangers a memory limit, or
-  refuse long requests before passing them on. Lowering this is a follow-up.
+- One request uses at most 384 MiB of memory on top of its own text, the answer
+  included. A list takes far less, about 25 MiB, because numbers past the limit
+  are counted and not stored. `tests/memory.rs` measures both. Give a server
+  that answers several requests at once that much for each.

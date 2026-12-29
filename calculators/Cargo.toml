@@ -29,8 +29,11 @@ num-traits = { version = "0.2.19", default-features = false }
 # the last digit of the same call. pxfm is pure Rust and gives one answer on both.
 pxfm = { version = "0.2.4", features = ["erf", "gamma"] }
 # `arbitrary_precision` keeps an integer argument such as 2**80 as digits
-# instead of rounding it to a double on the way in.
-serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
+# instead of rounding it to a double on the way in. `raw_value` reads a request
+# without building a tree of it, which could take over 1 GB.
+serde_json = { version = "1.0.157", features = ["arbitrary_precision", "raw_value"] }
+# The traits serde_json reads through. It depends on them already.
+serde_core = { version = "1.0.230", default-features = false }
 
 # The browser downloads this, so size is what the release profile optimizes,
 # with the same settings as executor/Cargo.toml bar one: overflow checks stay ON.
