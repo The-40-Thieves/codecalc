@@ -1284,6 +1284,12 @@ finally:
 # process DID stop, just not via `exit()`), and — the parity that actually
 # matters — both backends report the IDENTICAL value for the identical
 # crash on the identical OS.
+#
+# `_COMPILE_TIMEOUT`, for the same reason as above. On the default 10s budget
+# this reported TLE on hosted Windows 4 times in the runs of 2026-10-19 to
+# 2026-12-28. Each time `phase` was "compile" and `compile_ms` about 10100:
+# this is the first program of the job that gcc also has to LINK, and the
+# program that crashes was never started. Its own run takes about 70 ms.
 if shutil.which("gcc") or shutil.which("cc"):
     _segv_c = "int main() { int *p = 0; *p = 1; return 0; }"
     _segv_by_backend: dict[str, int | None] = {}
@@ -1292,11 +1298,14 @@ if shutil.which("gcc") or shutil.which("cc"):
         if _force_fallback:
             executor._rust = None
         try:
-            _segv = server.execute_code("c", _segv_c)
+            _segv = server.execute_code("c", _segv_c, timeout=_COMPILE_TIMEOUT)
         finally:
             executor._rust = _saved_rust
-        check(f"{_backend_name}: a segfaulting program is verdict RTE",
-              _segv.get("verdict") == "RTE", f"-> {_segv.get('verdict')!r}")
+        check(f"{_backend_name}: a segfaulting program is verdict RTE in phase run",
+              _segv.get("verdict") == "RTE" and _segv.get("phase") == "run",
+              f"-> verdict={_segv.get('verdict')!r} phase={_segv.get('phase')!r} "
+              f"backend={_segv.get('backend')!r} compile_ms={_segv.get('compile_ms')} "
+              f"duration_ms={_segv.get('duration_ms')}")
         check(f"{_backend_name}: ...with a real exit_code, not null "
               f"(the process stopped, just not via exit())",
               _segv.get("exit_code") is not None, f"-> {_segv.get('exit_code')!r}")
@@ -1345,9 +1354,10 @@ else:
 # `executor/src/main.rs`'s `StepResult`.
 if shutil.which("gcc") or shutil.which("cc"):
     _sigint_c = "#include <signal.h>\nint main() { raise(SIGINT); return 0; }\n"
-    _r = server.execute_code("c", _sigint_c)
+    _r = server.execute_code("c", _sigint_c, timeout=_COMPILE_TIMEOUT)
     check("rust: a SIGINT-killed C program is verdict RTE",
-          _r.get("verdict") == "RTE", f"-> {_r.get('verdict')!r}")
+          _r.get("verdict") == "RTE",
+          f"-> {_r.get('verdict')!r} phase={_r.get('phase')!r} compile_ms={_r.get('compile_ms')}")
     check("rust: ...with a real exit_code, not null",
           _r.get("exit_code") is not None, f"-> {_r.get('exit_code')!r}")
     if not IS_WINDOWS:
