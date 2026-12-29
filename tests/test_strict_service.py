@@ -21,6 +21,8 @@ Two planes:
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import socket
 import subprocess
@@ -31,12 +33,20 @@ import urllib.error
 import urllib.request
 import uuid
 from http import HTTPStatus
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from codecalc import providers, strict_service
+from _helpers import run_state_dir
+
+from codecalc import execution_service, providers, run_supervisor, strict_service
 from codecalc.strict_runtime import (
     ENFORCEMENT_CONTROLS,
     ISOLATION_PROFILE,
+    OWNER_LABEL,
+    OWNER_VALUE,
+    RUN_ID_LABEL,
+    DockerGVisorRuntime,
+    GVisorConfig,
     published_strict_image,
 )
 from codecalc.strict_service import (
@@ -280,6 +290,247 @@ def test_cleanup_is_idempotent() -> None:
               runtime.calls.count(("cleanup", "run-abc")) == 2)
     finally:
         server.shutdown()
+
+
+class FakeDocker:
+    """The docker CLI as the runtime uses it, with Docker's own words."""
+
+    def __init__(self) -> None:
+        #: run id -> created | running | exited | dead | foreign
+        self.containers: dict[str, str] = {}
+        self.down = False
+        self.stuck = False  # `rm` fails
+        self.hangs: str | None = None  # this command never answers
+        self.ran: list[str] = []
+
+    def __call__(self, argv, **_kwargs):
+        def done(code: int = 0, out: str = "", err: str = ""):
+            return subprocess.CompletedProcess(argv, code, out, err)
+
+        command, name = argv[1], argv[-1]
+        run_id = name.removeprefix("codecalc-")
+        state = self.containers.get(run_id)
+        if command == self.hangs:
+            raise subprocess.TimeoutExpired(argv, 10)
+        if self.down:
+            return done(1, err="Cannot connect to the Docker daemon. Is the docker daemon running?")
+        if command == "info":
+            return done(out=json.dumps({"Runtimes": {"runsc": {}}, "CgroupVersion": "2"}))
+        if command == "run":
+            run_id = argv[argv.index("--name") + 1].removeprefix("codecalc-")
+            self.ran.append(run_id)
+            self.containers[run_id] = "exited"
+            return done(out='{"ok": true, "verdict": "OK", "stdout": "", "unenforced": []}')
+        if command == "inspect":
+            if state is None:
+                return done(1, err=f"error: no such object: {name}")
+            if "{{.State.Status}}" in argv:
+                return done(out=f"{state}\n")
+            owner = "someone-else" if state == "foreign" else OWNER_VALUE
+            return done(out=json.dumps({OWNER_LABEL: owner, RUN_ID_LABEL: run_id}))
+        if command == "kill":
+            if state in ("created", "exited", "dead"):
+                return done(1, err="Error response from daemon: cannot kill container: "
+                                   f"{name}: container 0af3 is not running")
+            self.containers[run_id] = "exited"
+            return done()
+        if command == "rm":
+            if self.stuck:
+                return done(1, err="Error response from daemon: container "
+                                   f"{name}: driver failed to remove root filesystem")
+            del self.containers[run_id]
+            return done()
+        raise AssertionError(f"unexpected docker command: {argv}")
+
+
+def docker_runtime(docker: FakeDocker) -> DockerGVisorRuntime:
+    return DockerGVisorRuntime(
+        GVisorConfig(image="codecalc-exec@sha256:" + "a" * 64), runner=docker)
+
+
+def test_a_cancel_before_the_run_arrives_is_not_reported_as_done() -> None:
+    """During the health handshake the service has not heard of the run. Its
+    "no such run" was reported as cancelled, and then the code ran."""
+    from codecalc import server as mcp_server
+    docker = FakeDocker()
+    http, url = serve(docker_runtime(docker))
+    remote = client(url)
+    in_handshake, go_on = threading.Event(), threading.Event()
+    real = remote._transport
+
+    def transport(method, path, *rest):
+        answer = real(method, path, *rest)
+        if path == "/v1/health":
+            in_handshake.set()
+            go_on.wait(30)
+        return answer
+
+    remote._transport = transport
+    registry = providers.ProviderRegistry(default_provider_id=remote.provider_id)
+    registry.register(remote)
+    saved = mcp_server._run_supervisor
+    try:
+        with run_state_dir("codecalc-early-") as root:
+            supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
+            mcp_server._run_supervisor = supervisor
+            handle = supervisor.start(providers.ComputationSpec("python3", "print(1)"),
+                                      provider_id=remote.provider_id)
+            in_handshake.wait(30)
+            answer = mcp_server.run_cancel(handle.run_id)
+            go_on.set()
+            result = supervisor.wait(handle.run_id, timeout=30)
+        check("the code ran, as nothing could stop it",
+              docker.ran == [handle.run_id] and result.get("ok") is True, str(result))
+        check("so the cancel is reported as failed",
+              answer.get("ok") is False and "cancelled" not in answer
+              and answer.get("provider_error") == "provider_cancel_failed", str(answer))
+    finally:
+        go_on.set()
+        mcp_server._run_supervisor = saved
+        http.shutdown()
+        http.server_close()
+
+
+def test_a_failed_removal_is_reported() -> None:
+    docker = FakeDocker()
+    server, url = serve(docker_runtime(docker))
+
+    def delete() -> int:
+        return raw_status(url, "/v1/runs/r1", method="DELETE", token=TOKEN)
+
+    try:
+        docker.containers = {"r1": "exited"}
+        docker.stuck = True
+        check("a container Docker will not remove is not reported cleaned",
+              delete() == HTTPStatus.CONFLICT)
+        docker.stuck, docker.down = False, True
+        check("nor is one behind a Docker daemon that does not answer",
+              delete() == HTTPStatus.CONFLICT)
+        docker.down = False
+        check("a later DELETE removes it",
+              delete() == HTTPStatus.OK and docker.containers == {})
+        check("and one after that is still fine", delete() == HTTPStatus.OK)
+
+        docker.stuck = True
+        result = client(url).execute_managed(
+            "r2", providers.ComputationSpec("python3", "print(1)"))
+        check("a run whose container stays keeps its result, and says so",
+              result.get("ok") is True and bool(result.get("cleanup_error")), str(result))
+        docker.stuck = False
+        for n, command in enumerate(("rm", "inspect")):
+            docker.hangs = command
+            result = client(url).execute_managed(
+                f"h{n}", providers.ComputationSpec("python3", "print(1)"))
+            check(f"so does one whose `docker {command}` hangs",
+                  result.get("ok") is True and bool(result.get("cleanup_error")), str(result))
+            code = raw_status(url, f"/v1/runs/h{n}", method="DELETE", token=TOKEN)
+            check(f"a DELETE whose `docker {command}` hangs is a conflict",
+                  code == HTTPStatus.CONFLICT, str(code))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_later_removal_clears_the_cleanup_error() -> None:
+    """The service could not remove the container, the DELETE after it could:
+    `cleaned: true` came with the old error."""
+    from codecalc import server as mcp_server
+    docker = FakeDocker()
+    http, url = serve(docker_runtime(docker))
+    remote = client(url)
+    real = remote._transport
+    works_again = True
+
+    def transport(method, path, *rest):
+        docker.stuck = method != "DELETE" or not works_again
+        return real(method, path, *rest)
+
+    remote._transport = transport
+    registry = providers.ProviderRegistry(default_provider_id=remote.provider_id)
+    registry.register(remote)
+    spec = providers.ComputationSpec("python3", "print(1)")
+    saved = mcp_server._run_supervisor
+    try:
+        with run_state_dir("codecalc-cleared-") as root:
+            supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
+            mcp_server._run_supervisor = supervisor
+            works_again = False
+            handle = supervisor.start(spec, provider_id=remote.provider_id)
+            supervisor.wait(handle.run_id, timeout=30)
+            answer = mcp_server.run_inspect(handle.run_id)
+            check("run_inspect: a container that stays is reported",
+                  answer.get("cleaned") is False and bool(answer.get("cleanup_error")),
+                  str(answer))
+            works_again = True
+            for label in ("once it is removed", "at the next look"):
+                answer = mcp_server.run_inspect(handle.run_id)
+                check(f"run_inspect: no error {label}",
+                      answer.get("ok") is True and answer.get("cleaned") is True
+                      and "cleanup_error" not in answer, str(answer))
+            result = execution_service.ExecutionService(
+                registry, supervisor=supervisor).execute(spec)
+            check("execute_code: no error once it is removed",
+                  result.get("ok") is True and "cleanup_error" not in result, str(result))
+    finally:
+        mcp_server._run_supervisor = saved
+        http.shutdown()
+        http.server_close()
+
+
+def test_a_run_that_is_gone_is_recovered() -> None:
+    """Recovery cancels, then cleans up. A run that had already finished made
+    cancel answer 409 for ever, so its record never left "running"."""
+    docker = FakeDocker()
+    server, url = serve(docker_runtime(docker))
+
+    def recover(container: str | None, *, down: bool = False,
+                base_url: str = url, named: bool = True) -> tuple[str, str | None]:
+        docker.down = down
+        docker.containers = {} if container is None else {"r1": container}
+        remote = client(base_url)
+        registry = providers.ProviderRegistry(default_provider_id=remote.provider_id)
+        registry.register(remote)
+        with run_state_dir("codecalc-gone-") as root:
+            path = Path(root) / "r1.json"
+            path.write_text(json.dumps({
+                "run_id": "r1", "provider_id": remote.provider_id, "state": "running",
+                **({"provider_service": remote.service_identity} if named else {}),
+            }), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                run_supervisor.RunSupervisor(registry, state_dir=Path(root)).recover_orphans()
+            return (json.loads(path.read_text(encoding="utf-8"))["state"],
+                    docker.containers.get("r1"))
+
+    try:
+        for label, container in (("that finished and was removed", None),
+                                 ("that finished, container still there", "exited"),
+                                 ("whose container is dead", "dead"),
+                                 ("still running", "running")):
+            got = recover(container)
+            check(f"a remote run {label} is recovered", got == ("recovered", None), str(got))
+        got = recover("created")
+        check("a container about to start is not taken for a finished run",
+              got == ("running", "created"), str(got))
+        got = recover("running", named=False)
+        check("a record that names no service is recovered where its run is found",
+              got == ("recovered", None), str(got))
+        got = recover(None, named=False)
+        check("and left where it is not, as another service may have it",
+              got[0] == "running", str(got))
+        got = recover("foreign")
+        check("a foreign container is not taken for a finished run",
+              got == ("running", "foreign"), str(got))
+        got = recover("running", down=True)
+        check("nor is a Docker daemon that does not answer",
+              got == ("running", "running"), str(got))
+        got = recover(None, base_url=url + "/elsewhere")
+        check("nor is a 404 from a wrong address", got[0] == "running", str(got))
+        server.service._runs["r1"] = {"run_id": "r1", "status": "running"}
+        got = recover(None)
+        check("nor is a run the service is still starting", got[0] == "running", str(got))
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_bearer_auth_is_required() -> None:
@@ -761,6 +1012,10 @@ def test_real_runsc_end_to_end() -> None:
 if __name__ == "__main__":
     test_full_client_flow_against_inprocess_service()
     test_cleanup_is_idempotent()
+    test_a_run_that_is_gone_is_recovered()
+    test_a_cancel_before_the_run_arrives_is_not_reported_as_done()
+    test_a_failed_removal_is_reported()
+    test_a_later_removal_clears_the_cleanup_error()
     test_bearer_auth_is_required()
     test_broken_health_makes_client_refuse_before_payload()
     test_oversized_content_length_rejected_before_read_and_before_auth()

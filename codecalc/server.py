@@ -2164,6 +2164,10 @@ def run_inspect(run_id: Annotated[str, Field(description="Id of a background run
         # over a resource-release problem that has nothing to do with the
         # result being reported.
         result = {**result, "cleanup_error": str(exc)}
+    else:
+        # The strict service may have reported one with the result. It is
+        # settled now.
+        result.pop("cleanup_error", None)
     # A run submitted with dependencies carries them on `result` already —
     # `run_supervisor._collect()` attached them the same way it attaches
     # everything else the run's own callable returned (or, on a failed

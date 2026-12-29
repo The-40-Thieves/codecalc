@@ -8,12 +8,15 @@ one it does not implement fails explicitly.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sys
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Protocol, runtime_checkable
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from . import __version__, contract, errors, executor, spec_identity
@@ -376,9 +379,15 @@ class ProviderInterfaceMismatch(ValueError):
 class ProviderOperationFailure(RuntimeError):
     """A provider lifecycle operation failed after secrets were removed."""
 
-    def __init__(self, provider_id: str, operation: str) -> None:
+    def __init__(self, provider_id: str, operation: str, *,
+                 unreachable: bool = False, no_such_run: bool = False) -> None:
         self.provider_id = provider_id
         self.operation = operation
+        #: Nothing answered, so its other runs would fail the same way.
+        self.unreachable = unreachable
+        #: The service answered that it has no such run. While the run's owner
+        #: lives that can mean "not yet"; only recovery may take it as "gone".
+        self.no_such_run = no_such_run
         self.code = f"provider_{operation}_failed"
         super().__init__(f"provider {provider_id!r} {operation} failed")
 
@@ -493,6 +502,9 @@ class ProviderDescriptor:
 class LocalExecutionProvider:
     """Adapter for CodeCalc's existing native-or-fallback local executor."""
 
+    #: Written into a run's record, so that only the same kind of provider
+    #: recovers it: two kinds can answer to one id.
+    provider_kind = "local"
     provider_id = "local"
 
     def describe(self) -> dict:
@@ -598,6 +610,7 @@ class LocalExecutionProvider:
 class PistonExecutionProvider:
     """Adapter for a self-hosted Piston v2 HTTP API."""
 
+    provider_kind = "piston"
     provider_id = "piston"
 
     def __init__(self, *, base_url: str, transport: ProviderTransport | None = None,
@@ -819,6 +832,8 @@ def strict_host_platform() -> str:
 class NativeStrictExecutionProvider(LocalExecutionProvider):
     """Host strict provider that refuses work until its backend is verified."""
 
+    provider_kind = "native-strict"
+
     def __init__(self, platform_name: str) -> None:
         self.platform_name = platform_name
         self.provider_id = f"{platform_name}-strict"
@@ -877,8 +892,35 @@ class NativeStrictExecutionProvider(LocalExecutionProvider):
         return self.execute(spec)
 
 
+def _unanswered(failure: Exception) -> bool:
+    """Whether the request got no answer from the service itself: no connection,
+    no reply in time, or a gateway saying there is nothing behind it."""
+    if isinstance(failure, HTTPError):
+        return failure.code in (502, 503, 504)
+    return isinstance(failure, OSError)
+
+
+def _says_no_such_run(failure: Exception) -> bool:
+    """Whether the strict service answered that it has no such run. The status
+    alone will not do: a wrong base URL answers 404 too."""
+    if not isinstance(failure, HTTPError) or failure.code != 404:
+        return False
+    try:
+        return json.loads(failure.read()).get("reason") == "no_such_run"
+    except Exception:  # cut off, not JSON, nested too deeply: it does not say so
+        return False
+
+
 class RemoteStrictExecutionProvider:
-    """Authenticated client for the Linux strict execution service."""
+    """Authenticated client for the Linux strict execution service.
+
+    `service_identity` tells services apart in run records. It is an unsalted
+    SHA-256 of the scheme, host and port, and of the path if the URL has one
+    beyond "/". Whoever reads a record can test guesses against it, so a secret
+    does not belong in the path: it goes in Authorization, which is no part of it.
+    """
+
+    provider_kind = "remote-strict"
 
     def __init__(self, *, client_platform: str, base_url: str,
                  authorization: str | None = None,
@@ -892,6 +934,11 @@ class RemoteStrictExecutionProvider:
             raise ValueError("remote strict provider credentials belong in Authorization")
         if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
             raise ValueError("remote strict provider requires HTTPS (HTTP is loopback-only)")
+        host = parsed.netloc.lower().removesuffix(
+            ":443" if parsed.scheme == "https" else ":80")
+        #: Which service this is, for run records (see the class docstring).
+        self.service_identity = hashlib.sha256(
+            f"{parsed.scheme}://{host}{parsed.path}".encode()).hexdigest()
         self._transport = transport or PistonHTTPTransport(self.base_url)
         self._headers = ({"Authorization": authorization} if authorization else {})
         self._authenticated = bool(authorization)
@@ -1058,23 +1105,26 @@ class RemoteStrictExecutionProvider:
 
     def cancel(self, run_id: str) -> None:
         if not self._authenticated:
-            raise ProviderOperationFailure(self.provider_id, "cancel")
+            raise ProviderOperationFailure(self.provider_id, "cancel", unreachable=True)
         try:
             self._transport(
                 "POST", f"/v1/runs/{run_id}/cancel", dict(self._headers), {}, 10
             )
-        except Exception:
-            raise ProviderOperationFailure(self.provider_id, "cancel") from None
+        except Exception as exc:
+            raise ProviderOperationFailure(
+                self.provider_id, "cancel", unreachable=_unanswered(exc),
+                no_such_run=_says_no_such_run(exc)) from None
 
     def cleanup(self, run_id: str) -> None:
         if not self._authenticated:
-            raise ProviderOperationFailure(self.provider_id, "cleanup")
+            raise ProviderOperationFailure(self.provider_id, "cleanup", unreachable=True)
         try:
             self._transport(
                 "DELETE", f"/v1/runs/{run_id}", dict(self._headers), None, 10
             )
-        except Exception:
-            raise ProviderOperationFailure(self.provider_id, "cleanup") from None
+        except Exception as exc:
+            raise ProviderOperationFailure(
+                self.provider_id, "cleanup", unreachable=_unanswered(exc)) from None
 
     def collect_artifacts(self, run_id: str) -> list[dict]:
         del run_id

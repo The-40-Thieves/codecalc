@@ -239,6 +239,23 @@ and all of `application_kernel`, `cgroup_v2`, `namespaces`, `seccomp`,
 successful execution must repeat those controls in its receipt. Managed run
 IDs are used in execute, inspect, cancel, and cleanup paths.
 
+Cancelling a run the service has no container for answers `404` with
+`reason: "no_such_run"`. While codecalc is still sending the run, that can mean
+that it has not arrived yet, so `run_cancel` reports a failed cancel. Only
+recovery, whose run lost its codecalc, takes it as finished and goes on to clean
+up. A container that has already stopped is cancelled with `200`; one that is
+created but not started is not. Any other refusal is a `409`, which proves
+nothing about the run and is tried again later. Deleting a run answers `409`
+when its container could not be removed, or Docker did not answer in time.
+
+A run record holds a digest of the service's scheme, host and port, and of the
+path if the URL has one, but not of the credential. Do not put a secret in the
+path: the digest is not salted. Only the service with that address recovers the
+run. A record from before this is recovered where a service still has its
+container, and left otherwise. Each start names the records it leaves for these
+reasons; such a file can be deleted once nothing of the run is running at its
+service any more.
+
 The Linux service profile uses a digest-pinned executor image under Docker's
 explicitly registered gVisor `runsc` runtime. It supports Linux x86_64 and
 ARM64; gVisor's default `systrap` platform avoids requiring KVM. Landlock may

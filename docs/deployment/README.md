@@ -404,7 +404,8 @@ prove clean.
 
 You do not need to run this by hand in the ordinary case — restarting the
 service is enough. If you want to check it worked, `serve-strict`'s stderr
-names how many containers it recovered on startup.
+names how many containers it recovered on startup, and each one that Docker
+could not remove. Those do not keep the service from starting.
 
 ### 5.3 Fail-closed behavior, by cause
 

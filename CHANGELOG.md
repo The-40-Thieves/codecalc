@@ -161,6 +161,10 @@ behind it.
 
 - **A leftover run whose remote provider cannot be reached no longer stops codecalc from starting (`codecalc/run_supervisor.py`, `codecalc/server.py`, THE-2165):** the run stays active and is tried again at a later start, and the other leftover runs are still recovered. Startup waits at most 5 seconds for recovery, then serves while it finishes.
 
+- **A strict run is recovered only by the service that ran it (`codecalc/run_supervisor.py`, THE-2213):** run records name the kind of provider and an unsalted digest of the service's address (scheme, host, port and any path, not the credential). With `CODECALC_STRICT_URL` unset or pointing elsewhere, the record stays until that address is configured again, and each start prints its file name and when it can be deleted.
+- **The strict service no longer reports a container as removed when Docker could not remove it or did not answer (`codecalc/strict_runtime.py`, `codecalc/server.py`, `codecalc/execution_service.py`, THE-2213):** `DELETE` answers `409`, and a run that finished keeps its result with a `cleanup_error`, which goes away once a later removal succeeds. At its start the service names the leftover containers it could not remove, and starts anyway.
+- **Leftover temporary files in the run state folder are deleted at startup, and one unreachable provider no longer costs a timeout per record (`codecalc/run_supervisor.py`, THE-2213).**
+
 - **A run's result is still returned when its journal record cannot be updated (`codecalc/run_supervisor.py`):** the update is tried again later.
 - **A run's dependency folder that could not be deleted is no longer recorded as cleaned (`codecalc/run_supervisor.py`):** its record is kept, and the next server start tries again.
 

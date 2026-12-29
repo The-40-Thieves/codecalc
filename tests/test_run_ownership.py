@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import types
+import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -222,6 +223,7 @@ class FailingProvider(providers.LocalExecutionProvider):
 
     def __init__(self) -> None:
         self.failures: dict[str, Exception] = {}
+        self.asked: list[str] = []
 
     def _maybe_fail(self, operation: str) -> None:
         if operation in self.failures:
@@ -236,6 +238,7 @@ class FailingProvider(providers.LocalExecutionProvider):
         return result
 
     def cancel(self, run_id: str) -> None:
+        self.asked.append(run_id)
         self._maybe_fail("cancel")
 
     def cleanup(self, run_id: str) -> None:
@@ -419,11 +422,72 @@ def test_a_provider_that_fails_does_not_stop_recovery() -> None:
     with _tmp() as root:
         path = Path(root) / "a_bare.json"
         path.write_text('{"state": "running"}', encoding="utf-8")
-        up = _put(root, "b_up")
+        _put(root, "b_up")
         with contextlib.redirect_stderr(io.StringIO()):
             recovered = _supervisor(root).recover_orphans()
         check("a record naming no provider is left, and the next one recovered",
               recovered == ["b_up"] and _state(path) == "running", recovered)
+
+
+def test_an_unreachable_provider_is_asked_once_a_sweep() -> None:
+    """Each call to a silent remote takes 10 s. One after another they kept a
+    short session from ever reaching the records that came later."""
+    for label, unreachable, expected in (("cannot be reached", True, ["a1"]),
+                                         ("refuses a run", False, ["a1", "a2", "c_old"])):
+        with _tmp() as root:
+            broken = FailingProvider()
+            broken.failures["cancel"] = providers.ProviderOperationFailure(
+                "broken", "cancel", unreachable=unreachable)
+            registry = providers.ProviderRegistry(default_provider_id="fake")
+            registry.register(FakeProvider())
+            registry.register(broken)
+            lock = _dead_owner(root, "dead")
+            for name in ("a1", "a2"):
+                _put(root, name, owner="dead", provider_id="broken")
+            workdir = Path(root) / "codecalc-deps-a2"
+            workdir.mkdir()
+            _put(root, "a2", owner="dead", provider_id="broken", workdir=str(workdir),
+                 workdir_identity=executor._dir_identity(str(workdir)))
+            up = _put(root, "b_up", owner="dead")
+            _put(root, "c_old", provider_id="broken")  # ownerless: swept after the owners
+            supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
+            with contextlib.redirect_stderr(io.StringIO()):
+                supervisor.recover_orphans()
+                asked = list(broken.asked)
+                broken.asked.clear()
+                supervisor.recover_orphans()
+            check(f"a provider that {label}: asked about {expected}",
+                  asked == expected, asked)
+            check(f"a provider that {label}: and again at the next sweep",
+                  broken.asked == expected, broken.asked)
+            check(f"a provider that {label}: other providers' runs still come up",
+                  _state(up) == "recovered" and lock.exists() and not workdir.exists())
+
+    def refused(code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError("http://x", code, "no", {}, io.BytesIO(b"{}"))
+
+    for label, failure, unreachable in (
+        ("a refused connection", urllib.error.URLError("refused"), True),
+        ("a timeout", TimeoutError(), True),
+        ("a gateway with nothing behind it", refused(503), True),
+        ("a 409", refused(409), False),
+        ("a reply that is not JSON", ValueError("no"), False),
+        ("no credential", None, True),
+    ):
+        def transport(*_args, failure=failure):
+            raise failure
+
+        remote = providers.RemoteStrictExecutionProvider(
+            client_platform="linux", base_url="http://127.0.0.1:1",
+            authorization="Bearer x" if failure else None, transport=transport)
+        for operation in (remote.cancel, remote.cleanup):
+            try:
+                operation("r1")
+                got = None
+            except providers.ProviderOperationFailure as exc:
+                got = exc.unreachable
+            check(f"{operation.__name__}, {label}: unreachable is {unreachable}",
+                  got is unreachable, got)
 
 
 def test_an_unreachable_remote_does_not_stop_the_server() -> None:
@@ -432,11 +496,14 @@ def test_an_unreachable_remote_does_not_stop_the_server() -> None:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         closed = probe.getsockname()[1]
-    for label, authorization in (("unreachable", "Bearer test"), ("no credential", "")):
+    address = f"http://127.0.0.1:{closed}"
+    for label, url, authorization in (("unreachable", address, "Bearer test"),
+                                      ("no credential", address, ""),
+                                      ("no address any more", "", "")):
         with _tmp() as root:
             path = _put(root, "r1", provider_id=f"{platform_name}-strict")
             saved = dict(os.environ)
-            os.environ["CODECALC_STRICT_URL"] = f"http://127.0.0.1:{closed}"
+            os.environ["CODECALC_STRICT_URL"] = url
             os.environ["CODECALC_STRICT_AUTHORIZATION"] = authorization
             try:
                 code = _codecalc(Path(root))
@@ -445,6 +512,194 @@ def test_an_unreachable_remote_does_not_stop_the_server() -> None:
                 os.environ.update(saved)
             check(f"remote {label}: the server starts and keeps the record",
                   code == 0 and _state(path) == "running", (code, _state(path)))
+
+
+def test_only_the_kind_of_provider_that_ran_it_recovers_a_run() -> None:
+    """Without CODECALC_STRICT_URL the native strict provider takes the remote
+    one's id. It has nothing to cancel, and marked the remote run recovered."""
+    native = providers.NativeStrictExecutionProvider("linux")
+    remote = providers.RemoteStrictExecutionProvider(
+        client_platform="linux", base_url="http://127.0.0.1:1",
+        authorization="Bearer hunter2", transport=lambda *_args: {})
+
+    def supervise(root: str, provider) -> run_supervisor.RunSupervisor:
+        registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
+        registry.register(provider)
+        return run_supervisor.RunSupervisor(registry, state_dir=Path(root))
+
+    with _tmp() as root:
+        supervisor = supervise(root, remote)
+        handle = supervisor.start(providers.ComputationSpec("python3", "pass"),
+                                  runner=lambda: {"ok": True})
+        supervisor.wait(handle.run_id, timeout=5)
+        text = (Path(root) / f"{handle.run_id}.json").read_text(encoding="utf-8")
+        check("a record names the kind of provider, not its address or credential",
+              json.loads(text).get("provider_kind") == "remote-strict"
+              and "hunter2" not in text and "127.0.0.1" not in text, text)
+
+    for label, fields in (("marked remote", {"provider_kind": "remote-strict"}),
+                          ("from before the mark", {})):
+        with _tmp() as root:
+            lock = _dead_owner(root, "dead")
+            path = _put(root, "r1", owner="dead", provider_id="linux-strict", **fields)
+            got = supervise(root, native).recover_orphans()
+            check(f"a strict run {label}: the native provider leaves it",
+                  got == [] and _state(path) == "running" and lock.exists(), got)
+            got = supervise(root, remote).recover_orphans()
+            check(f"a strict run {label}: the remote one recovers it",
+                  got == ["r1"] and not lock.exists(), got)
+
+    with _tmp() as root:
+        _put(root, "r1", provider_id="linux-strict", provider_kind="native-strict")
+        check("a run the native provider owned is recovered by it",
+              supervise(root, native).recover_orphans() == ["r1"])
+
+
+def test_only_the_service_that_ran_it_recovers_a_run() -> None:
+    """Another strict service answers "no such run" for it, truthfully. The
+    record was then marked recovered while the run went on at the first."""
+    asked: list[str] = []
+
+    def supervise(root: str, url: str, key: str = "hunter2") -> run_supervisor.RunSupervisor:
+        def transport(_method, path, *_rest):
+            asked.append(path)
+            return {}
+
+        remote = providers.RemoteStrictExecutionProvider(
+            client_platform="linux", base_url=url, authorization=f"Bearer {key}",
+            transport=transport)
+        registry = providers.ProviderRegistry(default_provider_id=remote.provider_id)
+        registry.register(remote)
+        return run_supervisor.RunSupervisor(registry, state_dir=Path(root))
+
+    with _tmp() as root:
+        first = supervise(root, "https://one.example/strict")
+        handle = first.start(providers.ComputationSpec("python3", "pass"),
+                             runner=lambda: {"ok": True})
+        first.wait(handle.run_id, timeout=5)
+        path = Path(root) / f"{handle.run_id}.json"
+        text = path.read_text(encoding="utf-8")
+        check("a record identifies its service, without its address or credential",
+              bool(json.loads(text).get("provider_service"))
+              and "one.example" not in text and "hunter2" not in text, text)
+        lock = _dead_owner(root, "dead")
+        path.write_text(json.dumps({**json.loads(text), "owner": "dead",
+                                    "state": "running"}), encoding="utf-8")
+        for url in ("https://two.example/strict", "https://one.example/other",
+                    "https://one.example:8443/strict"):
+            got = supervise(root, url).recover_orphans()
+            check(f"the service at {url} is not asked about it",
+                  got == [] and asked == [] and _state(path) == "running"
+                  and lock.exists(), (got, asked))
+        got = supervise(root, "HTTPS://One.Example:443/strict/", "new-key").recover_orphans()
+        check("its own service recovers it, also with a new key",
+              got == [handle.run_id] and not lock.exists(), got)
+
+
+def test_a_record_that_only_an_operator_can_settle_says_so() -> None:
+    """Such records stay for ever: one kind was skipped without a word, the
+    other promised a retry at every start."""
+    def refuse(*_args):
+        raise urllib.error.HTTPError(
+            "http://x", 404, "no", {}, io.BytesIO(b'{"reason": "no_such_run"}'))
+
+    remote = providers.RemoteStrictExecutionProvider(
+        client_platform="linux", base_url="https://one.example",
+        authorization="Bearer hunter2", transport=refuse)
+    native = providers.NativeStrictExecutionProvider("linux")
+    for label, provider, fields in (
+        ("of another service", remote,
+         {"provider_kind": "remote-strict", "provider_service": "0" * 64}),
+        ("of a service, with none configured", native,
+         {"provider_kind": "remote-strict", "provider_service": "0" * 64}),
+        ("that names no service and is not known", remote, {}),
+    ):
+        with _tmp() as root:
+            registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
+            registry.register(provider)
+            path = _put(root, "r1", provider_id="linux-strict", **fields)
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                got = run_supervisor.RunSupervisor(
+                    registry, state_dir=Path(root)).recover_orphans()
+            text = said.getvalue()
+            check(f"a record {label} stays, and one line says when to delete it",
+                  got == [] and _state(path) == "running" and text.count("\n") == 1
+                  and "r1.json" in text and "can be deleted" in text
+                  and "retry" not in text, text)
+
+
+def test_what_identifies_a_service() -> None:
+    def identity(url: str) -> str:
+        return providers.RemoteStrictExecutionProvider(
+            client_platform="linux", base_url=url).service_identity
+
+    root = identity("https://one.example")
+    check("a path of only a slash adds nothing", identity("https://one.example/") == root)
+    check("any other path is part of it",
+          identity("https://one.example/strict") != root)
+
+
+def test_an_unreadable_refusal_is_a_failed_cancel() -> None:
+    for label, body in (("nested too deeply", b"[" * 200_000),
+                        ("not JSON", b"<html>"), ("not an object", b"[]")):
+        def transport(*_args, body=body):
+            raise urllib.error.HTTPError("http://x", 404, "no", {}, io.BytesIO(body))
+
+        remote = providers.RemoteStrictExecutionProvider(
+            client_platform="linux", base_url="http://127.0.0.1:1",
+            authorization="Bearer x", transport=transport)
+        try:
+            remote.cancel("r1")
+            got = None
+        except Exception as exc:
+            got = exc
+        check(f"a 404 {label} is a failed cancel",
+              isinstance(got, providers.ProviderOperationFailure), type(got).__name__)
+
+
+def _temporary(root: str, run_id: str, *, age: float = 0) -> Path:
+    """A record's temporary file, left by a write that never finished."""
+    path = Path(root) / f"{run_id}.{'0' * 32}.tmp"
+    path.write_text("{", encoding="utf-8")
+    then = time.time() - age
+    os.utime(path, (then, then))
+    return path
+
+
+def test_leftover_temporary_files() -> None:
+    release = threading.Event()
+    with _tmp() as root:
+        live = _supervisor(root)
+        handle = _start(live, lambda: release.wait(30) and {"ok": True})
+        _owned(root, "dead", "first", "later")
+        _put(root, "later", owner="dead")
+        _put(root, "ownerless", state="finished")
+        _put(root, "lost", owner="nobody", state="finished")
+        gone = {
+            "a dead owner's, before its record was ever written": _temporary(root, "first"),
+            "a dead owner's, beside its record": _temporary(root, "later"),
+            "an old one with no record": _temporary(root, "pruned", age=7200),
+            "an old one of an ownerless record": _temporary(root, "ownerless", age=7200),
+            "an old one whose owner has no lock file": _temporary(root, "lost", age=7200),
+        }
+        other = Path(root) / "notes.tmp"
+        other.write_text("not ours", encoding="utf-8")
+        os.utime(other, (0, 0))
+        kept = {
+            "a live owner's, however old": _temporary(root, handle.run_id, age=7200),
+            "a new one nothing vouches for": _temporary(root, "unknown"),
+            "a file we did not name": other,
+        }
+        try:
+            _supervisor(root).recover_orphans()
+            for label, path in gone.items():
+                check(f"temporary file removed: {label}", not path.exists())
+            for label, path in kept.items():
+                check(f"temporary file kept: {label}", path.exists())
+        finally:
+            release.set()
+            live.wait(handle.run_id, timeout=30)
 
 
 def test_a_slow_provider_does_not_hold_up_startup() -> None:
@@ -1300,8 +1555,15 @@ if __name__ == "__main__":
             test_two_supervisors_in_one_process_see_each_other_as_live,
             test_overlapping_and_interrupted_recovery,
             test_a_provider_that_fails_does_not_stop_recovery,
+            test_an_unreachable_provider_is_asked_once_a_sweep,
             test_an_unreachable_remote_does_not_stop_the_server,
             test_a_slow_provider_does_not_hold_up_startup,
+            test_only_the_kind_of_provider_that_ran_it_recovers_a_run,
+            test_only_the_service_that_ran_it_recovers_a_run,
+            test_a_record_that_only_an_operator_can_settle_says_so,
+            test_what_identifies_a_service,
+            test_an_unreadable_refusal_is_a_failed_cancel,
+            test_leftover_temporary_files,
             test_lock_file_stays_while_a_record_is_unrecovered,
             test_an_unread_record_keeps_its_owners_lock,
             test_a_corrupt_record_holds_back_only_its_own_owner,

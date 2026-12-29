@@ -60,6 +60,7 @@ from .strict_runtime import (
     ENFORCEMENT_CONTROLS,
     ISOLATION_PROFILE,
     DockerGVisorRuntime,
+    StrictRunNotFound,
     StrictRuntimeUnavailable,
     strict_execution_config,
 )
@@ -85,6 +86,9 @@ STRICT_SERVICE_PROVIDER_ID = "linux-strict"
 #: negotiates chunked ``Transfer-Encoding`` and ``rfile.read(length)`` is its
 #: only body read, so there is no unbounded-chunked path to close here.
 MAX_CONTENT_LENGTH = 1024 * 1024  # 1 MiB
+
+#: The `reason` of the 404 that means "no such run", not "no such endpoint".
+NO_SUCH_RUN = "no_such_run"
 
 #: Ceiling on retained run records. ``_runs`` only shrinks on an explicit
 #: DELETE; a client that submits and never cleans up would otherwise grow the
@@ -426,6 +430,18 @@ class StrictService:
         self._valid_run_id(run_id)
         try:
             self._resolve_runtime().cancel(run_id)
+        except StrictRunNotFound as exc:
+            # Said apart from the 409 below so that a caller recovering a run
+            # can go on to clean it up. A run still "running" here may have no
+            # container YET, so it stays a conflict.
+            with self._lock:
+                starting = self._runs.get(run_id, {}).get("status") == "running"
+            raise _HttpError(
+                HTTPStatus.CONFLICT if starting else HTTPStatus.NOT_FOUND,
+                {"ok": False, "cancelled": False,
+                 **({} if starting else {"reason": NO_SUCH_RUN}),
+                 "error": self._redact(str(exc)), "run_id": run_id},
+            ) from None
         except StrictRuntimeUnavailable as exc:
             raise _HttpError(
                 HTTPStatus.CONFLICT,
@@ -439,8 +455,8 @@ class StrictService:
 
     def _cleanup(self, run_id: str) -> tuple[HTTPStatus, dict[str, Any]]:
         self._valid_run_id(run_id)
-        # Idempotent: DockerGVisorRuntime.cleanup is a no-op when nothing owned
-        # exists under the name, so a repeated DELETE succeeds.
+        # Idempotent: DockerGVisorRuntime.cleanup is a no-op when nothing exists
+        # under the name, so a repeated DELETE succeeds.
         try:
             self._resolve_runtime().cleanup(run_id)
         except StrictRuntimeUnavailable as exc:
