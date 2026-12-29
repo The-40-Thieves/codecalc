@@ -26,6 +26,7 @@ the cross-platform work. All 32 registry entries resolve to a parser once
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import sys
 import threading
@@ -90,7 +91,7 @@ _GRAMMAR_ERRORS: dict[str, str] = {}
 def _prefetch_hint(python: str, windows: bool) -> str:
     if not windows:
         return f"`{shlex.quote(python)} -m codecalc.prefetch`"
-    if " " not in python:
+    if re.fullmatch(r"[\w:\\/.-]+", python):
         return f"`{python} -m codecalc.prefetch`"
     # PowerShell reads a quoted path as text unless `&` comes first; cmd.exe
     # does not accept the `&`.
@@ -334,8 +335,10 @@ def analyse(code: str, language: str) -> ParseFacts:
                         continue
                     facts.loops += 1
                     facts.max_loop_depth = max(facts.max_loop_depth, loop_depth + seen + 1)
+                    iterable = child.child_by_field_name("right")
                     for part in child.children:
-                        walk(part, loop_depth + seen, fn_stack, tree_depth + 2)
+                        walk(part, loop_depth + seen + (part != iterable),
+                             fn_stack, tree_depth + 2)
                     seen += 1
                 return
 

@@ -414,6 +414,12 @@ for _src, _want in (("const o = xs.map (f).filter (g);", (1, 1)),
 for _lbl, _src, _lang, _want in (
     ("a blank line between two clauses", "r = {x: y\n    for x in a\n\n    for y in b\n}", "python", (2, 2)),
     ("a comment between two clauses", "r = {x: y\n    for x in a\n    # why\n    for y in b\n}", "python", (2, 2)),
+    ("an iterable over several lines", "r = {x: y for x in (\n    xs\n)\nfor y in ys}", "python", (2, 2)),
+    ("two comprehensions in one list", "r = [\n  [a for a in x],\n  [b for b in y],\n]", "python", (2, 1)),
+    ("floor division", "y = [x // 2 for x in xs]", "python", (1, 1)),
+    ("a glob", "ls /tmp/*\nfor f in a b; do :; done", "bash", (1, 1)),
+    ("a // comment", "// for x\nx = 1", "go", (0, 0)),
+    ("a nested Haskell comment", "{- a {- b -} for -} x = 1", "haskell", (0, 0)),
     ("a Lua line comment", "x = 1 -- for i = 1, n do\n", "lua", (0, 0)),
     ("a Lua long comment", "--[==[ for a\nwhile ]] b\n]==]\nfor i = 1, #t do end", "lua", (1, 1)),
     ("Lua's length and floor division are code", "x = #t // 2 for i = 1, n do end", "lua", (1, 1)),
@@ -427,9 +433,15 @@ check("a name at the end of a body and a bracket below it are no recursive call"
       complexity._detect_recursion("def f():\n    return f\n(1)\n") == (False, "")
       and complexity._detect_recursion("def f():\n    return f\\\n    (1)\n")[0] is False
       and complexity._detect_recursion("def f():\n    return f(1)\n") == (True, "f"))
+check("recursion is found where lines end in a bare CR",
+      complexity._detect_recursion("let a = x => x;\rlet r = x => r(x);", "javascript") == (True, "r"))
+_f = parsing.analyse("[None for a[sum(j for j in xs)] in ys]", "python3")
+check("a comprehension inside another's target nests",
+      not _f.parsed or (_f.loops, _f.max_loop_depth) == (2, 2), f"-> {_f}")
 check("the prefetch command can be pasted: quoted only where it must be",
       parsing._prefetch_hint(r"C:\py\python.exe", True) == r"`C:\py\python.exe -m codecalc.prefetch`"
       and "PowerShell" in parsing._prefetch_hint(r"C:\a b\python.exe", True)
+      and parsing._prefetch_hint(r"C:\R&D\python.exe", True).startswith(r'`"C:\R&D')
       and parsing._prefetch_hint("/a b/python", False) == "`'/a b/python' -m codecalc.prefetch`")
 check("fallback finds the cycle through every function",
       _regex_only(_CHAIN + f"def f{_N}():\n    f0()\n", "python3")["recursion"] is True)

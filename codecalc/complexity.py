@@ -79,14 +79,19 @@ def _scan_block_comment(code: str, start: int, closer: str = "*/") -> tuple[str,
     return "".join("\n" if c == "\n" else " " for c in chunk), stop
 
 
-#: Grammars whose line comment is `--`, where `#` and `//` are operators.
+#: Which comments a grammar has, beside `#`. `//` divides in Python and Lua, joins
+#: text in Fortran and gives a default in Perl and jq, so it is no comment there.
 _DASH_COMMENTS = ("lua", "haskell", "sql")
+_SLASH_COMMENTS = ("c", "cpp", "csharp", "gleam", "go", "java", "javascript", "kotlin",
+                   "php", "rust", "swift", "typescript", "zig", None)
+_HASKELL_BLOCK_RE = re.compile(r"\{-|-\}")
 _LUA_LONG_RE = re.compile(r"(?:--)?\[(=*)\[")
 
 
 def _strip_strings_and_comments(code: str, grammar: str | None = None) -> str:
     """Replace strings and comments with spaces while keeping line breaks and indents."""
-    dashes = grammar in _DASH_COMMENTS
+    code = code.replace("\r\n", "\n").replace("\r", "\n")
+    dashes, slashes = grammar in _DASH_COMMENTS, grammar in _SLASH_COMMENTS
     out: list[str] = []
     i = 0
     n = len(code)
@@ -95,8 +100,14 @@ def _strip_strings_and_comments(code: str, grammar: str | None = None) -> str:
             blk, i = _scan_block_comment(code, i, f"]{m.group(1)}]")
             out.append(blk)
         elif grammar == "haskell" and code.startswith("{-", i):
-            blk, i = _scan_block_comment(code, i, "-}")
-            out.append(blk)
+            depth = 0
+            for m in _HASKELL_BLOCK_RE.finditer(code, i):  # these comments nest
+                depth += 1 if m.group() == "{-" else -1
+                if depth == 0:
+                    break
+            stop = m.end() if depth == 0 else n
+            out.append("".join("\n" if c == "\n" else " " for c in code[i:stop]))
+            i = stop
         elif code.startswith(('"""', "'''"), i):
             blk, i = _scan_quoted(code, i, code[i : i + 3])
             out.append(blk)
@@ -104,10 +115,10 @@ def _strip_strings_and_comments(code: str, grammar: str | None = None) -> str:
             blk, i = _scan_quoted(code, i, code[i])
             out.append(blk)
         elif (code.startswith("--", i) if dashes
-              else code[i] == "#" or code.startswith("//", i)):
+              else code[i] == "#" or (slashes and code.startswith("//", i))):
             end = code.find("\n", i)
             i = n if end == -1 else end
-        elif grammar not in ("lua", "haskell") and code.startswith("/*", i):
+        elif (slashes or grammar == "sql") and code.startswith("/*", i):
             blk, i = _scan_block_comment(code, i)
             out.append(blk)
         else:
@@ -149,21 +160,30 @@ def _collapse_iterator_chains(text: str) -> str:
 
 
 def _join_clause_lines(cleaned: str) -> str:
-    """Join a `for`/`if` line that continues a bracketed expression to the line above.
+    """Join a `for`/`if` line inside brackets to the line its clauses began on.
 
     Python only: the scan below reads nesting from indentation, and the clauses of
     one comprehension are written at the same indent, so they read as siblings.
     """
     out: list[list[str]] = []
-    open_brackets = 0
+    homes = [0]  # per open bracket: the line in `out` that its text belongs to
     for line in cleaned.split("\n"):
-        if open_brackets > 0 and not line.strip():
+        text = line.lstrip()
+        if len(homes) > 1 and not text:
             continue  # blank, or only a comment: the clauses around it still nest
-        if open_brackets > 0 and line.lstrip().startswith(("for ", "async for ", "if ")):
-            out[-1].append(line.lstrip())
+        if len(homes) > 1 and text.startswith(("for ", "async for ", "if ")):
+            row = homes[-1]
+            out[row].append(text)
         else:
+            row = len(out)
             out.append([line])
-        open_brackets += sum(line.count(c) for c in "([{") - sum(line.count(c) for c in ")]}")
+            if text[:1] not in (")", "]", "}"):  # those end what began further up
+                homes[-1] = row
+        for ch in text:
+            if ch in "([{":
+                homes.append(row)
+            elif ch in ")]}" and len(homes) > 1:
+                homes.pop()
     return "\n".join(" ".join(parts) for parts in out)
 
 
