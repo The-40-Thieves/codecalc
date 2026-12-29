@@ -134,6 +134,12 @@ for command in ("python3 scripts/check_publisher_image.py",
     cut = head.rindex(leg)
     rejected(f"`{command}` on a leg that does not exist is refused",
              head[:cut] + "if: matrix.id == 'nowhere'" + head[cut + len(leg):] + run + tail, "verify")
+UPLOADS = " && (inputs.publish_to_pypi || inputs.publish_to_testpypi)"
+check("the registry is asked only when an upload was asked for", WORKFLOW.count(UPLOADS) == 1)
+for name, repl in (("one of the two uploads", " && inputs.publish_to_testpypi"),
+                   ("no upload at all", " && inputs.publish_to_crates")):
+    rejected(f"asking the registry for {name} only is refused",
+             WORKFLOW.replace(UPLOADS, repl), "verify")
 VERIFY = WORKFLOW.index("\n  verify:\n")
 for name, old, repl in (
     ("continue-on-error on the job", "    needs: build\n", "    needs: build\n    continue-on-error: true\n"),

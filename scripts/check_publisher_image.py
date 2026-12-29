@@ -85,6 +85,8 @@ JOBS = {
 
 #: How `verify` must begin: straight after the checkout, on a leg that exists,
 #: with nothing that lets either step fail quietly.
+#: The registry is asked only when an upload was: an outage there must not stop a
+#: tag build.
 LEG = "linux-x86_64-musl"
 VERIFY_KEYS = ["name", "needs", "runs-on", "strategy", "steps"]
 VERIFY_LEG = f"          - id: {LEG}\n            os: ubuntu-latest\n          - id:"
@@ -95,7 +97,7 @@ VERIFY_STEPS = f"""\
         if: matrix.id == '{LEG}'
         run: python3 scripts/check_publisher_image.py
       - name: the registry still serves that image
-        if: matrix.id == '{LEG}'
+        if: matrix.id == '{LEG}' && (inputs.publish_to_pypi || inputs.publish_to_testpypi)
         run: python3 scripts/check_publisher_image.py --registry
       - """
 
