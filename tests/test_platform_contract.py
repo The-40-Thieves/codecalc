@@ -25,9 +25,11 @@ with each other and disagreed with Windows.
 from __future__ import annotations
 
 import asyncio
+import os
 import pathlib
 import re
 import sys
+import tempfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -654,10 +656,38 @@ check("a resolution-based report never claims `available`",
 # doctor and list_languages are two views of one measurement. They disagreed
 # before only because they used different words for it.
 _doc = {r["name"]: r for r in doctor.report()["runtimes"]}
-_mismatch = [n for n, r in _doc.items()
-             if n in _langs and _langs[n]["status"] != r["status"]]
+# One difference is by design: list_languages only asks whether the command
+# resolves, so a runtime doctor finds present but not runnable is `supported`
+# (and `available: false`) there.
+def _disagreements(doc: dict, langs: dict) -> list[str]:
+    return [n for n, r in doc.items()
+            if n in langs and langs[n]["status"] != r["status"]
+            and (r["status"], langs[n]["status"], langs[n]["available"])
+            != ("unhealthy", "supported", False)]
+
+
+_mismatch = _disagreements(_doc, _langs)
 check("doctor and list_languages agree on every runtime's status",
       not _mismatch, f"-> {_mismatch[:5]}")
+
+# A healthy host has no `unhealthy` row to hold that to, so make one.
+if os.name != "nt":
+    with tempfile.TemporaryDirectory(prefix="codecalc-unhealthy-") as _dir:
+        (pathlib.Path(_dir) / "python3").symlink_to("python3")  # a link loop
+        _saved_env = {k: os.environ.get(k) for k in ("PATH", "CODECALC_RUNTIME_PATH")}
+        os.environ.update(PATH=_dir, CODECALC_RUNTIME_PATH=_dir)
+        try:
+            _row = {r["name"]: r for r in doctor.report()["runtimes"]}["python3"]
+            _entry = {l["name"]: l for l in executor.catalog()}["python3"]
+        finally:
+            for _key, _value in _saved_env.items():
+                if _value is None:
+                    os.environ.pop(_key, None)
+                else:
+                    os.environ[_key] = _value
+    check("a runtime doctor calls `unhealthy` is not `available` in list_languages",
+          (_row["status"], _entry["available"]) == ("unhealthy", False),
+          f"-> {_row['status']}, available={_entry['available']}")
 
 # ── shell-wrapped plans are a checkable fact, not an argv string ────────────
 # `windows` is a parameter (the source_arg pattern), so every verdict below is
@@ -760,10 +790,8 @@ check("Windows still requires the executor",
 # this override" is not a safe assumption cross-platform — see the kotlin
 # fixture comment below for where that bit a `c`+gcc version of this test.
 import json
-import os
 import shutil
 import subprocess
-import tempfile
 
 from codecalc import errors, server, tools, translation
 
