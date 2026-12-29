@@ -113,13 +113,14 @@ jobs:
         run: uv sync --locked --no-build --no-install-project --all-extras
       # ── tree-sitter grammars are DOWNLOADED, not bundled ──────────────────────────────
       #
-      # `tree-sitter-language-pack` ships a ~4.7 MB native extension and fetches each grammar on
-      # FIRST USE into a versioned on-disk cache. Measured: a cold cache pulls 28 grammars / 89 MB
-      # in ~14s, and deleting one grammar and asking for it again brings it back byte-for-byte.
+      # `tree-sitter-language-pack` ships a ~4.7 MB native extension without the grammars; they
+      # are downloaded into a versioned on-disk cache. Measured: a cold cache pulls 28 grammars /
+      # 89 MB in ~14s. codecalc's tools never download one, so a suite that expects the parser
+      # needs this step.
       #
-      # That is a per-language network call in the middle of a test suite, and it failed exactly
-      # the way that implies: ONE language missing while the other 31 worked, intermittently, on CI
-      # but never locally — because a dev box has a warm cache and every runner starts cold. It
+      # Left to the pack, that was a per-language network call in the middle of a test suite,
+      # and it failed exactly the way that implies: ONE language missing while the other 31 worked,
+      # intermittently, on CI but never locally — because a dev box has a warm cache and every runner starts cold. It
       # surfaced as five scattered assertion failures about loop counting, with nothing anywhere
       # saying "a download failed", because `analyze_complexity` degrades to its regex fallback
       # rather than erroring.
@@ -715,6 +716,10 @@ jobs:
           }
       - name: install (locked)
         run: uv sync --locked --no-build --no-install-project --all-extras
+      # tests/test_mcp.py asserts the parser answered, and no tool call downloads a grammar.
+      - name: prefetch grammars
+        shell: bash
+        run: uv run --no-sync --no-build python scripts/prefetch_grammars.py
       # codecalc/executor.py picks the binary out of bin/ by architecture. Build it into place so
       # the suite exercises the RUST path — the production one. Without this step every executor
       # assertion below would silently run against the pure-Python fallback instead, testing the

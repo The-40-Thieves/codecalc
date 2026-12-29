@@ -1,8 +1,8 @@
 """Download every tree-sitter grammar codecalc uses, before anything needs one.
 
 WHY THIS EXISTS. `tree-sitter-language-pack` does not bundle grammars.
-It ships a ~4.7 MB native extension and downloads each grammar on FIRST USE into
-a versioned on-disk cache — measured: deleting `libtree_sitter_elixir.so` and
+It ships a ~4.7 MB native extension and, left to itself, downloads each grammar
+on FIRST USE into a versioned on-disk cache — measured: deleting `libtree_sitter_elixir.so` and
 asking for `elixir` again brought the file back, byte for byte, in 0.47s.
 
 That is a per-language network call, which is why CI failed the way it did:
@@ -12,6 +12,9 @@ That is a per-language network call, which is why CI failed the way it did:
   * intermittently, because it depends on the network;
   * on CI but not locally, because a developer box has a warm cache (89 MB
     here) and every runner starts cold.
+
+codecalc no longer lets a tool call do that: only this module downloads, and
+`analyze_complexity` uses the regex analyser for a grammar that is not cached.
 
 The failure surfaced as five scattered assertion failures in the middle of a
 test suite, which is the worst place for it: nothing there says "a download
@@ -72,6 +75,32 @@ def cache_dir() -> str | None:
         return None
 
 
+def _download(grammar: str) -> str | None:
+    """Fetch one grammar into the cache; why it failed, or None."""
+    try:
+        optional.require("tree_sitter_language_pack").get_language(grammar)
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def _wanted() -> dict[str, list[str]]:
+    """Grammar -> the registry languages that use it. `python3` and several
+    aliases share one, and fetching it four times would make the log lie about
+    how many downloads happened."""
+    wanted: dict[str, list[str]] = {}
+    for lang in sorted(registry.LANGUAGES):
+        g = parsing.grammar_name(lang)
+        if g:
+            wanted.setdefault(g, []).append(lang)
+    return wanted
+
+
+def missing_grammars() -> list[str]:
+    """Grammars codecalc uses that are not in the cache. Downloads nothing."""
+    return [g for g in sorted(_wanted()) if not parsing._grammar_available(g)]
+
+
 def main(argv: list[str] | None = None) -> int:
     """`argv=None` (the default) parses `sys.argv`, exactly like the
     `codecalc-prefetch-grammars` console script always has. Pass an explicit
@@ -101,14 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         print("::error::the 'parsing' extra is not installed; nothing to prefetch")
         return 2
 
-    # Every language codecalc can be asked about, deduplicated by GRAMMAR —
-    # `python3` and several aliases share one, and fetching it four times would
-    # make the log lie about how many downloads happened.
-    wanted: dict[str, list[str]] = {}
-    for lang in sorted(registry.LANGUAGES):
-        g = parsing.grammar_name(lang)
-        if g:
-            wanted.setdefault(g, []).append(lang)
+    wanted = _wanted()
 
     print(f"prefetching {len(wanted)} grammars for {len(registry.LANGUAGES)} "
           f"registry languages")
@@ -118,15 +140,16 @@ def main(argv: list[str] | None = None) -> int:
     failed: dict[str, str] = {}
     for grammar in sorted(wanted):
         for attempt in range(1, ATTEMPTS + 1):
-            # `_grammar_available` is what codecalc itself calls, so this warms
-            # exactly the path the tools use rather than a parallel one. It is
-            # cached, so clear it between attempts or a retry re-reads the
-            # first answer instead of retrying.
-            parsing._grammar_available.cache_clear()
+            # `_grammar_available` is what codecalc itself calls, so success is
+            # judged by exactly the path the tools use. It never downloads.
+            if parsing._grammar_available(grammar):
+                break
+            error = _download(grammar)
             if parsing._grammar_available(grammar):
                 failed.pop(grammar, None)
                 break
-            failed[grammar] = parsing.grammar_error(grammar) or "(no reason recorded)"
+            failed[grammar] = (error or parsing.grammar_error(grammar)
+                               or "(no reason recorded)")
             if attempt < ATTEMPTS:
                 time.sleep(BACKOFF_SECONDS * attempt)
 

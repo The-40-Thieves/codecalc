@@ -43,8 +43,8 @@ jobs:
       # the job below), the same way README's test instructions run the suite.
       - name: install (locked, with extras, wheels only)
         run: uv sync --locked --all-extras --no-build --no-install-project
-      # analyze_complexity fetches tree-sitter grammars on first use. Fetch them up front (and cache
-      # them, same key as ci-python) so no download ever lands inside a measured benchmark.
+      # analyze_complexity downloads no grammar itself. Fetch them up front (and cache them, same key
+      # as ci-python) so the benchmarks measure the parser, not the regex fallback.
       - name: resolve the grammar cache directory
         id: grammar-cache
         run: echo "dir=$(uv run --no-sync --no-build python scripts/prefetch_grammars.py --print-cache-dir)" >> "$GITHUB_OUTPUT"
