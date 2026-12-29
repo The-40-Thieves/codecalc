@@ -3,12 +3,13 @@ title: "codecalc"
 description: "A calculator, a code runner and a logic checker for AI agents."
 ---
 
-Documentation for codecalc, published from [`docs`](https://github.com/The-40-Thieves/codecalc/tree/b56d6ffe4e84cb0b51ab0942f6efc9acf9506936/docs) in The-40-Thieves/codecalc.
+Documentation for codecalc, published from [`docs`](https://github.com/The-40-Thieves/codecalc/tree/7e56452ce812f6ef4d41a79f01e6030596dfdb37/docs) in The-40-Thieves/codecalc.
 
 ## Guides
 
 - [Distribution and listings](/distribution)
 - [Embedding CodeCalc](/embedding)
+- [Keys to a shared project](/project-keys)
 - [Tool-selection eval — BM25 vs. real models](/tool-selection-eval)
 
 ## Contract
@@ -27,6 +28,7 @@ Documentation for codecalc, published from [`docs`](https://github.com/The-40-Th
 - [branchreachability — static, z3-decided branch reachability](/design/2026-09-08-branch-reachability)
 - [MCP Apps: graphical views for verifytranslation / verifyoptimization](/design/2026-09-08-mcp-apps-verification-views)
 - [Design: self-sustaining, self-updating language runtimes](/design/2026-10-27-self-updating-runtimes)
+- [Decision: codecalc connects only when asked](/design/2026-12-28-network-rule)
 
 ## Extensions
 
