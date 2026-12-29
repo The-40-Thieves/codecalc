@@ -25,6 +25,8 @@ the cross-platform work. All 32 registry entries resolve to a parser once
 
 from __future__ import annotations
 
+import os
+import shlex
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -85,7 +87,17 @@ _GRAMMAR_ERRORS: dict[str, str] = {}
 #: call must not open a connection nobody asked for (THE-2206).
 #: It names this interpreter, so it works where no codecalc script is on PATH
 #: (the desktop bundle, `uvx`) and fills the cache of the version that is running.
-PREFETCH_HINT = f'`"{sys.executable or "python"}" -m codecalc.prefetch`'
+def _prefetch_hint(python: str, windows: bool) -> str:
+    if not windows:
+        return f"`{shlex.quote(python)} -m codecalc.prefetch`"
+    if " " not in python:
+        return f"`{python} -m codecalc.prefetch`"
+    # PowerShell reads a quoted path as text unless `&` comes first; cmd.exe
+    # does not accept the `&`.
+    return f'`"{python}" -m codecalc.prefetch` (in PowerShell, put `& ` in front)'
+
+
+PREFETCH_HINT = _prefetch_hint(sys.executable or "python", os.name == "nt")
 
 
 def _cached_language(name: str):

@@ -71,30 +71,43 @@ def _scan_quoted(code: str, start: int, quote: str) -> tuple[str, int]:
     return "".join(out), i
 
 
-def _scan_block_comment(code: str, start: int) -> tuple[str, int]:
-    """Blank a /* ... */ block comment, preserving internal newlines."""
-    end = code.find("*/", start + 2)
-    stop = len(code) if end == -1 else end + 2
+def _scan_block_comment(code: str, start: int, closer: str = "*/") -> tuple[str, int]:
+    """Blank a block comment that ends at `closer`, preserving internal newlines."""
+    end = code.find(closer, start + 2)
+    stop = len(code) if end == -1 else end + len(closer)
     chunk = code[start:stop]
     return "".join("\n" if c == "\n" else " " for c in chunk), stop
 
 
-def _strip_strings_and_comments(code: str) -> str:
+#: Grammars whose line comment is `--`, where `#` and `//` are operators.
+_DASH_COMMENTS = ("lua", "haskell", "sql")
+_LUA_LONG_RE = re.compile(r"(?:--)?\[(=*)\[")
+
+
+def _strip_strings_and_comments(code: str, grammar: str | None = None) -> str:
     """Replace strings and comments with spaces while keeping line breaks and indents."""
+    dashes = grammar in _DASH_COMMENTS
     out: list[str] = []
     i = 0
     n = len(code)
     while i < n:
-        if code.startswith(('"""', "'''"), i):
+        if grammar == "lua" and code[i] in "-[" and (m := _LUA_LONG_RE.match(code, i)):
+            blk, i = _scan_block_comment(code, i, f"]{m.group(1)}]")
+            out.append(blk)
+        elif grammar == "haskell" and code.startswith("{-", i):
+            blk, i = _scan_block_comment(code, i, "-}")
+            out.append(blk)
+        elif code.startswith(('"""', "'''"), i):
             blk, i = _scan_quoted(code, i, code[i : i + 3])
             out.append(blk)
         elif code[i] in ('"', "'", "`"):
             blk, i = _scan_quoted(code, i, code[i])
             out.append(blk)
-        elif code[i] == "#" or code.startswith("//", i):
+        elif (code.startswith("--", i) if dashes
+              else code[i] == "#" or code.startswith("//", i)):
             end = code.find("\n", i)
             i = n if end == -1 else end
-        elif code.startswith("/*", i):
+        elif grammar not in ("lua", "haskell") and code.startswith("/*", i):
             blk, i = _scan_block_comment(code, i)
             out.append(blk)
         else:
@@ -144,6 +157,8 @@ def _join_clause_lines(cleaned: str) -> str:
     out: list[list[str]] = []
     open_brackets = 0
     for line in cleaned.split("\n"):
+        if open_brackets > 0 and not line.strip():
+            continue  # blank, or only a comment: the clauses around it still nest
         if open_brackets > 0 and line.lstrip().startswith(("for ", "async for ", "if ")):
             out[-1].append(line.lstrip())
         else:
@@ -154,7 +169,7 @@ def _join_clause_lines(cleaned: str) -> str:
 
 def _count_loops(code: str, grammar: str | None = None) -> tuple[int, int]:
     """Return (loop_count, max_nesting_depth) via brace- and indentation-aware scan."""
-    cleaned = _strip_strings_and_comments(code)
+    cleaned = _strip_strings_and_comments(code, grammar)
     if grammar in ("python", "mojo"):
         cleaned = _join_clause_lines(cleaned)
     elif grammar == "lua":
@@ -268,7 +283,9 @@ def _call_graph(cleaned: str) -> dict[str, dict[str, None]]:
     pending = 0
     row = counted = 0
     for m in CALL_RE.finditer(cleaned):
-        callee, pos = m.group(1), m.start()
+        # The bracket's place counts: `return f` at the end of a body, with a
+        # `(` on the line below it, is no call from that body.
+        callee, pos = m.group(1), m.end() - 1
         if callee not in graph:
             continue
         while pending < len(funcs) and funcs[pending][1] <= pos:
@@ -281,7 +298,7 @@ def _call_graph(cleaned: str) -> dict[str, dict[str, None]]:
         row += cleaned.count("\n", counted, pos)
         counted = pos
         for name, start, end in inline.get(row, ()):
-            if start <= pos < end:
+            if start <= m.start() and pos < end:
                 graph[name][callee] = None
     return graph
 
@@ -309,9 +326,9 @@ def _find_recursion_cycle(graph: dict[str, dict[str, None]]) -> str:
     return ""
 
 
-def _detect_recursion(code: str) -> tuple[bool, str]:
+def _detect_recursion(code: str, grammar: str | None = None) -> tuple[bool, str]:
     """Detect direct or mutual recursion across declarations, lambdas, and arrows."""
-    hit = _find_recursion_cycle(_call_graph(_strip_strings_and_comments(code)))
+    hit = _find_recursion_cycle(_call_graph(_strip_strings_and_comments(code, grammar)))
     return (True, hit) if hit else (False, "")
 
 
@@ -358,7 +375,7 @@ def analyze(code: str, language: str = "python3") -> dict:
         # No grammar for this language, or the parser rejected the input. Say so
         # rather than reporting a heuristic as though it were a parse.
         loops, depth = _count_loops(code, facts.grammar)
-        recursive, fn = _detect_recursion(code)
+        recursive, fn = _detect_recursion(code, facts.grammar)
         analysis = "regex-fallback"
 
     # These two stay textual: "does this call a sort" and "does this use a hash

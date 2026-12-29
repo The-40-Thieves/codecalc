@@ -411,6 +411,26 @@ for _src, _want in (("const o = xs.map (f).filter (g);", (1, 1)),
                     ("xs\n  .map (f)\n  .filter (g)", (2, 1))):
     check(f"a space before the bracket does not hide the loop: {_src!r}",
           complexity._count_loops(_src) == _want, f"-> {complexity._count_loops(_src)}")
+for _lbl, _src, _lang, _want in (
+    ("a blank line between two clauses", "r = {x: y\n    for x in a\n\n    for y in b\n}", "python", (2, 2)),
+    ("a comment between two clauses", "r = {x: y\n    for x in a\n    # why\n    for y in b\n}", "python", (2, 2)),
+    ("a Lua line comment", "x = 1 -- for i = 1, n do\n", "lua", (0, 0)),
+    ("a Lua long comment", "--[==[ for a\nwhile ]] b\n]==]\nfor i = 1, #t do end", "lua", (1, 1)),
+    ("Lua's length and floor division are code", "x = #t // 2 for i = 1, n do end", "lua", (1, 1)),
+    ("a Haskell comment", "f = 1 -- loop\n{- for\n while -}", "haskell", (0, 0)),
+    ("SQL comments", "SELECT 1; -- while\n/* loop */", "sql", (0, 0)),
+    ("-- is a decrement elsewhere", "i--; while (i) {}", "c", (1, 1)),
+):
+    check(f"fallback: {_lbl}", complexity._count_loops(_src, _lang) == _want,
+          f"-> {complexity._count_loops(_src, _lang)}")
+check("a name at the end of a body and a bracket below it are no recursive call",
+      complexity._detect_recursion("def f():\n    return f\n(1)\n") == (False, "")
+      and complexity._detect_recursion("def f():\n    return f\\\n    (1)\n")[0] is False
+      and complexity._detect_recursion("def f():\n    return f(1)\n") == (True, "f"))
+check("the prefetch command can be pasted: quoted only where it must be",
+      parsing._prefetch_hint(r"C:\py\python.exe", True) == r"`C:\py\python.exe -m codecalc.prefetch`"
+      and "PowerShell" in parsing._prefetch_hint(r"C:\a b\python.exe", True)
+      and parsing._prefetch_hint("/a b/python", False) == "`'/a b/python' -m codecalc.prefetch`")
 check("fallback finds the cycle through every function",
       _regex_only(_CHAIN + f"def f{_N}():\n    f0()\n", "python3")["recursion"] is True)
 check("...and none in the chain without it",
@@ -500,7 +520,7 @@ check("THE-2206 empty cache: the regex analyser answers, and is named",
       _o.get("analysis") == ["regex-fallback"] and _o.get("supported") == [],
       f"-> {_o.get('analysis')} supported={_o.get('supported')}")
 check("THE-2206 ...and the result says why and which command gets the parser",
-      any("not downloaded" in n and f'"{sys.executable}" -m codecalc.prefetch' in n
+      any("not downloaded" in n and sys.executable in n and "-m codecalc.prefetch" in n
           for n in _o.get("notes", [])),
       f"-> {_o.get('notes')}")
 check("THE-2206 prefetch is still what downloads (and the listener would see it)",
