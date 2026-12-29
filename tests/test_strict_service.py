@@ -995,8 +995,6 @@ def test_missing_authorization_never_reaches_the_runtime() -> None:
 def test_serve_strict_refuses_without_a_token(monkeypatch_env=None) -> None:
     # The entrypoint refuses to start when the token env is unset — the
     # fail-closed posture for a service whose whole job is authentication.
-    import os
-
     from codecalc import strict_service
     saved = os.environ.pop(strict_service.STRICT_SERVICE_TOKEN_ENV, None)
     try:

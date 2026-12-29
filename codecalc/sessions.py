@@ -3887,6 +3887,8 @@ class _TailReader:
         import time as _time
 
         while True:
+            # Asked before the read: what it wrote last is then in the file.
+            gone = executor.has_exited(self._proc, 0)
             try:
                 with self._path.open("rb") as fh:
                     fh.seek(self._offset)
@@ -3899,7 +3901,7 @@ class _TailReader:
             if b"\n" in self._buf:
                 line, self._buf = self._buf.split(b"\n", 1)
                 return line + b"\n"
-            if executor.has_exited(self._proc, 0) and not chunk:
+            if gone and not chunk:
                 return b""          # worker exited and wrote nothing more
             _time.sleep(0.005)
 

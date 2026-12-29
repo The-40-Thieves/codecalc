@@ -583,9 +583,11 @@ def test_recover_orphans_reports_what_it_could_not_remove() -> None:
     def runner(argv, **_kwargs):
         command, target = argv[1], argv[-1]
         if command == "ps":
-            return completed(argv, "cid_stuck cid_hangs cid_unread cid_gone cid_fine\n")
+            return completed(argv, "cid_stuck cid_hangs cid_unread cid_oserror cid_gone cid_fine\n")
         if (command, target) in (("rm", "cid_hangs"), ("inspect", "cid_unread")):
             raise subprocess.TimeoutExpired(argv, 10)
+        if (command, target) == ("rm", "cid_oserror"):
+            raise OSError(24, "Too many open files")
         if command == "inspect":
             return completed(argv, json.dumps({
                 "io.codecalc.owner": "codecalc-strict",
@@ -606,8 +608,8 @@ def test_recover_orphans_reports_what_it_could_not_remove() -> None:
     check("only a removed orphan is reported as recovered",
           recovered == ["run-of-cid_fine"])
     check("each one that may still be there is named, one line each",
-          len(lines) == 3 and all(cid in line for cid, line in zip(
-              ("cid_stuck", "cid_hangs", "cid_unread"), lines, strict=True)))
+          len(lines) == 4 and all(cid in line for cid, line in zip(
+              ("cid_stuck", "cid_hangs", "cid_unread", "cid_oserror"), lines, strict=True)))
     check("with Docker's reason", "device busy" in said.getvalue())
 
 

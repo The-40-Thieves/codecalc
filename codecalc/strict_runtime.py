@@ -612,6 +612,8 @@ class DockerGVisorRuntime:
                 )
             except subprocess.TimeoutExpired:
                 failure = "Docker did not answer in time"
+            except OSError as exc:
+                failure = f"Docker could not be run ({exc.strerror or type(exc).__name__})"
             else:
                 if removal.returncode == 0:
                     recovered.append(str(labels.get(RUN_ID_LABEL) or container))
