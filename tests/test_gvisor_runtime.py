@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -13,6 +15,7 @@ from codecalc.strict_runtime import (
     _GVISOR_HOST_OVERHEAD,
     DockerGVisorRuntime,
     GVisorConfig,
+    StrictCleanupFailed,
     StrictImageUnavailable,
     StrictRuntimeUnavailable,
     _effective_pids_limit,
@@ -394,7 +397,8 @@ def test_cleanup_is_idempotent_when_the_container_is_already_gone() -> None:
     def runner(argv, **_kwargs):
         calls.append(argv)
         if argv[1] == "inspect":
-            return completed(argv, "", returncode=1)  # no such container
+            return subprocess.CompletedProcess(
+                argv, 1, "", f"error: no such object: {argv[-1]}")
         raise AssertionError(f"unexpected mutation: {argv}")
 
     runtime = DockerGVisorRuntime(GVisorConfig(image=IMAGE), runner=runner)
@@ -552,6 +556,84 @@ def test_recover_orphans_never_removes_a_container_that_lost_our_label_in_a_race
     check("and it is not reported as recovered", recovered == [])
 
 
+def test_both_ways_docker_says_that_a_container_is_absent() -> None:
+    for words in ("error: no such object: codecalc-r1",
+                  "Error: No such object: codecalc-r1",
+                  "Error response from daemon: No such container: codecalc-r1"):
+        runtime = DockerGVisorRuntime(
+            GVisorConfig(image=IMAGE),
+            runner=lambda argv, words=words, **_kwargs: subprocess.CompletedProcess(
+                argv, 1, "", words))
+        try:
+            runtime.cancel("r1")
+            said = None
+        except StrictRuntimeUnavailable as exc:
+            said = type(exc).__name__
+        check(f"cancel finds no such run: {words}", said == "StrictRunNotFound")
+        try:
+            runtime.cleanup("r1")
+            fine = True
+        except StrictRuntimeUnavailable:
+            fine = False
+        check(f"cleanup has nothing to do: {words}", fine)
+
+
+def test_recover_orphans_reports_what_it_could_not_remove() -> None:
+    """A failed `rm` was counted as recovered, and one that hung ended startup."""
+    def runner(argv, **_kwargs):
+        command, target = argv[1], argv[-1]
+        if command == "ps":
+            return completed(argv, "cid_stuck cid_hangs cid_unread cid_gone cid_fine\n")
+        if (command, target) in (("rm", "cid_hangs"), ("inspect", "cid_unread")):
+            raise subprocess.TimeoutExpired(argv, 10)
+        if command == "inspect":
+            return completed(argv, json.dumps({
+                "io.codecalc.owner": "codecalc-strict",
+                "io.codecalc.run-id": f"run-of-{target}",
+            }))
+        if command == "rm":
+            error = {"cid_stuck": "Error response from daemon: device busy",
+                     "cid_gone": "Error response from daemon: No such container: cid_gone",
+                     }.get(target)
+            return subprocess.CompletedProcess(argv, 1 if error else 0, "", error or "")
+        raise AssertionError(f"unexpected call: {argv}")
+
+    runtime = DockerGVisorRuntime(GVisorConfig(image=IMAGE), runner=runner)
+    said = io.StringIO()
+    with contextlib.redirect_stderr(said):
+        recovered = runtime.recover_orphans()
+    lines = said.getvalue().splitlines()
+    check("only a removed orphan is reported as recovered",
+          recovered == ["run-of-cid_fine"])
+    check("each one that may still be there is named, one line each",
+          len(lines) == 3 and all(cid in line for cid, line in zip(
+              ("cid_stuck", "cid_hangs", "cid_unread"), lines, strict=True)))
+    check("with Docker's reason", "device busy" in said.getvalue())
+
+
+def test_a_docker_that_cannot_be_started_is_a_failed_cleanup() -> None:
+    """Anything else would cost the result of a run that has finished."""
+    def runner(argv, **_kwargs):
+        raise OSError(24, "Too many open files")
+
+    runtime = DockerGVisorRuntime(GVisorConfig(image=IMAGE), runner=runner)
+    expect_raises(
+        "cleanup without a process to spare", StrictCleanupFailed, "Too many open files",
+        lambda: runtime.cleanup("r1"),
+    )
+
+
+def test_recover_orphans_reports_a_docker_that_does_not_answer() -> None:
+    def runner(argv, **_kwargs):
+        raise subprocess.TimeoutExpired(argv, 10)
+
+    runtime = DockerGVisorRuntime(GVisorConfig(image=IMAGE), runner=runner)
+    expect_raises(
+        "enumeration that hangs", StrictRuntimeUnavailable, "enumerate",
+        runtime.recover_orphans,
+    )
+
+
 def test_recover_orphans_fails_closed_when_it_cannot_enumerate() -> None:
     def runner(argv, **_kwargs):
         if argv[1] == "ps":
@@ -647,6 +729,7 @@ def test_execute_with_no_stdin_still_sees_eof_live() -> None:
 if __name__ == "__main__":
     test_config_requires_digest_pinned_image()
     test_probe_requires_registered_runsc_and_cgroup_v2()
+    test_a_docker_that_cannot_be_started_is_a_failed_cleanup()
     test_probe_reports_versioned_gvisor_attestation()
     test_launch_is_shell_free_and_applies_every_outer_limit()
     test_empty_stdin_launch_is_unchanged_from_before_the_bind_mount()
@@ -666,6 +749,9 @@ if __name__ == "__main__":
     test_check_prerequisites_deep_runs_a_canary_verified_out_of_band()
     test_recover_orphans_removes_owned_containers_and_returns_run_ids()
     test_recover_orphans_never_removes_a_container_that_lost_our_label_in_a_race()
+    test_both_ways_docker_says_that_a_container_is_absent()
+    test_recover_orphans_reports_what_it_could_not_remove()
+    test_recover_orphans_reports_a_docker_that_does_not_answer()
     test_recover_orphans_fails_closed_when_it_cannot_enumerate()
     test_execute_delivers_program_stdin_to_a_real_gvisor_guest()
     test_execute_with_no_stdin_still_sees_eof_live()

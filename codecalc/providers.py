@@ -8,12 +8,15 @@ one it does not implement fails explicitly.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sys
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Protocol, runtime_checkable
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 from . import __version__, contract, errors, executor, spec_identity
@@ -376,11 +379,24 @@ class ProviderInterfaceMismatch(ValueError):
 class ProviderOperationFailure(RuntimeError):
     """A provider lifecycle operation failed after secrets were removed."""
 
-    def __init__(self, provider_id: str, operation: str) -> None:
+    def __init__(self, provider_id: str, operation: str, *,
+                 unreachable: bool = False, no_reply: bool = False,
+                 no_such_run: bool = False, reason: str | None = None) -> None:
         self.provider_id = provider_id
         self.operation = operation
+        #: The provider cannot be asked at all (no connection, no credential),
+        #: so its other runs would fail the same way.
+        self.unreachable = unreachable
+        #: This request got no reply. That may be this run only.
+        self.no_reply = no_reply
+        #: Why, in fixed words that are safe to print; None if not known.
+        self.reason = reason
+        #: The service answered that it has no such run. While the run's owner
+        #: lives that can mean "not yet"; only recovery may take it as "gone".
+        self.no_such_run = no_such_run
         self.code = f"provider_{operation}_failed"
-        super().__init__(f"provider {provider_id!r} {operation} failed")
+        super().__init__(f"provider {provider_id!r} {operation} failed"
+                         + (f": {reason}" if reason else ""))
 
 
 @runtime_checkable
@@ -493,6 +509,9 @@ class ProviderDescriptor:
 class LocalExecutionProvider:
     """Adapter for CodeCalc's existing native-or-fallback local executor."""
 
+    #: Written into a run's record, so that only the same kind of provider
+    #: recovers it: two kinds can answer to one id.
+    provider_kind = "local"
     provider_id = "local"
 
     def describe(self) -> dict:
@@ -598,6 +617,7 @@ class LocalExecutionProvider:
 class PistonExecutionProvider:
     """Adapter for a self-hosted Piston v2 HTTP API."""
 
+    provider_kind = "piston"
     provider_id = "piston"
 
     def __init__(self, *, base_url: str, transport: ProviderTransport | None = None,
@@ -819,6 +839,8 @@ def strict_host_platform() -> str:
 class NativeStrictExecutionProvider(LocalExecutionProvider):
     """Host strict provider that refuses work until its backend is verified."""
 
+    provider_kind = "native-strict"
+
     def __init__(self, platform_name: str) -> None:
         self.platform_name = platform_name
         self.provider_id = f"{platform_name}-strict"
@@ -877,8 +899,55 @@ class NativeStrictExecutionProvider(LocalExecutionProvider):
         return self.execute(spec)
 
 
+#: What a strict service may take for one request: each Docker call it makes has
+#: 10 s, and a cancel makes up to six, a cleanup up to three. The margin lets its
+#: own answer about a slow Docker arrive.
+_CANCEL_TIMEOUT_S = 70
+_CLEANUP_TIMEOUT_S = 40
+#: The health check makes two Docker calls.
+_HEALTH_TIMEOUT_S = 25
+
+#: How much of a refusal's body is read; the service's own are far shorter.
+_MAX_REFUSAL_BYTES = 64 * 1024
+
+
+def _no_connection(failure: Exception) -> bool:
+    """Whether the request never reached a service. urllib wraps only what goes
+    wrong up to sending it in a URLError; an HTTPError is an answer."""
+    return isinstance(failure, URLError) and not isinstance(failure, HTTPError)
+
+
+def _no_reply(failure: Exception) -> bool:
+    """Whether the request was sent, but the service itself did not answer it:
+    too slow, cut off, or a gateway answered in its place."""
+    if isinstance(failure, HTTPError):
+        return failure.code in (502, 503, 504)
+    return isinstance(failure, OSError) and not _no_connection(failure)
+
+
+def _says_no_such_run(failure: Exception) -> bool:
+    """Whether the strict service answered that it has no such run. The status
+    alone will not do: a wrong base URL answers 404 too."""
+    if not isinstance(failure, HTTPError) or failure.code != 404:
+        return False
+    try:
+        with failure:
+            body = failure.read(_MAX_REFUSAL_BYTES)
+        return json.loads(body).get("reason") == "no_such_run"
+    except Exception:  # cut off, not JSON, nested too deeply: it does not say so
+        return False
+
+
 class RemoteStrictExecutionProvider:
-    """Authenticated client for the Linux strict execution service."""
+    """Authenticated client for the Linux strict execution service.
+
+    `service_identity` tells services apart in run records. It is an unsalted
+    SHA-256 of the scheme, host and port, and of the path if the URL has one
+    beyond "/". Whoever reads a record can test guesses against it, so a secret
+    does not belong in the path: it goes in Authorization, which is no part of it.
+    """
+
+    provider_kind = "remote-strict"
 
     def __init__(self, *, client_platform: str, base_url: str,
                  authorization: str | None = None,
@@ -890,8 +959,16 @@ class RemoteStrictExecutionProvider:
         loopback = parsed.hostname in {"127.0.0.1", "::1", "localhost"}
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("remote strict provider credentials belong in Authorization")
+        # Every request path is added at the end of this address.
+        if "?" in self.base_url or "#" in self.base_url:
+            raise ValueError("remote strict provider URL cannot have a query or a fragment")
         if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
             raise ValueError("remote strict provider requires HTTPS (HTTP is loopback-only)")
+        host = parsed.netloc.lower().removesuffix(
+            ":443" if parsed.scheme == "https" else ":80")
+        #: Which service this is, for run records (see the class docstring).
+        self.service_identity = hashlib.sha256(
+            f"{parsed.scheme}://{host}{parsed.path}".encode()).hexdigest()
         self._transport = transport or PistonHTTPTransport(self.base_url)
         self._headers = ({"Authorization": authorization} if authorization else {})
         self._authenticated = bool(authorization)
@@ -1056,25 +1133,40 @@ class RemoteStrictExecutionProvider:
         del run_id
         raise UnsupportedCapability(self.provider_id, "stream")
 
-    def cancel(self, run_id: str) -> None:
+    def _lifecycle(self, operation: str, method: str, path: str,
+                   payload: dict | None, timeout: int) -> None:
         if not self._authenticated:
-            raise ProviderOperationFailure(self.provider_id, "cancel")
+            raise ProviderOperationFailure(
+                self.provider_id, operation, unreachable=True,
+                reason=f"no credential is configured ({STRICT_AUTHORIZATION_ENV})")
         try:
-            self._transport(
-                "POST", f"/v1/runs/{run_id}/cancel", dict(self._headers), {}, 10
-            )
-        except Exception:
-            raise ProviderOperationFailure(self.provider_id, "cancel") from None
+            self._transport(method, path, dict(self._headers), payload, timeout)
+        except Exception as exc:
+            no_connection, no_reply = _no_connection(exc), _no_reply(exc)
+            raise ProviderOperationFailure(
+                self.provider_id, operation, unreachable=no_connection,
+                no_reply=no_reply, no_such_run=_says_no_such_run(exc),
+                reason=("the service cannot be reached" if no_connection
+                        else "the service did not answer" if no_reply else None),
+            ) from None
+
+    def check_answers(self) -> None:
+        """Raise ProviderOperationFailure if the service gives no answer at all.
+        Any answer will do, also one that says it is not ready."""
+        try:
+            self._lifecycle("health", "GET", "/v1/health", None, _HEALTH_TIMEOUT_S)
+        except ProviderOperationFailure as exc:
+            if exc.unreachable or exc.no_reply:
+                exc.unreachable = True
+                raise
+
+    def cancel(self, run_id: str) -> None:
+        self._lifecycle("cancel", "POST", f"/v1/runs/{run_id}/cancel", {},
+                        _CANCEL_TIMEOUT_S)
 
     def cleanup(self, run_id: str) -> None:
-        if not self._authenticated:
-            raise ProviderOperationFailure(self.provider_id, "cleanup")
-        try:
-            self._transport(
-                "DELETE", f"/v1/runs/{run_id}", dict(self._headers), None, 10
-            )
-        except Exception:
-            raise ProviderOperationFailure(self.provider_id, "cleanup") from None
+        self._lifecycle("cleanup", "DELETE", f"/v1/runs/{run_id}", None,
+                        _CLEANUP_TIMEOUT_S)
 
     def collect_artifacts(self, run_id: str) -> list[dict]:
         del run_id

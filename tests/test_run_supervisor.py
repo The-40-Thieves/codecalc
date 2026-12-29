@@ -240,6 +240,50 @@ def test_cancel_on_a_provider_that_cannot_cancel_leaves_the_run_collectible() ->
               result.get("stdout") == "not stranded")
 
 
+def test_a_slow_cleanup_holds_up_no_other_run() -> None:
+    """The remote DELETE ran under the supervisor's lock, so everything waited."""
+    provider = BlockingProvider()
+    asked, answer = threading.Event(), threading.Event()
+
+    def slow(run_id: str) -> None:
+        provider.cleaned.append(run_id)
+        asked.set()
+        answer.wait(20)
+
+    provider.cleanup = slow
+    provider.release.set()
+    registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
+    registry.register(provider)
+    with run_state_dir("codecalc-runs-") as root:
+        supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
+        first = supervisor.start(providers.ComputationSpec("python3", "first"))
+        supervisor.wait(first.run_id, timeout=5)
+        answers: list[dict] = []
+        cleaners = [threading.Thread(
+            target=lambda: answers.append(supervisor.cleanup(first.run_id))) for _ in range(2)]
+        for cleaner in cleaners:
+            cleaner.start()
+        asked.wait(5)
+        done = threading.Event()
+
+        def another() -> None:
+            second = supervisor.start(providers.ComputationSpec("python3", "second"))
+            supervisor.wait(second.run_id, timeout=5)
+            supervisor.inspect(first.run_id)
+            done.set()
+
+        threading.Thread(target=another, daemon=True).start()
+        check("other runs start, finish and are inspected meanwhile", done.wait(10))
+        check("the run is not called cleaned before the provider says so",
+              supervisor.inspect(first.run_id)["cleaned"] is False)
+        answer.set()
+        for cleaner in cleaners:
+            cleaner.join(10)
+        check("two cleanups at once ask the provider once",
+              provider.cleaned == [first.run_id]
+              and sorted(a["already_cleaned"] for a in answers) == [False, True])
+
+
 def test_admission_cap_rejects_a_submission_past_the_limit() -> None:
     """fix round, review Important #3a."""
     provider = BlockingProvider()
@@ -937,6 +981,7 @@ if __name__ == "__main__":
     test_journal_is_bounded_and_orphans_are_reconciled()
     test_cleanup_is_capability_gated_and_does_not_crash_on_a_provider_without_it()
     test_cancel_on_a_provider_that_cannot_cancel_leaves_the_run_collectible()
+    test_a_slow_cleanup_holds_up_no_other_run()
     test_admission_cap_rejects_a_submission_past_the_limit()
     test_a_set_but_empty_admission_cap_does_not_crash_the_server_at_import()
     test_prune_never_deletes_a_still_active_runs_journal()

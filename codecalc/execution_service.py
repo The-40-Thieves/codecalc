@@ -307,6 +307,9 @@ class ExecutionService:
                         # the caller asked for. Mirror run_inspect (server.py): keep
                         # the result and append `cleanup_error`.
                         result["cleanup_error"] = str(cleanup_failure)
+                    else:
+                        # One the strict service reported is settled now.
+                        result.pop("cleanup_error", None)
                 else:
                     result = dict(provider.execute(run_spec))
             except UnsupportedCapability as exc:

@@ -60,6 +60,8 @@ from .strict_runtime import (
     ENFORCEMENT_CONTROLS,
     ISOLATION_PROFILE,
     DockerGVisorRuntime,
+    StrictRunNotFound,
+    StrictRunNotStarted,
     StrictRuntimeUnavailable,
     strict_execution_config,
 )
@@ -85,6 +87,25 @@ STRICT_SERVICE_PROVIDER_ID = "linux-strict"
 #: negotiates chunked ``Transfer-Encoding`` and ``rfile.read(length)`` is its
 #: only body read, so there is no unbounded-chunked path to close here.
 MAX_CONTENT_LENGTH = 1024 * 1024  # 1 MiB
+
+#: The `reason` of the 404 that means "no such run", not "no such endpoint".
+NO_SUCH_RUN = "no_such_run"
+
+#: The `reason` of the 409 for an execute whose run was declared over before it.
+RUN_ENDED = "run_ended"
+
+#: Reply fields whose values are this service's own words. Not redacted: a token
+#: that is part of one would change what a client reads there.
+_FIXED_FIELDS = ("reason", "status")
+
+#: How long, and for how many runs, an execute is refused after the service said
+#: that the run is not there or was deleted. It has to outlast a request that is
+#: already on its way, whose sender may be gone. Beyond the count the oldest is
+#: forgotten first. In memory only: a restart forgets them all, but also drops
+#: the connections such a request could still come in on. One that a proxy holds
+#: back past the time, the count or a restart would run.
+ENDED_RUN_SECONDS = 900.0
+MAX_ENDED_RUNS = 4096
 
 #: Ceiling on retained run records. ``_runs`` only shrinks on an explicit
 #: DELETE; a client that submits and never cleans up would otherwise grow the
@@ -158,6 +179,11 @@ class StrictService:
         # first, exactly as the providers build their own redaction sets.
         self._secrets = tuple(sorted({token, self._expected}, key=len, reverse=True))
         self._runs: dict[str, dict[str, Any]] = {}
+        #: Runs with an execute request in progress, once per request. Not read
+        #: from `_runs`: cancel and DELETE change that while the request goes on.
+        self._executing: list[str] = []
+        #: Runs declared over -> when to forget that, oldest first.
+        self._ended: dict[str, float] = {}
         self._lock = threading.Lock()
 
     # ── plumbing ────────────────────────────────────────────────────────────
@@ -170,6 +196,28 @@ class StrictService:
 
     def _redact(self, value: Any) -> Any:
         return _redact_secrets(value, self._secrets)
+
+    def _redact_reply(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Redact all but the fields this service words itself."""
+        fixed = {name: payload[name] for name in _FIXED_FIELDS if name in payload}
+        return {**self._redact(payload), **fixed}
+
+    def _end_locked(self, run_id: str) -> None:
+        """Refuse any later execute of this run. Caller MUST hold the lock."""
+        now = time.monotonic()
+        self._ended.pop(run_id, None)
+        self._ended[run_id] = now + ENDED_RUN_SECONDS
+        for old, forget_at in list(self._ended.items()):
+            if len(self._ended) <= MAX_ENDED_RUNS and forget_at > now:
+                break
+            del self._ended[old]
+
+    def _end_unless_executing(self, run_id: str) -> bool:
+        with self._lock:
+            if run_id in self._executing:
+                return False
+            self._end_locked(run_id)
+            return True
 
     def _evict_oldest_locked(self) -> None:
         """Drop terminal-state run records, oldest first, until ``_runs`` is
@@ -204,7 +252,7 @@ class StrictService:
         try:
             return self._route(method, path, body)
         except _HttpError as exc:
-            return exc.status, self._redact(exc.payload)
+            return exc.status, self._redact_reply(exc.payload)
         except Exception as exc:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {
                 "ok": False,
@@ -344,6 +392,12 @@ class StrictService:
             "created_at": time.time(),
         }
         with self._lock:
+            if self._ended.get(run_id, 0) > time.monotonic():
+                raise _HttpError(
+                    HTTPStatus.CONFLICT,
+                    {"ok": False, "reason": RUN_ENDED, "run_id": run_id,
+                     "error": "this run was already reported as gone or deleted"},
+                )
             in_flight = sum(1 for r in self._runs.values() if r.get("status") == "running")
             if in_flight >= MAX_CONCURRENT_RUNS:
                 raise _HttpError(
@@ -355,6 +409,7 @@ class StrictService:
                     },
                 )
             self._runs[run_id] = record
+            self._executing.append(run_id)
             self._evict_oldest_locked()
         try:
             result = runtime.execute(
@@ -390,6 +445,9 @@ class StrictService:
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"ok": False, "error": message, "run_id": run_id},
             ) from None
+        finally:
+            with self._lock:
+                self._executing.remove(run_id)
 
         result = dict(result)
         # The client's execute_managed VERIFIES this block: every strict control
@@ -420,12 +478,32 @@ class StrictService:
                 HTTPStatus.NOT_FOUND,
                 {"ok": False, "error": "no such run", "run_id": run_id},
             )
-        return HTTPStatus.OK, self._redact(snapshot)
+        return HTTPStatus.OK, self._redact_reply(snapshot)
 
     def _cancel(self, run_id: str) -> tuple[HTTPStatus, dict[str, Any]]:
         self._valid_run_id(run_id)
         try:
-            self._resolve_runtime().cancel(run_id)
+            runtime = self._resolve_runtime()
+            try:
+                runtime.cancel(run_id)
+            except StrictRunNotStarted:
+                # Its request may be about to start it. With none in progress
+                # nothing ever will, and it would refuse every cancel for ever.
+                if not self._end_unless_executing(run_id):
+                    raise
+                runtime.cleanup(run_id)
+        except StrictRunNotFound as exc:
+            # Said apart from the 409 below so that a caller recovering a run
+            # can go on to clean it up. A run whose request is in progress may
+            # have no container YET, so it stays a conflict; for any other the
+            # answer is final, as a later execute is refused.
+            gone = self._end_unless_executing(run_id)
+            raise _HttpError(
+                HTTPStatus.NOT_FOUND if gone else HTTPStatus.CONFLICT,
+                {"ok": False, "cancelled": False,
+                 **({"reason": NO_SUCH_RUN} if gone else {}),
+                 "error": self._redact(str(exc)), "run_id": run_id},
+            ) from None
         except StrictRuntimeUnavailable as exc:
             raise _HttpError(
                 HTTPStatus.CONFLICT,
@@ -439,16 +517,23 @@ class StrictService:
 
     def _cleanup(self, run_id: str) -> tuple[HTTPStatus, dict[str, Any]]:
         self._valid_run_id(run_id)
-        # Idempotent: DockerGVisorRuntime.cleanup is a no-op when nothing owned
-        # exists under the name, so a repeated DELETE succeeds.
+        # Idempotent: DockerGVisorRuntime.cleanup is a no-op when nothing exists
+        # under the name, so a repeated DELETE succeeds.
         try:
-            self._resolve_runtime().cleanup(run_id)
+            removed = self._resolve_runtime().cleanup(run_id)
         except StrictRuntimeUnavailable as exc:
             raise _HttpError(
                 HTTPStatus.CONFLICT,
                 {"ok": False, "error": self._redact(str(exc)), "run_id": run_id},
             ) from None
         with self._lock:
+            if removed is False and run_id in self._executing:
+                raise _HttpError(
+                    HTTPStatus.CONFLICT,
+                    {"ok": False, "run_id": run_id,
+                     "error": "the run is in progress and has no container now"},
+                )
+            self._end_locked(run_id)
             self._runs.pop(run_id, None)
         return HTTPStatus.OK, {"ok": True, "cleaned": True, "run_id": run_id}
 
