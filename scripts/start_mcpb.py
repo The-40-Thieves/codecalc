@@ -163,7 +163,7 @@ def main() -> int:
 
         probe = subprocess.run(
             ["uv", "run", "--directory", str(bundle), "python", "-c", PROBE],
-            env=env, stdout=subprocess.PIPE, text=True, timeout=STARTUP_SECONDS)
+            env=env, stdout=subprocess.PIPE, encoding="utf-8", timeout=STARTUP_SECONDS)
         if probe.returncode != 0:
             raise SystemExit("::error::the bundle's environment did not install or import")
         ran = json.loads(probe.stdout)

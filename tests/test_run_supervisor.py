@@ -993,7 +993,8 @@ def test_a_record_stays_readable_at_any_umask() -> None:
         mode = (Path(tmp) / "owner").stat().st_mode & 0o777
         check("... and so is its owner's lock file", lock is not None and mode == 0o600)
         run_supervisor._close_lock(lock)
-        supervisor = run_supervisor.RunSupervisor(providers.ProviderRegistry(), state_dir=Path(tmp))
+        supervisor = run_supervisor.RunSupervisor(
+            providers.ProviderRegistry(default_provider_id="blocking"), state_dir=Path(tmp))
         os.umask(0o777)
         try:
             supervisor.recover_orphans()
