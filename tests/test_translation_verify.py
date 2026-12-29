@@ -2168,7 +2168,9 @@ if executor.probe().get("node"):
     check("compare_edge_cases says it was cut",
           _e["output_truncated"] == 1 and _e["inconclusive_inputs"] == [""]
           and all(run["output_truncated"] is True for run in _e["results"][0]["runs"].values()),
-          f"-> {_e.get('output_truncated')} {_e.get('inconclusive')}")
+          f"-> {_e.get('output_truncated')} {_e.get('inconclusive_inputs')} " + str({
+              lang: {k: v for k, v in run.items() if not k.startswith("stdout")}
+              for lang, run in _e["results"][0]["runs"].items()}))
     _e = compare_edge_cases({"python3": "print('a' * 500 + 'b')",
                              "node": "console.log('a'.repeat(500) + 'c')"}, [""])
     check("compare_edge_cases compares past the part it shows",

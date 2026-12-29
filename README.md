@@ -21,9 +21,8 @@ Three things nobody else offers together cleanly:
 - **Offline-core** — ships no model, no API key, no gateway, no telemetry.
   The core opens no sockets; network access is opt-in and only where a
   specific tool's job needs it (the Piston provider, `install_package`, the
-  runtime-update tools, executed code unless `no_net`, and a one-time
-  in-process grammar download on first `analyze_complexity` — full breakdown
-  in the network-boundary table below).
+  runtime-update tools, executed code unless `no_net`, and the grammar
+  prefetch command — full breakdown in the network-boundary table below).
 - **Sandboxed & opt-in strict execution** — default local execution applies
   resource limits and a scrubbed environment only (no filesystem, network,
   or syscall boundary, disclosed via `strict_profile_not_requested` in
@@ -152,7 +151,7 @@ SMT solver to do it. So it is an extra:
 |---|---|---|
 | `codecalc` | ~32 MB | execute_code, sessions, packages, complexity-free tools |
 | `codecalc[symbolic]` | +83 MB | evaluate_expression, solve, limits, truth tables, z3, units |
-| `codecalc[parsing]` | +5 MB installed, **+89 MB fetched on first use** | analyze_complexity via tree-sitter |
+| `codecalc[parsing]` | +5 MB installed, **+89 MB fetched by the grammar prefetch** | analyze_complexity via tree-sitter |
 | `codecalc[full]` | ~120 MB | everything |
 
 Nothing fails silently: a tool whose extra is missing returns
@@ -343,7 +342,7 @@ difference is worth stating rather than leaving a reader to discover:
 
 | layer | reaches the network? |
 |---|---|
-| CodeCalc core | **No HTTP client, model gateway, or telemetry.** One dependency exception: `analyze_complexity` may download a grammar on first use (see below) |
+| CodeCalc core | **No HTTP client, model gateway, or telemetry.** No tool call downloads a grammar (see below) |
 | configured Piston provider | **Yes, explicitly.** Calls only the operator-supplied `CODECALC_PISTON_URL`; credentials stay in its authorization header and are redacted from results |
 | `install_package` | **Yes, by design.** It runs uv / npm / gem / cargo, which fetch from their registries. Installer hooks also run *outside* the sandbox — see [SECURITY.md](SECURITY.md) |
 | `runtimes_status`, `update_runtimes` | **Yes.** They shell out to mise / rustup / swiftly / npm, which check remote versions |
@@ -384,24 +383,21 @@ already has — and a run that grows past it after a successful install is
 refused with a stamped `resource_exhausted` naming the measured size and the
 cap.
 
-**The grammar download, stated plainly, because it is the one that is easy to
-miss.** The other three paths above go through a CHILD PROCESS, which is what
-`tests/test_offline.py` says it cannot see. This one does not:
-`tree-sitter-language-pack` ships a ~5 MB extension and fetches each grammar on
-first use, **in-process**, into a local cache — 28 grammars, 89 MB, about 15
-seconds on a cold cache. So the first `analyze_complexity` call for a given
-language opens a socket from inside the server.
+**Grammars are downloaded only when you ask.**
+`tree-sitter-language-pack` ships a ~5 MB extension without the grammars (28
+grammars, 89 MB, about 15 seconds to fetch). Run `codecalc-prefetch-grammars`,
+`python scripts/prefetch_grammars.py` from a source checkout, or
+`codecalc setup --write` on a first install. `analyze_complexity` never
+downloads one: until the grammar is cached it uses the regex analyser, and the
+result says `analysis: regex-fallback` and names the command to run.
 
-It is verified (the pack checks a signature and raises on a checksum mismatch),
-it is cached, and it never happens again for that language. So the offline-core
-claim is scoped to steady state: this first-use grammar fetch is the one
-in-process exception, which is why it is called out here rather than glossed
-over.
+The download is verified (the pack checks a signature and raises on a checksum
+mismatch).
 
-**For an offline or egress-restricted install**, warm the cache first — it is one
-command, and afterwards nothing here reaches the network. If you installed
-codecalc (`pip install`/`uvx`, not a source checkout), `scripts/` did not come
-with it, so use the shipped console script instead:
+**For an offline or egress-restricted install**, warm the cache on a host with
+network access — it is one command. If you installed codecalc (`pip
+install`/`uvx`, not a source checkout), `scripts/` did not come with it, so use
+the shipped console script:
 
 ```bash
 codecalc-prefetch-grammars                    # installed: fetch all 28 grammars
@@ -416,7 +412,7 @@ python scripts/prefetch_grammars.py --print-cache-dir  # the directory to copy
 ```
 
 `codecalc doctor` reports whether that cache is populated, so this is
-discoverable before it matters rather than after a tool call degrades.
+discoverable before it matters rather than after a tool call falls back.
 
 ## Architecture (language-per-strength)
 
@@ -553,7 +549,7 @@ analysis, binary64 introspection.
 | `truth_table` | Boolean algebra: `a and b or not c`, `p xor q`, `a implies b` |
 | `z3_check` | SMT-LIB2 satisfiability + model. An `unsat` verdict is graded `solver_proven`; `sat` is graded `ungraded` (decided, but not proof-shaped — see [Grade vocabulary](#grade-vocabulary)) |
 | `matrix` | Structured matrix ops: det/inverse/eigenvalues/transpose/rank/trace on a `rows` array — never a caller string through sympify, so `evaluate_expression`'s `[`/`]` RCE screen never applies. Each entry screened individually |
-| `analyze_complexity` | Static Big-O estimate from code structure, parsed with **tree-sitter** (every supported language). Reports `analysis: tree-sitter\|regex-fallback` so you can tell a parse from a guess |
+| `analyze_complexity` | Static Big-O estimate from code structure, parsed with **tree-sitter** (every supported language). Reports `analysis: tree-sitter\|regex-fallback` so you can tell a parse from a guess. Loop bounds are not evaluated: `for i in range(10)` reports O(n) like any other loop |
 | `benchmark` | Empirical Big-O: runs code at increasing N, fits growth curve |
 | `compare_execution` | Same code across N languages side-by-side |
 | `runtimes_status` | **Non-mutating** update check: current vs latest for every language runtime, which package manager owns it, and the command that would run |
@@ -1093,7 +1089,7 @@ PYTHONPATH=. .venv/bin/python tests/test_mcp_all.py         # every tool over MC
 PYTHONPATH=. .venv/bin/python tests/test_executor_sweep.py  # sandbox regressions
 ```
 
-86 test files and 21 CI-invoked scripts, **10584 assertions**. "CI-invoked"
+87 test files and 21 CI-invoked scripts, **10668 assertions**. "CI-invoked"
 means referenced by path (`scripts/<name>.py`) from a job in
 `.github/workflows/*.yml` — `scripts/check_claims.py` derives the count that
 way and gates it, so a script wired into a workflow without this sentence

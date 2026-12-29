@@ -330,18 +330,17 @@ def _grammar_cache() -> dict:
     """Is the tree-sitter grammar cache warm?
 
     `analyze_complexity` parses with tree-sitter, and the grammars are NOT in
-    the wheel — `tree-sitter-language-pack` ships a ~5 MB extension and fetches
-    each grammar on first use, in-process, into a local cache (28 grammars,
-    89 MB, ~15s cold).
+    the wheel — `tree-sitter-language-pack` ships a ~5 MB extension and the
+    grammars are downloaded separately into a local cache (28 grammars, 89 MB,
+    ~15s).
 
-    That is a socket opened from inside the server, which is a surprise on a
-    host chosen for being offline. Reported here so it is discoverable BEFORE a
-    tool call degrades to `regex-fallback`, rather than after — an operator
-    planning an air-gapped install otherwise has no way to find out.
+    A tool call never downloads one (THE-2206). Reported here so it is
+    discoverable BEFORE a tool call answers with `regex-fallback`, rather than
+    after.
 
-    `cached: false` is not an error. It means the first analysis of each
-    language will reach the network; `codecalc-prefetch-grammars` (or, from a
-    source checkout, `scripts/prefetch_grammars.py`) warms it.
+    `cached: false` is not an error. It means analysis uses the regex analyser
+    until `codecalc-prefetch-grammars` (or, from a source checkout,
+    `scripts/prefetch_grammars.py`) warms the cache.
     """
     if not optional.have("tree_sitter_language_pack"):
         return {"extra_installed": False, "cached": False, "path": None,
@@ -370,10 +369,10 @@ def _grammar_cache() -> dict:
         "path": path,
         "grammars": count,
         "detail": None if count else (
-            "no grammars cached — the first analyze_complexity call per "
-            "language will DOWNLOAD one. Run `codecalc-prefetch-grammars` "
+            "no grammars cached — analyze_complexity uses the regex "
+            "fallback and downloads nothing. Run `codecalc-prefetch-grammars` "
             "(installed) or `python scripts/prefetch_grammars.py` (from "
-            "source) to warm it, which is what an offline install needs"),
+            "source) to get the parser"),
     }
 
 

@@ -82,7 +82,11 @@ from . import (
 from . import (
     dependencies as dependencies_module,
 )
-from .mcp_middleware import redact_validation_errors_middleware, timeout_middleware
+from .mcp_middleware import (
+    end_abandoned_solver_middleware,
+    redact_validation_errors_middleware,
+    timeout_middleware,
+)
 
 #: Bearer token for the Streamable HTTP transport. Unset means the
 #: transport is loopback-only: `serve-http` REFUSES a non-loopback bind
@@ -505,7 +509,8 @@ mcp = MCPServer(
     # leaves this process, so it runs on whatever the timeout middleware (or
     # anything else in the chain) ultimately returns, not just what the
     # tool handler itself produced.
-    middleware=[redact_validation_errors_middleware, timeout_middleware],
+    middleware=[redact_validation_errors_middleware, timeout_middleware,
+                end_abandoned_solver_middleware],
     # Bearer auth for the HTTP transport, absent unless CODECALC_HTTP_TOKEN is
     # set. Inert over stdio either way. The OAuth-issuer path is deliberately
     # NOT built here — `_static_token_auth()`, not `_http_auth()` — because

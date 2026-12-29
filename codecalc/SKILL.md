@@ -70,7 +70,7 @@ untrue, and each was added after that implication bit someone.
 | `inconclusive > 0` | Surface it. Not a pass, not a failure, and the caller is entitled to know which they got |
 | `unenforced: [...]` non-empty | The guarantee you are about to describe **did not hold**. Name what was not applied |
 | `backend: "python"` | Weaker sandbox. `no_net` was not applied and `peak_memory_kb` is `None` |
-| `analysis: "regex-fallback"` | The structure was **guessed**, not parsed |
+| `analysis: "regex-fallback"` | The structure was **guessed**, not parsed; its notes say how to get the parser |
 | `method: "static-estimate"` | Nobody measured this. `benchmark` reports `method: "empirical"` |
 | `output_error` present | `stdout`/`stderr` are **not** what the program produced |
 | `ok: false` | Say what failed. The `error` field is written to be quoted |
@@ -93,4 +93,6 @@ a result's shape is exactly as unreliable as confidence about arithmetic.
   `DEFAULT_EDGE_INPUTS` unless you pass your own. It is evidence, not proof.
   Pass inputs that would distinguish your port if it were wrong.
 - `analyze_complexity` reads structure. It cannot see work hidden inside a
-  library call.
+  library call, and it does not evaluate loop bounds: `range(10)` reports O(n).
+  Its `regex-fallback` can count two sibling comprehensions on one line as
+  nested.

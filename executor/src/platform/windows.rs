@@ -1127,6 +1127,10 @@ pub fn spawn_and_wait(
         process = p;
     } else {
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        // `Command` goes on to this process's own PATH and the system folders
+        // when the sandbox PATH has no such program. What the language list
+        // calls absent must not start here either.
+        resolve_command_program(&cmd)?;
         let spawned: Child = cmd.spawn()?;
         process = spawned.as_raw_handle() as HANDLE;
         child = Some(spawned);

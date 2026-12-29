@@ -158,10 +158,10 @@ the per-tool deadlines in one table rather than scattered across decorators.
 
 **It bounds the RESPONSE, not the CPU.** The guarded tools are synchronous and
 run on a worker thread; a deadline stops us *waiting* for that thread, it cannot
-interrupt it. The load-bearing bounds are the ones above it in this list: the
-input caps (16 variables, 2,000 chars) and `z3`'s own
-`solver.set("timeout", 5000)`. Of the three, z3 is the only one that actually
-stops computing.
+interrupt it. The load-bearing bounds are the input caps (16 variables, 2,000
+chars) and, for `z3_check` and `branch_reachability`, a process of their own with
+memory and total-time limits (`codecalc/solver_process.py`), which is ended when
+it meets one. `solver.set("timeout", 5000)` still limits solving inside it.
 
 The verification source is also gone: context7 was removed entirely in PR #20,
 so "confirmed via context7 docs" is no longer a claim anyone can re-run from
@@ -638,9 +638,10 @@ Moved from fastmcp to the official `mcp` SDK 2.0, protocol revision
    **It bounds the RESPONSE, not the CPU**, and that distinction is now written
    down where it was previously glossed. The guarded tools are synchronous and
    run on a worker thread; a deadline stops us *waiting* for that thread, it
-   cannot interrupt it. The load-bearing bounds remain the input caps (16
-   variables, 2,000 chars) and `z3`'s own `solver.set("timeout", 5000)` — z3 is
-   the only one of the three that actually stops computing.
+   cannot interrupt it. The load-bearing bounds are the input caps (16
+   variables, 2,000 chars) and, for `z3_check` and `branch_reachability`, a
+   process of their own with memory and total-time limits
+   (`codecalc/solver_process.py`), which is ended when it meets one.
 
    It raises `MCPError(-32010, …)` rather than a bare `TimeoutError`: verified
    that any other exception is flattened by the dispatcher to "Internal server

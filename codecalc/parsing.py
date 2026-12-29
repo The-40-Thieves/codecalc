@@ -19,14 +19,18 @@ so rather than guessing.
 Grammars come from `tree-sitter-language-pack`, which ships them PRE-COMPILED
 with wheels for manylinux/macOS/win_amd64. That matters: building grammars at
 install time would need a C toolchain on every platform and would have undone
-the cross-platform work. All 32 registry entries resolve to a parser.
+the cross-platform work. All 32 registry entries resolve to a parser once
+`codecalc.prefetch` has downloaded the grammars; this module never does.
 """
 
 from __future__ import annotations
 
+import os
+import re
+import shlex
+import sys
 import threading
 from dataclasses import dataclass, field
-from functools import cache
 
 from . import registry
 from .optional import require
@@ -80,12 +84,35 @@ def grammar_name(language: str) -> str | None:
 _GRAMMAR_ERRORS: dict[str, str] = {}
 
 
-@cache
-def _grammar_available(name: str) -> bool:
-    try:
-        pack = require("tree_sitter_language_pack")
+#: The command that downloads grammars. Nothing else in codecalc does: a tool
+#: call must not open a connection nobody asked for (THE-2206).
+#: It names this interpreter, so it works where no codecalc script is on PATH
+#: (the desktop bundle, `uvx`) and fills the cache of the version that is running.
+def _prefetch_hint(python: str, windows: bool) -> str:
+    if not windows:
+        return f"`{shlex.quote(python)} -m codecalc.prefetch`"
+    if re.fullmatch(r"[\w:\\/.-]+", python):
+        return f"`{python} -m codecalc.prefetch`"
+    # PowerShell reads a quoted path as text unless `&` comes first; cmd.exe
+    # does not accept the `&`.
+    return f'`"{python}" -m codecalc.prefetch` (in PowerShell, put `& ` in front)'
 
-        pack.get_language(name)
+
+PREFETCH_HINT = _prefetch_hint(sys.executable or "python", os.name == "nt")
+
+
+def _cached_language(name: str):
+    """The grammar from the on-disk cache. Raises rather than download it:
+    the pack's `get_language` and `parser` fetch whatever is missing."""
+    pack = require("tree_sitter_language_pack")
+
+    return pack.Pack.default().language_cache_only(name)
+
+
+def _grammar_available(name: str) -> bool:
+    # Not memoised: a prefetch run while the server is up takes effect at once.
+    try:
+        _cached_language(name)
     except Exception as exc:
         # Type AND message: "ImportError" alone does not distinguish a missing
         # extra from a wheel that will not load on this interpreter, and those
@@ -99,9 +126,9 @@ def _grammar_available(name: str) -> bool:
 def grammar_error(name: str) -> str | None:
     """Why `name` has no parser, or None if it has one or was never asked.
 
-    `_grammar_available` is cached, so ask it first: reading this without having
-    asked reports None for a grammar that was never attempted, which is not the
-    same as one that loaded.
+    Ask `_grammar_available` first: reading this without having asked reports
+    None for a grammar that was never attempted, which is not the same as one
+    that loaded.
     """
     return _GRAMMAR_ERRORS.get(name)
 
@@ -114,15 +141,15 @@ def parser_for(language: str):
     that used to work.
     """
     name = grammar_name(language)
-    if name is None or not _grammar_available(name):
+    if name is None:
         return None
     cache = getattr(_local, "parsers", None)
     if cache is None:
         cache = _local.parsers = {}
     if name not in cache:
-        pack = require("tree_sitter_language_pack")
-
-        cache[name] = pack.Pack.default().parser(name)
+        if not _grammar_available(name):
+            return None  # not remembered: a prefetch takes effect at once
+        cache[name] = require("tree_sitter").Parser(_cached_language(name))
     return cache[name]
 
 
@@ -147,6 +174,25 @@ LOOP_NODES = (
     "for_range_loop", "while", "until", "for_expression", "while_expression",
     "loop_expression", "do_while_statement", "enhanced_for_statement",
     "for_in_clause", "list_comprehension", "generator_expression",
+)
+
+#: Grammars where the shared vocabulary is wrong (THE-2204). Ruby's `for` loop
+#: node is plain `for`, and `x while y` / `x until y` are nodes of their own.
+#: `do_statement` is a do-while elsewhere, but a `do ... end` block in Lua and
+#: `do`/`catch` in Swift.
+EXTRA_LOOP_NODES: dict[str, tuple[str, ...]] = {
+    "ruby": ("for", "while_modifier", "until_modifier"),
+}
+NOT_LOOP_NODES: dict[str, tuple[str, ...]] = {
+    "lua": ("do_statement",),
+    "swift": ("do_statement",),
+}
+
+#: A comprehension with `for_in_clause` children loops once per clause, not once
+#: per node. One without them (Haskell, Erlang) is counted as a single loop.
+COMPREHENSION_NODES = (
+    "list_comprehension", "set_comprehension", "dictionary_comprehension",
+    "generator_expression",
 )
 
 FUNCTION_NODES = (
@@ -214,13 +260,26 @@ def _callee_name(node, src: bytes) -> str | None:
     return text or None
 
 
+def _no_parser_reason(language: str, grammar: str | None) -> str:
+    """Why `parser_for` returned None, and what gets the parser back."""
+    error = _GRAMMAR_ERRORS.get(grammar or "")
+    if error is None:
+        return f"no tree-sitter grammar for {language!r}"
+    if error.startswith("CacheMissError"):
+        return (f"the tree-sitter grammar for {language!r} is not downloaded; "
+                f"run {PREFETCH_HINT} to get the parser")
+    if error.startswith("MissingExtra"):
+        return f"{error.partition(': ')[2]} Then run {PREFETCH_HINT}."
+    return f"the tree-sitter grammar for {language!r} did not load: {error}"
+
+
 def analyse(code: str, language: str) -> ParseFacts:
     """Parse `code` and report structural facts. Never raises."""
     grammar = grammar_name(language)
     parser = parser_for(language)
     if parser is None:
         return ParseFacts(language=language, grammar=grammar, parsed=False,
-                          reason=f"no tree-sitter grammar for {language!r}")
+                          reason=_no_parser_reason(language, grammar))
 
     src = code.encode("utf8")
     try:
@@ -264,8 +323,28 @@ def analyse(code: str, language: str) -> ParseFacts:
         if _is(ntype, INERT_NODES):
             return
 
+        if ntype in COMPREHENSION_NODES:
+            clauses = sum(c.type == "for_in_clause" for c in node.named_children)
+            if clauses:
+                # Each clause runs inside the ones before it, its iterable
+                # included; the body, written first, runs inside all of them.
+                seen = 0
+                for child in node.children:
+                    if child.type != "for_in_clause":
+                        walk(child, loop_depth + (seen or clauses), fn_stack, tree_depth + 1)
+                        continue
+                    facts.loops += 1
+                    facts.max_loop_depth = max(facts.max_loop_depth, loop_depth + seen + 1)
+                    iterable = child.child_by_field_name("right")
+                    for part in child.children:
+                        walk(part, loop_depth + seen + (part != iterable),
+                             fn_stack, tree_depth + 2)
+                    seen += 1
+                return
+
         here = loop_depth
-        if _is(ntype, LOOP_NODES):
+        if ntype in EXTRA_LOOP_NODES.get(grammar, ()) or (
+                _is(ntype, LOOP_NODES) and ntype not in NOT_LOOP_NODES.get(grammar, ())):
             facts.loops += 1
             here = loop_depth + 1
             facts.max_loop_depth = max(facts.max_loop_depth, here)

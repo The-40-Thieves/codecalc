@@ -25,14 +25,14 @@ one:
   - executed code reaches the network unless no_net is requested AND the native
     executor is present to apply the shim
 
-AND A FOURTH PATH THAT IS NOT A CHILD PROCESS, which is why it went unnoticed
-for so long:
+AND A FOURTH PATH THAT IS NOT A CHILD PROCESS, which went unnoticed for so
+long:
 
-  - analyze_complexity triggers a GRAMMAR DOWNLOAD, in-process, the first time a
-    language is analysed. `tree-sitter-language-pack` ships a ~5 MB extension
-    and fetches each grammar on demand into a local cache — 28 grammars, 89 MB,
-    ~15s cold. Measured: deleting one grammar and asking for it again brings the
-    file back byte-for-byte.
+  - `tree-sitter-language-pack` ships a ~5 MB extension and, asked for a grammar
+    that is not cached, DOWNLOADS it in-process. `analyze_complexity` did that
+    the first time a language was analysed (28 grammars, 89 MB). Since THE-2206
+    only the prefetch command does; tests/test_parsing_vs_regex.py watches that
+    an analysis on an empty cache opens no connection.
 
 The assertions below cover top-level core modules: none imports a socket-capable
 module. `parsing.py` imports tree_sitter_language_pack, which

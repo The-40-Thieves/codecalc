@@ -97,6 +97,11 @@ RUN useradd --create-home --uid 1000 codecalc
 USER 1000:1000
 WORKDIR /home/codecalc
 
+# No tool call downloads a tree-sitter grammar, so an image built with the
+# parsing extra fetches them now, as the user that reads the cache. The default
+# image has no parsing extra and fetches nothing.
+RUN if python -c "import tree_sitter_language_pack" 2>/dev/null; then codecalc-prefetch-grammars; fi
+
 # Stdio MCP server: what the Docker MCP Toolkit / any MCP client spawns as
 # this container's command. tini reaps codecalc's execute_code children and
 # forwards signals; it does not hardcode `codecalc` so a debugging override

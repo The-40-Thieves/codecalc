@@ -2189,11 +2189,11 @@ def build_doctor_schema(dialect: str | None = None, schema_id: str | None = None
                 "required": ["extra_installed", "cached", "path", "grammars",
                              "detail"],
                 "description": (
-                    "tree-sitter grammars are NOT in the wheel: the pack fetches "
-                    "each one on first use, in-process, into a local cache. "
-                    "Reported so an offline or egress-restricted "
-                    "install can see it BEFORE analyze_complexity degrades to "
-                    "regex-fallback. `cached: false` is not a fault."
+                    "tree-sitter grammars are NOT in the wheel: they are "
+                    "downloaded into a local cache by the prefetch command, "
+                    "never by a tool call. Reported so an install can see "
+                    "BEFORE analyze_complexity answers with regex-fallback. "
+                    "`cached: false` is not a fault."
                 ),
                 "properties": {
                     "extra_installed": {"type": "boolean"},

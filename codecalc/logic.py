@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import functools
 import itertools
-import threading
+from collections.abc import Callable
 
-from . import errors
+from . import errors, solver_process
 from .guarded import guarded_call
 from .optional import require
 from .safe_expr import classify_unsafe, names_alone, read_names, safe_parse
@@ -375,12 +375,6 @@ def truth_table(expression: str) -> dict:
     }
 
 
-#: z3py renders every object to text through one module-wide printer that keeps
-#: its output buffer on itself, so two threads formatting at once mix their text.
-#: Held around the formatting only, never around solving.
-_Z3_TEXT_LOCK = threading.Lock()
-
-
 def z3_check(smt2: str, timeout_ms: int = 5000) -> dict:
     """Check satisfiability of an SMT-LIB2 script; return sat/unsat/unknown + model.
 
@@ -390,27 +384,37 @@ def z3_check(smt2: str, timeout_ms: int = 5000) -> dict:
     returned `{"ok": true, "result": "sat"}`. A caller whose generator produced
     nothing — or who forgot the check — was told YES. `truth_table` has always
     rejected an empty expression; this now matches it.
+
+    The script is screened here and runs in a process of its own (see
+    `solver_process`), which bounds its memory and the whole of its time;
+    `timeout_ms` is the solving part.
     """
     refusal = screen_smt(smt2 or "")
     if refusal is not None:
         return refusal
+    return solver_process.run("z3_check", {"smt2": smt2, "timeout_ms": timeout_ms},
+                              solving_seconds=timeout_ms / 1000)
+
+
+def _z3_check(smt2: str, timeout_ms: int, solving: Callable[[], None]) -> dict:
+    """The check itself. Runs in the solver process, never called directly.
+    `solving` is called once the script has been read.
+    """
     try:
-        z3 = IsolatedZ3(require("z3"))  # own context: calls run on several threads
+        z3 = IsolatedZ3(require("z3"))
         solver = z3.Solver()
-        solver.set("timeout", timeout_ms)  # in-process hang guard
+        solver.set("timeout", timeout_ms)
         solver.from_string(smt2)
+        solving()
         verdict = solver.check()
         model = None
         if verdict == z3.sat:
             m = solver.model()
-            with _Z3_TEXT_LOCK:
-                model = {str(d): str(m[d]) for d in m}
+            model = {str(d): str(m[d]) for d in m}
         elif verdict == z3.unsat:
             core = None
             try:
-                terms = solver.unsat_core()
-                with _Z3_TEXT_LOCK:
-                    core = [str(c) for c in terms]
+                core = [str(c) for c in solver.unsat_core()]
             except Exception:
                 # Some solver configurations do not populate an unsat core; report None.
                 pass
@@ -426,6 +430,8 @@ def z3_check(smt2: str, timeout_ms: int = 5000) -> dict:
             "engine": f"z3 {z3.get_version_string()}",
             "timeout_ms": timeout_ms,
         }
+    except MemoryError:
+        raise  # the worker reports it as the memory limit
     except Exception as exc:
         return {"ok": False, "error": f"z3 error: {exc}"}
 

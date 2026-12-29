@@ -1,10 +1,11 @@
 """Refuse the SMT-LIB2 scripts z3_check must not run or cannot answer.
 
 WHY. z3 runs a script's commands, not only its assertions, and some of them act
-on the whole process: most `set-option`s write z3's global parameters (every
-later call's limits and models), others open files, and tactic commands take
-parameters that do. Saving and restoring parameters would race with other
-calls, so a script that asks for any of this is refused before z3 sees it.
+beyond the question asked: most `set-option`s write z3's process-wide parameters
+(the limits the call itself runs under among them), others open files, and tactic
+commands take parameters that do. A script that asks for any of this is refused
+before z3 sees it. Memory and time are bounded elsewhere, by the process the
+script then runs in (see `solver_process`).
 
 Both lists are allowlists: a command or option z3 adds later is refused until
 someone has checked it. The script is read with z3's own token rules, so a
