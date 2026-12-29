@@ -1023,7 +1023,7 @@
         },
         "passed": {
           "type": "boolean",
-          "description": "True only when there is REAL evidence for equivalence: no mismatch, and at least one case where both programs actually ran and agreed. An all-inconclusive run is false. So is one with evidence missing (a time or memory limit, output that was cut or is not UTF-8) on an input that `generate_inputs` did not add."
+          "description": "True only when there is REAL evidence for equivalence: no mismatch, and at least one case where both programs actually ran and agreed. An all-inconclusive run is false. So is one with evidence missing (a time or memory limit, output that was cut or is not UTF-8) on an input that `generate_inputs` did not add. Two programs that both fail after the same stdout do not make it false, even with different exit codes: see `failed_differently`."
         },
         "reason": {
           "type": [
@@ -1282,7 +1282,7 @@
         },
         "failed_differently": {
           "type": "array",
-          "description": "New in 1.26.0. How the two programs' exit codes (on an input the caller chose, also stderr) differ where both fail after the same stdout, one entry per difference. With any, `proof` is not PROVEN. A generated input on which the source program appears to have crashed is not listed.",
+          "description": "New in 1.26.0. How the two programs' exit codes (on an input the caller chose, also stderr) differ where both fail after the same stdout, one entry per difference. With any, `proof` is not PROVEN, but `passed` does not depend on it. A generated input on which the source program appears to have crashed is not listed.",
           "items": {
             "type": "object",
             "required": [
@@ -1444,7 +1444,7 @@
             },
             "passed": {
               "type": "boolean",
-              "description": "True only when there is REAL evidence for equivalence: no mismatch, and at least one case where both programs actually ran and agreed. An all-inconclusive run is false. So is one with evidence missing (a time or memory limit, output that was cut or is not UTF-8) on an input that `generate_inputs` did not add."
+              "description": "True only when there is REAL evidence for equivalence: no mismatch, and at least one case where both programs actually ran and agreed. An all-inconclusive run is false. So is one with evidence missing (a time or memory limit, output that was cut or is not UTF-8) on an input that `generate_inputs` did not add. Two programs that both fail after the same stdout do not make it false, even with different exit codes: see `failed_differently`."
             },
             "reason": {
               "type": [
@@ -1706,7 +1706,7 @@
             },
             "failed_differently": {
               "type": "array",
-              "description": "New in 1.26.0. How the two programs' exit codes (on an input the caller chose, also stderr) differ where both fail after the same stdout, one entry per difference. With any, `proof` is not PROVEN. A generated input on which the source program appears to have crashed is not listed.",
+              "description": "New in 1.26.0. How the two programs' exit codes (on an input the caller chose, also stderr) differ where both fail after the same stdout, one entry per difference. With any, `proof` is not PROVEN, but `passed` does not depend on it. A generated input on which the source program appears to have crashed is not listed.",
               "items": {
                 "type": "object",
                 "required": [
@@ -2237,7 +2237,9 @@
         "auto_scaled",
         "candidate_scores",
         "doubling_ratios",
-        "runs"
+        "runs",
+        "outputs_differ",
+        "output_truncated"
       ],
       "properties": {
         "ok": {
@@ -2351,6 +2353,18 @@
           "type": "number",
           "description": "The fastest size's time, taken off before the ratios. Absent for 'noise-floor'."
         },
+        "outputs_differ": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "True when the repeats of any size printed different output, so the program does not do the same work each time. Null when none is seen to, but a cut output leaves it open."
+        },
+        "output_truncated": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "At how many sizes output was cut at the output cap."
+        },
         "runs": {
           "type": "array",
           "items": {
@@ -2361,7 +2375,9 @@
               "duration_ms",
               "all_runs_ms",
               "stdout",
-              "stderr"
+              "stderr",
+              "outputs_differ",
+              "output_truncated"
             ],
             "properties": {
               "n": {
@@ -2386,6 +2402,17 @@
               "stdout": {
                 "type": "string",
                 "description": "The first 200 characters of the last run's output."
+              },
+              "outputs_differ": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Did the repeats at this size print different output? Null when they agree in what was kept of a cut output."
+              },
+              "output_truncated": {
+                "type": "boolean",
+                "description": "Was the output of any repeat cut at the output cap?"
               },
               "stderr": {
                 "type": "string"

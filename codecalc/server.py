@@ -3073,7 +3073,8 @@ def verify_translation(source_code: Annotated[str, Field(description="Original p
     You write the translation — you are the language model. This runs your
     source and your port on the same inputs and reports, per input, whether
     they matched, diverged, or could not be compared (a runtime that is missing
-    or a program that failed on both sides alike is INCONCLUSIVE, never a pass).
+    or a program that failed on both sides alike is INCONCLUSIVE, never a pass;
+    `failed_differently` lists exit codes that differ there).
 
     Use it after porting anything: python3 -> go, node -> rust, a rewritten
     function against the original. Pair with compare_edge_cases to find the

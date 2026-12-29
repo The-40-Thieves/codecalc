@@ -726,7 +726,8 @@ _real_measure = server.tools._measure
 def _bench(times):
     def timed(language, code, sizes, *a, **k):
         return [{"n": n, "ok": True, "duration_ms": t, "all_runs_ms": [t], "stdout": "",
-                 "stderr": ""} for n, t in zip(sizes, times, strict=True)], None
+                 "stderr": "", "outputs_differ": None if n == sizes[1] else False,
+                 "output_truncated": n == sizes[1]} for n, t in zip(sizes, times, strict=True)], None
     server.tools._measure = timed
     try:
         return server.benchmark("x", sizes=",".join(str(100 * 2 ** i) for i in range(len(times))))
@@ -744,6 +745,12 @@ for _basis, _times in (("noise-floor", [50, 50, 51]), ("curve-fit", [100, 200, 4
     check_stamped(f"a {_basis} benchmark", _b)
     check("...as `benchmark_result`, which requires what it always carries",
           bool(errors_for({k: v for k, v in _b.items() if k != "runs"})))
+    for _key, _wrong in (("outputs_differ", "no"), ("output_truncated", True)):
+        check(f"...and which describes `{_key}`, on the result and on a size",
+              _b[_key] == {"outputs_differ": None, "output_truncated": 1}[_key]
+              and bool(errors_for({k: v for k, v in _b.items() if k != _key}))
+              and bool(errors_for({**_b, _key: _wrong}))
+              and bool(errors_for({**_b, "runs": [{**_b["runs"][0], _key: "no"}, *_b["runs"][1:]]})))
 for _why, _b in (("a refused", server.benchmark("x", sizes="1,2")),
                  ("a failed", server.benchmark("raise SystemExit(3)", sizes="1,2,3"))):
     check(f"{_why} benchmark validates as `rejected`",

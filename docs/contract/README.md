@@ -37,18 +37,22 @@ Source of truth: [`codecalc/contract.py`](../../codecalc/contract.py)
   case, set aside: `proof_reasons` says how many there were. With any left out for
   lack of time (`not_run`), `proof` is not `PROVEN`.
 * **`passed` and missing evidence, one rule**: missing evidence on a caller's input
-  means not passed; on a generated input it only costs `PROVEN`; a known difference
-  always fails. Evidence is missing where a time or memory limit ended the source
+  means not passed; on a generated input it only costs `PROVEN`; a known difference in
+  standard output, or in whether a program succeeds, always fails. Evidence is missing where a time or memory limit ended the source
   program or both, a program could not be started, output was cut, only partly read or
   is not UTF-8, or the source program does not repeat its own output. A port that alone
   runs out of time fails on any input, and so do one that runs out of memory where the
-  source program succeeds, and outputs that already differed before a limit. Two programs that both end by themselves, both failing after the same
-  stdout or both printing nothing, are not missing evidence: `passed` does not depend on
-  them. The default inputs count as the caller's where `generate_inputs` is off.
+  source program succeeds, and outputs that already differed before a limit. A memory
+  limit is recognised by the executor's verdict, or by how Python, Node, Java, Go, Rust
+  and C++ themselves end a program that got no memory; in another language such a run
+  counts as a failure of the program. Two programs that both end by themselves, both
+  failing after the same stdout or both printing nothing, are not missing evidence:
+  `passed` does not depend on them, also where their exit codes differ (`failed_differently`). The default inputs count as the caller's where `generate_inputs` is off.
 * **`failed_differently` (array of `difference`, `count`, `first_input`)**: how the
   exit codes (on an input that the caller chose, also stderr) differ where both
   programs fail after the same stdout. With any, `proof` is not `PROVEN`, and
-  `proof_reasons` names them. A generated input is not listed when the source
+  `proof_reasons` names them. They do not change `passed`: whether a port has to keep
+  an exit code is for the caller to say. A generated input is not listed when the source
   program appears to have crashed (an error that nothing caught, by what the language
   prints then, in a program whose text names no way to exit; or a signal), since it did
   not choose its exit code: `other_exit_code` counts it, and `proof` can be `PROVEN`.
@@ -64,6 +68,7 @@ Source of truth: [`codecalc/contract.py`](../../codecalc/contract.py)
 * **`canary` (object `caught`, `input`, `detail`, or null)**: whether any input
   told the caller's deliberately broken port from the source. A canary that does not
   run, finish and give another answer is invalid: `caught` is null and `detail` says why.
+  It counts as caught only where the source program repeats its own output.
 * **`error`, `code`, `remedy` and `code_inferred`** on `source` and `target` in a
   `verify_translation` case (and in `verify_optimization`'s `verification`), when
   that side failed for a request-level reason: no runtime, an unknown language or
@@ -100,7 +105,7 @@ whether the languages printed the same thing:
   says why. An earlier version named the quickest run whatever it printed. Each
   row keeps `duration_ms`.
 
-`benchmark`, which this schema does not describe, gains the same two names:
+`benchmark`, which this schema did not describe before `1.26.0`, gains the same two names:
 `outputs_differ` for repeats of one size that printed different things, on the
 result and on each row of `runs`, and `output_truncated`, a count of sizes on
 the result and a boolean on each row.

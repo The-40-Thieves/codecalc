@@ -567,7 +567,7 @@ def proof(result: dict, evidence: Evidence) -> dict:
     extra = result.get("generated_inputs") or {}
     aside, not_run = extra.get("set_aside", 0), extra.get("not_run", 0)
     apart = [f"on {found['count']} input(s), the first being {found['first_input']!r}, both programs "
-             f"failed, but differently: {found['difference']}" for found in result.get("failed_differently", ())]
+             f"failed, but differently: {found['difference']}; `passed` does not count that" for found in result.get("failed_differently", ())]
     other = extra.get("other_exit_code", 0)
     silent = extra.get("no_output", 0)
     noted = [f"{aside - silent} generated input(s) on which both programs fail were set aside"

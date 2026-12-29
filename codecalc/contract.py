@@ -428,8 +428,8 @@ def _translation_evidence_properties() -> dict:
         calls `translation.verify_translation()` directly, the BARE function,
         never the graded/stamped tool wrapper, so that nested value carries
         none of the three grade keys and no `contract_version`. Measured:
-        `server.verify_optimization(...)["verification"]` has exactly these
-        eight keys, never more.
+        `server.verify_optimization(...)["verification"]` has exactly the
+        keys in `TRANSLATION_EVIDENCE_KEYS`, never more.
 
     `ok` here means "the tool completed and produced a real answer", never
     the verdict — `aggregate` sets it True on a mismatch exactly the same as
@@ -483,7 +483,9 @@ def _translation_evidence_properties() -> dict:
                 "mismatch, and at least one case where both programs actually "
                 "ran and agreed. An all-inconclusive run is false. So is one "
                 "with evidence missing (a time or memory limit, output that was "
-                "cut or is not UTF-8) on an input that `generate_inputs` did not add."
+                "cut or is not UTF-8) on an input that `generate_inputs` did not add. "
+                "Two programs that both fail after the same stdout do not make it "
+                "false, even with different exit codes: see `failed_differently`."
             ),
         },
         "reason": {
@@ -567,7 +569,8 @@ def _translation_evidence_properties() -> dict:
             "description": (
                 "New in 1.26.0. How the two programs' exit codes (on an input the "
                 "caller chose, also stderr) differ where both fail after the same "
-                "stdout, one entry per difference. With any, `proof` is not PROVEN. A "
+                "stdout, one entry per difference. With any, `proof` is not PROVEN, "
+                "but `passed` does not depend on it. A "
                 "generated input on which the source program appears to have crashed is not listed."
             ),
             "items": {
@@ -1961,7 +1964,7 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                 "type": "object",
                 "required": ["ok", "language", "method", "estimate",
                              "estimate_basis", "auto_scaled", "candidate_scores",
-                             "doubling_ratios", "runs"],
+                             "doubling_ratios", "runs", "outputs_differ", "output_truncated"],
                 "properties": {
                     "ok": {"const": True},
                     "language": {"type": "string"},
@@ -1997,12 +2000,24 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                         "type": "number",
                         "description": "The fastest size's time, taken off before the ratios. Absent for 'noise-floor'.",
                     },
+                    "outputs_differ": {
+                        "type": ["boolean", "null"],
+                        "description": (
+                            "True when the repeats of any size printed different output, so the "
+                            "program does not do the same work each time. Null when none is seen "
+                            "to, but a cut output leaves it open."
+                        ),
+                    },
+                    "output_truncated": {
+                        "type": "integer", "minimum": 0,
+                        "description": "At how many sizes output was cut at the output cap.",
+                    },
                     "runs": {
                         "type": "array",
                         "items": {
                             "type": "object",
                             "required": ["n", "ok", "duration_ms", "all_runs_ms",
-                                         "stdout", "stderr"],
+                                         "stdout", "stderr", "outputs_differ", "output_truncated"],
                             "properties": {
                                 "n": {"type": "integer"},
                                 "ok": {"type": "boolean"},
@@ -2014,6 +2029,17 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                                 "stdout": {
                                     "type": "string",
                                     "description": "The first 200 characters of the last run's output.",
+                                },
+                                "outputs_differ": {
+                                    "type": ["boolean", "null"],
+                                    "description": (
+                                        "Did the repeats at this size print different output? Null "
+                                        "when they agree in what was kept of a cut output."
+                                    ),
+                                },
+                                "output_truncated": {
+                                    "type": "boolean",
+                                    "description": "Was the output of any repeat cut at the output cap?",
                                 },
                                 "stderr": {"type": "string"},
                             },
