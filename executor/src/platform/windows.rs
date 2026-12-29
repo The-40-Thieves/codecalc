@@ -454,8 +454,11 @@ fn resolve_command_program(cmd: &Command) -> io::Result<PathBuf> {
     // Each PATH directory crossed with each PATHEXT name, in order. The skip-
     // alias / prefer-real / fail-closed decision is `super::choose_runtime`,
     // tested cross-platform; here it is driven by the real filesystem checks.
-    let candidates =
-        std::env::split_paths(&path).flat_map(|dir| names.iter().map(move |name| dir.join(name)));
+    // A relative entry would name a folder of this process here and another one
+    // in the program that is started; `on_path` and the Python side skip it too.
+    let candidates = std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)));
     match super::choose_runtime(candidates, |p| p.is_file(), is_app_execution_alias) {
         super::RuntimeChoice::Found(program) => Ok(program),
         super::RuntimeChoice::OnlyAlias(alias) => Err(alias_refused_error(&alias)),
