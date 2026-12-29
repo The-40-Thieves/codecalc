@@ -51,7 +51,7 @@ from . import errors, grades
 #: each component is allowed to change — the short form is that MAJOR is the
 #: only one that may break a reader, and it carries a twelve-month deprecation
 #: window before anything is removed.
-CONTRACT_VERSION = "1.22.0"
+CONTRACT_VERSION = "1.23.0"
 
 # THE `$schema` AND `$id` URIs ARE NOT HERE ON PURPOSE.
 #
@@ -310,6 +310,31 @@ def _edge_case_run_properties() -> dict:
             **{k: v for k, v in _error_properties().items() if k != "ok"},
         },
     }
+
+
+def _optimization_evidence_properties() -> dict:
+    """`_translation_evidence_properties`, as `verify_optimization` embeds it:
+    the timed sizes are compared as inputs too (1.23.0)."""
+    properties = _translation_evidence_properties()
+    for key, text in {
+        "matched": "Test inputs, and timed sizes, on which the two agreed.",
+        "total": (
+            "Test inputs plus the timed sizes that were compared. Can be more "
+            "than the length of `cases`."
+        ),
+        "cases": (
+            "The test inputs, then the timed sizes, whose `input` is the size "
+            "and a newline. A size that matched has empty `stdout`, "
+            "`stdout_raw` and `stderr` and a `reason` saying that the outputs "
+            "are not shown. At most 20 matching and 5 other sizes are listed."
+        ),
+        "output_truncated": (
+            "How many test inputs or timed sizes had output over the cap on "
+            "either side. Any at all means passed is false."
+        ),
+    }.items():
+        properties[key] = {**properties[key], "description": text}
+    return properties
 
 
 def _translation_side_properties() -> dict:
@@ -1634,9 +1659,10 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                         "type": "string",
                         "description": (
                             "Present only when accepted is false because the "
-                            "correctness gate failed — speed was never "
-                            "measured, because a faster wrong answer is not "
-                            "an optimisation."
+                            "correctness gate failed, on the test inputs (speed "
+                            "was then never measured) or on the output at the "
+                            "timed sizes: a faster wrong answer is not an "
+                            "optimisation. `reason` names the sizes."
                         ),
                     },
                     "verification": {
@@ -1650,7 +1676,27 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                             "crosses."
                         ),
                         "required": list(TRANSLATION_EVIDENCE_KEYS),
-                        "properties": _translation_evidence_properties(),
+                        "properties": _optimization_evidence_properties(),
+                    },
+                    "outputs_compared": {
+                        "type": "object",
+                        "description": (
+                            "Present once speed was measured: how far the two "
+                            "programs' outputs were compared. `up_to` is the "
+                            "largest timed size where they matched, null when "
+                            "none did. `not_compared` lists the first of the "
+                            "other sizes the candidate ran at, and "
+                            "`not_compared_count` counts them all: a very fast "
+                            "candidate is tried at larger sizes than the "
+                            "original, and nothing is known about its output "
+                            "there."
+                        ),
+                        "required": ["up_to", "not_compared", "not_compared_count"],
+                        "properties": {
+                            "up_to": {"type": ["integer", "null"]},
+                            "not_compared": {"type": "array", "items": {"type": "integer"}},
+                            "not_compared_count": {"type": "integer", "minimum": 0},
+                        },
                     },
                     "speedup": _speedup_properties(),
                     "inference": _inference_properties(),

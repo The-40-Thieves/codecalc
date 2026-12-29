@@ -110,14 +110,14 @@ def close(got, want, rel=1e-12):
 
 r = server.convert_units(1, "nm", "m")
 check("349 1 nm -> m is ~1e-9, not 0", r.get("ok") is True and close(r.get("value"), 1e-9), f"-> {r}")
-r = server.convert_units(1, "byte", "gb")
-check("349 1 byte -> gb is ~1e-9, not 0", r.get("ok") is True and close(r.get("value"), 1e-9), f"-> {r}")
+r = server.convert_units(1, "byte", "GB")
+check("349 1 byte -> GB is ~1e-9, not 0", r.get("ok") is True and close(r.get("value"), 1e-9), f"-> {r}")
 
 for v, unit in [(0.123456789012345, "m"), (1234567890123, "m")]:
     r = server.convert_units(v, unit, unit)
     check(f"349 identity {v} {unit} -> {unit} is exact", r.get("ok") is True and r.get("value") == v, f"-> {r}")
 
-for v, a, b in [(1, "nm", "m"), (7.5, "nm", "m"), (1, "byte", "gb"), (12345, "byte", "gb")]:
+for v, a, b in [(1, "nm", "m"), (7.5, "nm", "m"), (1, "byte", "GB"), (12345, "byte", "GB")]:
     fwd = server.convert_units(v, a, b)
     back = server.convert_units(fwd.get("value", 0.0), b, a)
     check(f"349 round trip {a}->{b}->{a} of {v} within rel 1e-15",

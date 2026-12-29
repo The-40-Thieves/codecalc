@@ -603,7 +603,8 @@ _COMPLETION_LIMIT = 100
 async def _complete_argument(ref, argument, context):
     """Prefix-complete `language`/`unit`/`provider`/`session_id`/`run_id`.
 
-    Case-sensitive, prefix-only (no fuzzy/substring matching — the SDK's own
+    Prefix-only, and case-sensitive except for unit names, where the point of
+    completing `gb` is to be offered `GB` and `Gb` (no fuzzy/substring matching — the SDK's own
     `Completion.values` contract is a ranked list of exact continuations, not
     a search result). `total` is the FULL match count before the 100-item
     cap; `has_more` is only true when the cap actually dropped something, so
@@ -623,7 +624,14 @@ async def _complete_argument(ref, argument, context):
         # that only asked for completions. Same empty shape the SDK itself
         # returns when a completion handler answers `None`.
         return Completion(values=[], total=None, has_more=None)
-    matches = [v for v in candidates if v.startswith(prefix)]
+    if argument.name == "unit":
+        low = prefix.lower()
+        # A whole name before a longer one (`kw`: kW, not kwh_), then the capitals as
+        # typed (`mW` before MW).
+        matches = sorted((v for v in candidates if v.lower().startswith(low)),
+                         key=lambda v: (v.lower() != low, not v.startswith(prefix)))
+    else:
+        matches = [v for v in candidates if v.startswith(prefix)]
     values = matches[:_COMPLETION_LIMIT]
     return Completion(values=values, total=len(matches), has_more=len(matches) > len(values))
 
@@ -2682,14 +2690,16 @@ def session_run(session_id: Annotated[str, Field(description="Id of the session 
 
 @mcp.tool(group="calculator")
 def convert_units(value: Annotated[float, Field(description="Numeric quantity to convert, in `from_unit`")],
-                  from_unit: Annotated[str, Field(description="Source unit alias, e.g. 'mph', 'celsius', 'gb'; see list_units for all aliases")],
-                  to_unit: Annotated[str, Field(description="Target unit alias, e.g. 'km/h', 'fahrenheit', 'mib'; see list_units for all aliases")]) -> dict[str, Any]:
+                  from_unit: Annotated[str, Field(description="Source unit alias, e.g. 'mph', 'celsius', 'GB'; capitals matter; see list_units for all aliases")],
+                  to_unit: Annotated[str, Field(description="Target unit alias, e.g. 'km/h', 'fahrenheit', 'MiB'; capitals matter; see list_units for all aliases")]) -> dict[str, Any]:
     """Convert a value between units (dimensional analysis via sympy).
 
     Supports metric/imperial length, mass, time, speed, energy, power, force,
     pressure, temperature (°C/°F/K), volume, area, data sizes, frequency.
+    Capitals matter: mW is milliwatt and MW megawatt, MB megabyte and Mb
+    megabit. Another spelling is accepted only if it has one meaning.
     Examples: ('60','mph','km/h'), ('100','celsius','fahrenheit'),
-    ('1','gb','mib'). Use list_units for the full alias table.
+    ('1','GB','MiB'). Use list_units for the full alias table.
     """
     return units.convert(value, from_unit, to_unit)
 
@@ -3108,7 +3118,8 @@ def verify_optimization(original: Annotated[str, Field(description="Baseline pro
 
     Two gates, in order. Correctness: runs `candidate` against `original` on
     shared inputs — a faster-but-wrong candidate fails here and is never
-    timed. Speed: times both at increasing sizes; accepts only when the
+    timed. Speed: times both at increasing sizes, where their output must
+    match as well; accepts only when the
     median ratio clears `min_speedup` AND a one-sided Mann-Whitney U test
     rejects "not faster" at every counted size (2-3), or a
     Bonferroni-corrected majority above that — one size never accepts alone.

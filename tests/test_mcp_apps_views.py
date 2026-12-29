@@ -257,7 +257,7 @@ async def _live_checks() -> None:
         expected_top_keys = {
             "ok", "accepted", "reason", "speedup", "inference", "min_speedup",
             "verification", "language", "grade", "grade_basis", "grade_rules_version",
-            "contract_version",
+            "contract_version", "outputs_compared",
         }
         check("verify_optimization: tools/call top-level keys unchanged",
               set(optimization_result) == expected_top_keys,

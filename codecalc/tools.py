@@ -609,7 +609,8 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
 
 def _measure(language: str, code: str, sizes: list[int], timeout: int, repeats: int,
             deadline: float | None = None,
-            on_progress: ProgressFn | None = None) -> tuple[list[dict], dict | None]:
+            on_progress: ProgressFn | None = None,
+            on_run: Callable[[int, dict], None] | None = None) -> tuple[list[dict], dict | None]:
     """Run the program at each size (min-of-repeats). Returns (runs, error).
 
     `deadline` (an absolute `time.monotonic()` timestamp; optional, backward
@@ -632,6 +633,10 @@ def _measure(language: str, code: str, sizes: list[int], timeout: int, repeats: 
     the only caller that passes one, and only for its first (non-rescaled)
     pass; `optimization.py`'s callers never pass one, so this stays a no-op
     for every other caller by default.
+
+    `on_run(n, result)`, if given, gets every execution's whole result, failed
+    ones too. The rows returned here keep 200 characters of the last run's
+    stdout, which is not enough to tell whether two programs agree.
     """
     runs = []
     total = len(sizes)
@@ -645,6 +650,8 @@ def _measure(language: str, code: str, sizes: list[int], timeout: int, repeats: 
         for _ in range(repeats):
             r = executor.execute(language, code, stdin=f"{n}\n", timeout=timeout)
             last = r
+            if on_run is not None:
+                on_run(n, r)
             if r.get("timed_out"):
                 # A timeout is NOT a timing. The old guard was
                 # `if not ok and not timed_out: break`, so a timed-out run fell

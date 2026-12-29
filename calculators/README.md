@@ -122,9 +122,13 @@ Sizes are limited too:
 
 - `calc_stats` and `percentiles` take at most 1,000,000 numbers.
 - `truth_table` refuses a table of more than 32 MiB of JSON. Only long variable
-  names reach that.
+  names reach that. The size is worked out before the table is built, so a mostly
+  true table close to the limit can be refused although it would just fit.
 - A request is at most 16 MiB. `call` and `call_json` refuse a longer one before
   reading it, and in the browser build `request` returns 0.
-- A request just under 16 MiB can use well over 1 GB of memory in the native
-  build. Give a process that takes requests from strangers a memory limit, or
-  refuse long requests before passing them on. Lowering this is a follow-up.
+- One request uses at most 384 MiB of memory on top of its own text, the answer
+  included. Only an answer that quotes a very long text back comes near that. A
+  list takes far less, about 25 MiB, because numbers past the limit are counted
+  and not stored, unless one number in it is itself megabytes long.
+  `tests/memory.rs` measures all of these. Give a server that answers several
+  requests at once that much for each.
