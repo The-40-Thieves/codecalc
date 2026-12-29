@@ -1,9 +1,9 @@
 """A z3 stand-in that keeps one solver call away from every other.
 
 WHY. z3py builds every term and solver in ONE process-global `z3.Context`
-unless told otherwise, and a context is meant for one thread at a time. The
-server runs tool calls on worker threads, so each call gets a context of its own
-and solver calls have nothing to share.
+unless told otherwise, and a context is meant for one thread at a time. Tool
+calls already run in a process each (see `solver_process`); a context of its own
+keeps a call independent of that too, for code that runs several in one process.
 
 THE RULE FOR CALLERS. Make one `IsolatedZ3` per call and build everything
 that call needs through it. Never mix its objects with objects of another

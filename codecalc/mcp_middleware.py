@@ -22,9 +22,10 @@ and those are the load-bearing part of HIGH-05:
 
     truth_table          max 16 variables (65,536 rows), 2,000-char input
     evaluate_expression  2,000-char input
-    z3_check             solver.set("timeout", 5000) — enforced by z3 itself
 
-Only the z3 one actually stops computation, because z3 checks its own deadline.
+`z3_check` and `branch_reachability` are the exception: solver_process.py runs each
+call in a process of its own, with memory and time limits, and ends it when they
+are met. Those limits, its queue included, stay below the deadlines here.
 """
 
 from __future__ import annotations
@@ -34,8 +35,11 @@ import re
 import time
 from typing import Any
 
+import anyio
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.shared.exceptions import MCPError
+
+from . import solver_process
 
 #: JSON-RPC server-error code for "this tool blew its deadline".
 #:
@@ -66,13 +70,13 @@ TOOL_TIMEOUT_ERROR = -32010
 #: re-entry appears anywhere under codecalc/. That is also the gate this very
 #: comment block used to cite and that did not exist; it does now.
 TOOL_TIMEOUTS: dict[str, float] = {
-    # in-process sympy / z3 work — AUDIT.md HIGH-05
+    # sympy / z3 work — AUDIT.md HIGH-05
     "evaluate_expression": 20,
     "truth_table": 20,
     "z3_check": 30,
     "analyze_complexity": 20,
     # branch_reachability's own `timeout` argument (codecalc/
-    # branch_reachability.py) caps the whole in-process z3 budget at 120s —
+    # branch_reachability.py) caps the whole z3 budget at 120s —
     # this deadline sits above that, the same margin verify_translation/
     # verify_optimization below keep over THEIR own internal budgets, so a
     # caller who actually asks for the full 120s gets a real answer back
@@ -236,6 +240,47 @@ async def timeout_middleware(ctx: ServerRequestContext, call_next: CallNext) -> 
             ),
             data={"tool": name, "timeout_seconds": limit, "elapsed_seconds": round(elapsed, 2)},
         ) from exc
+
+
+#: The tools that run in a process of their own.
+_SOLVER_TOOLS = frozenset({"z3_check", "branch_reachability"})
+
+
+async def end_abandoned_solver_middleware(ctx: ServerRequestContext, call_next: CallNext) -> HandlerResult:
+    """End a solver call's process once nobody waits for its answer: a stdio client
+    disconnected or cancelled the call, or its deadline passed. Over HTTP a dropped
+    connection does not cancel the call, so there it runs on to its own limits.
+
+    The SDK does not interrupt a tool's thread, so the server would otherwise see
+    the call through before it could exit. A task beside the call does get the
+    cancellation; ending the process is what lets the thread return.
+    """
+    if ctx.method != "tools/call" or _tool_name(ctx) not in _SOLVER_TOOLS:
+        return await call_next(ctx)
+    caller = solver_process.Caller()
+    token = solver_process.CALLER.set(caller)
+
+    async def watch() -> None:
+        try:
+            await anyio.sleep_forever()
+        finally:
+            caller.leave()
+
+    failure: Exception | None = None
+    result: HandlerResult = None
+    try:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(watch)
+            try:
+                result = await call_next(ctx)
+            except Exception as exc:  # raised below: a task group would wrap it
+                failure = exc
+            tasks.cancel_scope.cancel()
+    finally:
+        solver_process.CALLER.reset(token)
+    if failure is not None:
+        raise failure
+    return result
 
 
 # ── GH #212(b): pydantic argument-validation errors echoed raw ─────

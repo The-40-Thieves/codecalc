@@ -22,7 +22,7 @@ THE THREADING HAZARD, STATED PLAINLY:
 `fork()` in a process with threads copies only the calling thread, so a lock
 held by another thread at that instant is held forever in the child. Python
 3.12 warns about exactly this. Two things bound the risk rather than removing
-it: the fork is serialised under `_FORK_LOCK` so this module never races
+it: the fork is serialised under `FORK_LOCK` so this module never races
 itself, and the child touches only SymPy and `os.write` before `os._exit`,
 taking no path through logging, subprocess or the import system. It is the same
 trade `executor.py` already makes for `preexec_fn`, which is likewise not
@@ -57,8 +57,10 @@ from time import sleep as _sleep
 
 from . import errors
 
-#: Serialises forks from this module. See the threading note above.
-_FORK_LOCK = threading.Lock()
+#: Serialises forks from this module. See the threading note above. Also held by
+#: `solver_process` while it starts a worker: a child forked in the middle of that
+#: would keep a copy of the pipe `Popen` waits on, and hold it up.
+FORK_LOCK = threading.Lock()
 
 #: The child's own ceilings. CPU is the one that stops a runaway computation;
 #: RLIMIT_AS stops the other way an expression gets out of hand, which is by
@@ -80,6 +82,15 @@ _SPAWN_ALLOWED_MODULES = frozenset({"codecalc.logic", "codecalc.exact", "codecal
 _SPAWN_LOCK = threading.Lock()
 _SPAWN_WORKER: _SpawnWorker | None = None
 _REPO_PARENT = str(Path(__file__).resolve().parents[1])
+
+#: Start of a worker's `-c` program. Makes the folder this package was imported from
+#: (the first argument) importable: ahead of site-packages, so that the worker is
+#: this copy of codecalc, and behind the standard library, which nothing in that
+#: folder may replace.
+FIND_PACKAGE = (
+    "import sys; "
+    "sys.path.insert(next((i for i, p in enumerate(sys.path) "
+    "if p.endswith(('site-packages', 'dist-packages'))), len(sys.path)), sys.argv.pop(1)); ")
 
 _JOB_KILL_ON_CLOSE = 0x00002000
 _JOB_PROCESS_MEMORY = 0x00000100
@@ -192,13 +203,10 @@ def _is_spawnable(fn) -> bool:
     return getattr(sys.modules.get(mod), name, None) is fn
 
 
-def _spawn_env() -> dict[str, str]:
-    env = dict(os.environ)
-    cur = env.get("PYTHONPATH", "")
-    parts = [p for p in cur.split(os.pathsep) if p] if cur else []
-    if _REPO_PARENT not in parts:
-        env["PYTHONPATH"] = os.pathsep.join([_REPO_PARENT, *parts])
-    return env
+def _spawn_command() -> list[str]:
+    # -P keeps the server's current folder off the import path.
+    return [sys.executable, "-P", "-c",
+            FIND_PACKAGE + "from codecalc._guarded_worker import main; main()", _REPO_PARENT]
 
 
 class _SpawnWorker:
@@ -206,17 +214,16 @@ class _SpawnWorker:
 
     def __init__(self, memory_mb: int) -> None:
         self.memory_mb = memory_mb
-        worker_env = _spawn_env()
-        argv = [sys.executable, "-m", "codecalc._guarded_worker"]
+        argv = _spawn_command()
         if os.name == "nt":
             self.proc = subprocess.Popen(  # nosec B603  # nosemgrep
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                shell=False, env=worker_env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                shell=False, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
             )
         else:
             self.proc = subprocess.Popen(  # nosec B603  # nosemgrep
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                shell=False, env=worker_env, start_new_session=True,
+                shell=False, start_new_session=True,
             )
         self.job = _create_windows_job(memory_mb)
         _assign_windows_job(self.job, self.proc)
@@ -429,7 +436,7 @@ def run_guarded(fn, *args, cpu_seconds: int = DEFAULT_CPU_SECONDS,
                 unenforced=[UNENFORCED_NO_FORK])
 
     read_fd, write_fd = os.pipe()
-    with _FORK_LOCK:
+    with FORK_LOCK:
         pid = os.fork()
         if pid == 0:
             os.close(read_fd)
