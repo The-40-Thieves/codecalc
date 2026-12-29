@@ -109,7 +109,8 @@ async def main():
         c = await client.call_tool("physical_constants", {"name": "speed_of_light"})
         ct = json.loads(await _txt(c))
         check("constant c", ct.get("value") == 299792458.0, f"-> {ct.get('value')}")
-        for name, by_sympy in (("speed_of_light", True), ("rydberg", False), ("wien", False)):
+        for name, by_sympy in (("speed_of_light", True), ("rydberg", False), ("wien", False),
+                                ("astronomical_unit", False)):
             ct = json.loads(await _txt(await client.call_tool("physical_constants", {"name": name})))
             check(f"{name} says who supplied its number",
                   (ct.get("source") == "sympy") is by_sympy, f"-> {ct.get('source')}")
