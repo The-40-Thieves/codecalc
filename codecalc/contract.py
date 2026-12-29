@@ -51,7 +51,7 @@ from . import errors, grades
 #: each component is allowed to change — the short form is that MAJOR is the
 #: only one that may break a reader, and it carries a twelve-month deprecation
 #: window before anything is removed.
-CONTRACT_VERSION = "1.26.0"
+CONTRACT_VERSION = "1.27.0"
 
 # THE `$schema` AND `$id` URIs ARE NOT HERE ON PURPOSE.
 #
@@ -1397,6 +1397,74 @@ def _branch_reachability_properties() -> dict:
 _TYPE_NAMES_FOR_SCHEMA = ("int", "bool", "str")
 
 
+def _plan_order_properties() -> dict:
+    """`plan_order`'s own result shape (1.27.0). Every key is always there, null
+    where it does not apply."""
+    ids = {"type": "array", "items": {"type": "string"}}
+    maybe_ids = {"type": ["array", "null"], "items": {"type": "string"}}
+    return {
+        "ok": {"const": True},
+        "outcome": {
+            "type": "string", "enum": ["ordered", "cyclic", "unknown"],
+            "description": (
+                "ordered: there is a schedule. cyclic: the dependencies allow none, "
+                "see `cycle`. unknown: the solver ran out of time, see `reason`. Not "
+                "called `verdict`: that key says how a run ended, and nothing ran here."
+            ),
+        },
+        "order": {**maybe_ids, "description": (
+            "Every step after all it depends on: `waves`, one after the other.")},
+        "waves": {
+            "type": ["array", "null"], "items": ids,
+            "description": (
+                "Steps in one wave can run at the same time. Of all schedules with the "
+                "fewest waves, the one that puts the first step of the input as early as "
+                "possible, then the second, and so on. Within a wave: input order."
+            ),
+        },
+        "wave_count": {"type": ["integer", "null"], "minimum": 1},
+        "wave_count_proven_minimal": {
+            "type": "boolean",
+            "description": (
+                "Whether it is proven that no schedule has fewer waves, given these "
+                "dependencies, exclusions and capacity. True exactly when `outcome` is "
+                "ordered: a schedule that is not proven minimal is never returned."
+            ),
+        },
+        "proven_by": {
+            "type": ["string", "null"], "enum": ["graph", "solver", None],
+            "description": (
+                "What rules out fewer waves. graph: counting, by the longest chain, the "
+                "capacity or a group of steps that must all be apart. solver: z3 "
+                "found that one wave fewer is impossible."
+            ),
+        },
+        "cycle": {**maybe_ids, "description": (
+            "Only when cyclic: each step has to come before the next, and the first is "
+            "repeated at the end. There can be other cycles.")},
+        "critical_path": {
+            "type": ["object", "null"],
+            "required": ["steps", "total_cost"],
+            "properties": {"steps": ids, "total_cost": {"type": "number", "minimum": 0}},
+            "description": (
+                "The chain of dependencies with the highest total cost. Null unless every "
+                "step has a cost. Leaves out exclusions and capacity, which can make the "
+                "plan take longer."
+            ),
+        },
+        "slack": {
+            "type": ["object", "null"],
+            "additionalProperties": {"type": "number", "minimum": 0},
+            "description": (
+                "For each step, how much later it could start without making the critical "
+                "path longer. Null when `critical_path` is."
+            ),
+        },
+        "reason": {"type": ["string", "null"],
+                   "description": "Only when unknown. For people, not a branch target."},
+    }
+
+
 def build_schema(dialect: str | None = None, schema_id: str | None = None) -> dict:
     """The published schema, as a dict. Single source of truth.
 
@@ -1553,6 +1621,8 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
         # ONE MORE, added in 1.26.0: `benchmark_result`, the same unmodeled
         # success shape again. Discriminated by `estimate_basis`, which no
         # other branch declares.
+        #
+        # ONE MORE, added in 1.27.0: `plan_order`, discriminated by `outcome`.
         "oneOf": [
             {"$ref": "#/$defs/execution_envelope"},
             {"$ref": "#/$defs/execution_trace"},
@@ -1567,6 +1637,7 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
             {"$ref": "#/$defs/session_snapshot_result"},
             {"$ref": "#/$defs/branch_reachability"},
             {"$ref": "#/$defs/benchmark_result"},
+            {"$ref": "#/$defs/plan_order"},
         ],
         "$defs": {
             "execution_envelope": {
@@ -2286,6 +2357,21 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                              "suggested_test_inputs"],
                 "not": {"anyOf": [{"required": ["verdict"]}, {"required": ["backend"]}]},
                 "properties": _branch_reachability_properties(),
+            },
+            "plan_order": {
+                "title": "a plan_order result",
+                "description": (
+                    "The `plan_order` tool's result (1.27.0): steps that depend on "
+                    "each other, in an order with the fewest parallel waves, or the "
+                    "cycle that rules one out. No other shape has `outcome`. It carries no "
+                    "`grade`: `wave_count_proven_minimal` and `proven_by` say what was "
+                    "proven and how. A refused request, a plan over the size limit and a "
+                    "solver process that failed are `rejected` above."
+                ),
+                "type": "object",
+                "required": list(_plan_order_properties()),
+                "not": {"anyOf": [{"required": ["verdict"]}, {"required": ["backend"]}]},
+                "properties": _plan_order_properties(),
             },
         },
     }
