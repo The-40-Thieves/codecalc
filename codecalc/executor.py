@@ -1149,6 +1149,24 @@ def _runtime_unavailable_result(name: str, phase: str, argv: list[str], exc: OSE
         # Popen could not open its pipes, so the runtime was never looked at.
         detail = f"cannot create I/O pipes: {exc}"
         error = _RUNNER_IO_ERROR.format(phase=phase)
+    return _not_started_result(name, phase, detail, error, workdir, started, no_net)
+
+
+def _stdin_not_stored_result(language: str, exc: OSError, workdir: str | None,
+                             started: float) -> dict:
+    """The native backend reads stdin from a file, and that file could not be
+    written: a full disk, no free descriptor. Nothing was started."""
+    name = registry.canonical(language) or language
+    result = _not_started_result(
+        name, "run", f"cannot store stdin: {exc}", _RUNNER_IO_ERROR.format(phase="run"),
+        workdir or "", started, no_net=False)
+    result["backend"] = "rust"
+    return result
+
+
+def _not_started_result(name: str, phase: str, detail: str, error: str,
+                        workdir: str, started: float, no_net: bool) -> dict:
+    """The full result shape for a run in which no program was started."""
     elapsed_ms = int((time.monotonic() - started) * 1000)
     return {
         "ok": False, "language": name, "phase": phase,
@@ -1991,11 +2009,16 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                 import tempfile as _tf
                 # utf-8 by name: the binary reads this file as UTF-8, and the
                 # default here is the locale's encoding (cp1252 on Windows).
-                with _tf.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                            prefix="codecalc-stdin-",
-                                            suffix=".txt", delete=False) as f:
-                    stdin_path = f.name  # first: a write that fails leaves a file to remove
-                    f.write(stdin)
+                started = time.monotonic()
+                try:
+                    with _tf.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                                prefix="codecalc-stdin-",
+                                                suffix=".txt", delete=False) as f:
+                        stdin_path = f.name  # first: a write that fails leaves a file to remove
+                        f.write(stdin)
+                except OSError as exc:
+                    return _ensure_strict_profile_disclosure(
+                        _stdin_not_stored_result(language, exc, workdir, started))
                 stdin_args = ["--stdin-file", stdin_path]
             else:
                 stdin_args = []
@@ -2138,12 +2161,17 @@ async def execute_stream(spec, on_progress=None) -> dict:
         if spec.no_net:
             args += ["--no-net"]
         if spec.stdin:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8",  # as the binary reads it
-                prefix="cc-stdin-", suffix=".txt", delete=False
-            ) as stdin_file:
-                stdin_path = stdin_file.name
-                stdin_file.write(spec.stdin)
+            started = time.monotonic()
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8",  # as the binary reads it
+                    prefix="cc-stdin-", suffix=".txt", delete=False
+                ) as stdin_file:
+                    stdin_path = stdin_file.name
+                    stdin_file.write(spec.stdin)
+            except OSError as exc:
+                return contract.stamp(_ensure_strict_profile_disclosure(
+                    _stdin_not_stored_result(spec.language, exc, str(workdir), started)))
             args += ["--stdin-file", stdin_path]
 
         proc = await asyncio.create_subprocess_exec(

@@ -480,6 +480,13 @@ else:
         _r = packages.install("bun", "left-pad")
         check("one that only a relative folder has is not found, and says so",
               _r.get("ok") is False and "not found" in (_r.get("error") or ""), f"-> {_r}")
+        # The server's own PATH is the second place to look. An install runs in
+        # another folder, so what is found there has to be named in full.
+        os.environ["PATH"] = "relative:/usr/bin:/bin"
+        os.environ["CODECALC_RUNTIME_PATH"] = "/usr/bin:/bin"
+        _r = packages.install("bun", "left-pad")
+        check("one from a relative folder of the server's PATH starts from there",
+              _r.get("ok") is True and _who.read_text().split()[0] == "relative", f"-> {_r}")
     finally:
         os.chdir(_saved_cwd)
         packages.CACHE_ROOT = _saved_root

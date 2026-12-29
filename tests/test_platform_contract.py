@@ -1634,6 +1634,27 @@ if executor._rust is not None:
 else:
     skip("execute_code_stream spawn_error pop", "no Rust binary resolved")
 
+# A stdin that cannot be stored for the native backend, on both paths.
+if executor._rust is not None:
+    _real_ntf = tempfile.NamedTemporaryFile
+
+    def _no_room(*_a, **_kw):
+        raise OSError(24, "Too many open files")
+
+    _plain = server.execute_code("python3", "print(input())", stdin="7")
+    tempfile.NamedTemporaryFile = _no_room
+    try:
+        _unstored = {
+            "execute_code": server.execute_code("python3", "print(input())", stdin="7"),
+            "execute_code_stream": asyncio.run(server.execute_code_stream(
+                "python3", "print(input())", stdin="7"))}
+    finally:
+        tempfile.NamedTemporaryFile = _real_ntf
+    for _tool, _r in _unstored.items():
+        _check_io_failure(f"{_tool}, stdin not stored", _r, "run")
+        check(f"{_tool}: ...in the full result shape",
+              not set(_plain) - set(_r), f"-> missing {sorted(set(_plain) - set(_r))}")
+
 # ...and it names an older binary's failure as every other path does.
 if IS_WINDOWS:
     skip("execute_code_stream: an older binary's failure", "the stand-in is a shell script")

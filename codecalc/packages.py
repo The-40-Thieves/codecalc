@@ -314,8 +314,9 @@ WIN_INSTALL_CONFINE_ENV = "CODECALC_WIN_INSTALL_CONFINE"
 def _manager(bin_: str) -> str | None:
     """The package manager an install uses: on the path a run searches, else on
     the server's own. Asked once for all: what is found, granted and started has
-    to be the same file."""
-    return executor.registry.which(bin_) or shutil.which(bin_)
+    to be the same file, and a whole path: an install runs in another folder."""
+    found = executor.registry.which(bin_) or shutil.which(bin_)
+    return found and str(pathlib.Path(found).absolute())
 
 
 def _confinement(bin_: str, workspace: str, env: dict, language: str) -> tuple:
