@@ -206,7 +206,7 @@ def run_cli(server, tmp_data, tmp_cache_dir, tmp_json_out, *extra_args):
         *extra_args,
     ]
     env = _cli_env(server)
-    return subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
+    return subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, encoding="utf-8", timeout=120)
 
 
 # ── fixture: a tiny labeled prompt set against the real 'core' schemas ─────
@@ -348,7 +348,7 @@ with tempfile.TemporaryDirectory(prefix="tool_select_llm_eval_test_") as _tmp:
             "--baseline", str(stale_baseline),
         ]
         env_c3 = _cli_env(server)
-        proc_c3 = subprocess.run(cmd_c3, cwd=REPO_ROOT, env=env_c3, capture_output=True, text=True, timeout=120)
+        proc_c3 = subprocess.run(cmd_c3, cwd=REPO_ROOT, env=env_c3, capture_output=True, encoding="utf-8", timeout=120)
         check("run C3: exits 0 (the warning is informational, never a failure by itself)",
               proc_c3.returncode == 0, f"-> rc={proc_c3.returncode} stdout={proc_c3.stdout[-500:]!r}")
         check("run C3: prints the zero-cache-hits warning naming the model/group, since a "
@@ -377,14 +377,14 @@ with tempfile.TemporaryDirectory(prefix="tool_select_llm_eval_test_") as _tmp:
             "--baseline", str(doctored_baseline), "--epsilon", "0",
         ]
         env4 = _cli_env(server)
-        proc4 = subprocess.run(cmd4, cwd=REPO_ROOT, env=env4, capture_output=True, text=True, timeout=120)
+        proc4 = subprocess.run(cmd4, cwd=REPO_ROOT, env=env4, capture_output=True, encoding="utf-8", timeout=120)
         check("run D (advisory, default): a doctored baseline claiming an impossible "
               "top1_hits count prints a ::warning:: but still exits 0",
               proc4.returncode == 0 and "::warning::" in proc4.stdout and "dropped by" in proc4.stdout,
               f"-> rc={proc4.returncode} stdout={proc4.stdout[-500:]!r}")
 
         cmd5 = [*cmd4, "--strict"]
-        proc5 = subprocess.run(cmd5, cwd=REPO_ROOT, env=env4, capture_output=True, text=True, timeout=120)
+        proc5 = subprocess.run(cmd5, cwd=REPO_ROOT, env=env4, capture_output=True, encoding="utf-8", timeout=120)
         check("run D (--strict): the IDENTICAL doctored-baseline regression now exits 1",
               proc5.returncode == 1 and "::warning::" in proc5.stdout,
               f"-> rc={proc5.returncode} stdout={proc5.stdout[-500:]!r}")
