@@ -85,6 +85,8 @@ _DASH_COMMENTS = ("lua", "haskell", "sql")
 _SLASH_COMMENTS = ("c", "cpp", "csharp", "gleam", "go", "java", "javascript", "kotlin",
                    "php", "rust", "swift", "typescript", "zig", None)
 _HASKELL_BLOCK_RE = re.compile(r"\{-|-\}")
+_BASH_EXPANSION_RE = re.compile(r"\$\{[^{}\n]*\}")
+_CLAUSE_RE = re.compile(r"\s*(?:async\s+)?for\b")
 _LUA_LONG_RE = re.compile(r"(?:--)?\[(=*)\[")
 
 
@@ -99,6 +101,9 @@ def _strip_strings_and_comments(code: str, grammar: str | None = None) -> str:
         if grammar == "lua" and code[i] in "-[" and (m := _LUA_LONG_RE.match(code, i)):
             blk, i = _scan_block_comment(code, i, f"]{m.group(1)}]")
             out.append(blk)
+        elif grammar == "bash" and code[i] == "$" and (m := _BASH_EXPANSION_RE.match(code, i)):
+            out.append(" " * len(m.group()))  # text to replace, or `#`, is no code
+            i = m.end()
         elif grammar == "haskell" and code.startswith("{-", i):
             depth = 0
             for m in _HASKELL_BLOCK_RE.finditer(code, i):  # these comments nest
@@ -179,11 +184,13 @@ def _join_clause_lines(cleaned: str) -> str:
             out.append([line])
             if text[:1] not in (")", "]", "}"):  # those end what began further up
                 homes[-1] = row
-        for ch in text:
+        for i, ch in enumerate(text):
             if ch in "([{":
                 homes.append(row)
             elif ch in ")]}" and len(homes) > 1:
                 homes.pop()
+                if _CLAUSE_RE.match(text, i + 1):
+                    homes[-1] = row  # the first clause starts here, not further up
     return "\n".join(" ".join(parts) for parts in out)
 
 
