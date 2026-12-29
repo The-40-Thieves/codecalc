@@ -138,7 +138,17 @@ def units(label: str, url: str) -> None:
               and record.add_job(tx, w.unit, "go") != w.job)
         check(f"{label}: a job for no unit is NotFound",
               raised(errors.NotFound, record.add_job, tx, uuid.uuid4(), "go") is not None)
+    # A caller that catches the error and commits all the same.
     with w.db.transaction() as tx:
+        was = tx.row("select * from codecalc.units where id = %s", w.unit)
+        calls = tx.rows("select depends_on from codecalc.unit_dependencies where unit_id = %s", w.unit)
+        said = [raised(errors.NotFound, w.put, tx, depends_on=[uuid.uuid4()], **new) is not None
+                for new in ({"source_hash": record.source_hash("other")}, {"name": "never"})]
+    with w.db.transaction() as tx:
+        check(f"{label}: ...and then nothing of the unit was written", said == [True, True]
+              and tx.row("select * from codecalc.units where id = %s", w.unit) == was
+              and tx.rows("select depends_on from codecalc.unit_dependencies where unit_id = %s", w.unit) == calls
+              and tx.value("select count(*) from codecalc.units where name = 'never'") == 0)
         end = tx.now() + dt.timedelta(hours=72)
         second = record.create_project(tx, name="anonymous", source_language="python3", tries_per_job=3,
                                        cost_cap_usd=decimal.Decimal("9.50"), host="neon_anonymous", expires_at=end)
