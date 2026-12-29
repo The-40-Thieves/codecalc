@@ -50,8 +50,8 @@ UNDECODED_REASON = "the output has bytes that are not UTF-8 text, which cannot b
 FAILED_REASON = "both programs failed at run time; their errors are not comparable"
 
 #: Why an input on which a limit of the sandbox ended a program says nothing.
-LIMIT_REASON = "a limit such as memory, or a kill from outside, ended a program that fails there"
-SOURCE_LIMIT_REASON = ("a limit such as memory, or a kill from outside, ended the source program, "
+LIMIT_REASON = "a limit on memory or output, or a kill from outside, ended a program that fails there"
+SOURCE_LIMIT_REASON = ("a limit on memory or output, or a kill from outside, ended the source program, "
                        "so nothing was compared")
 
 #: How much of each output a compare_edge_cases run shows.
@@ -163,13 +163,14 @@ _NO_MEMORY_SIGNAL = re.compile(
 
 
 def _limited(run: dict) -> bool:
-    """Was a failing run ended by a limit (time, memory, processor time, file size)
-    or a kill from outside? That says nothing about the program. The cap on output
-    is not one: it cuts what is kept, and the program runs on to its own exit code."""
+    """Was a failing run ended by a limit (time, memory, output, processor time,
+    file size) or a kill from outside? That says nothing about the program. Output
+    over the cap counts, though the program ran on: what ended it can be in the part
+    of stderr that was not kept, and the sandbox's file-size limit reads the same."""
     if _ran(run):
         return False
     text, code = (run.get("stderr") or "").replace("\r\n", "\n"), run.get("exit_code")
-    return (bool(run.get("timed_out")) or run.get("verdict") in ("TLE", "MLE")
+    return (bool(run.get("timed_out")) or run.get("verdict") in ("TLE", "MLE", "OLE")
             or code in (-9, -24, -25)  # SIGKILL, SIGXCPU, SIGXFSZ
             or text.rstrip().endswith("signal: killed")  # `go run`, of the program
             or (code == 1 and _NO_MEMORY_EXIT.search(text) is not None)
@@ -191,6 +192,15 @@ def _printed_all(run: dict) -> bool:
     return not _limited(run) and 0 <= (run.get("exit_code") or 0) < 0xC0000000 and not _kept_stdout(run)[1]
 
 
+def _whole_characters(run: dict) -> str:
+    """The stdout of a stopped run without a character it was stopped inside, which
+    reads as U+FFFD. One that left with an exit code of its own was not: there it is
+    text that the program wrote. From 128 a shell reports a signal."""
+    out, code = run.get("stdout", ""), run.get("exit_code")
+    left_by_itself = run.get("verdict") == "OLE" and not run.get("timed_out") and 0 < (code or 0) < 128
+    return out if left_by_itself else out.rstrip("\ufffd")
+
+
 def _stopped_after_other_text(a: dict, b: dict) -> bool:
     """Is it certain that two programs print different text, though a limit ended
     one or both? What a stopped program kept is a start of its output, or less: it
@@ -198,8 +208,7 @@ def _stopped_after_other_text(a: dict, b: dict) -> bool:
     if not (_limited(a) or _limited(b)) or any(
             run.get("phase") == "compile" or run.get("output_error") or _never_started(run) for run in (a, b)):
         return False
-    # stopped inside a character, which then reads as U+FFFD
-    a_out, b_out = (_start_of(run.get("stdout", "").rstrip("\ufffd")) if _limited(run) and not _kept_stdout(run)[1]
+    a_out, b_out = (_start_of(_whole_characters(run)) if _limited(run) and not _kept_stdout(run)[1]
                     else _kept_stdout(run)[0] for run in (a, b))
     if _printed_all(a):
         return not _may_begin(b_out, a_out)
