@@ -1247,7 +1247,10 @@ class RunSupervisor:
                     # nothing to signal: a `local` run is a subprocess of the
                     # now-dead PARENT process, already gone with it, so recovery
                     # here is "nothing to do", not "failed to do it".
-                    asked = active and capabilities.get("cancel")
+                    # `stopped`: an earlier sweep cancelled it, but its cleanup
+                    # did not succeed. An older service refuses a second cancel.
+                    asked = (active and capabilities.get("cancel")
+                             and not record.get("stopped"))
                     if asked:
                         try:
                             provider.cancel(run_id)
@@ -1262,6 +1265,7 @@ class RunSupervisor:
                                                 "run, and the record does not say which "
                                                 "service ran it")
                                 raise UnknownProvider(provider_id, ()) from None
+                        record["stopped"] = changed = True
                     if capabilities.get("cleanup"):
                         if asked and remotes.late():
                             raise UnknownProvider(provider_id, ())  # the next start does it

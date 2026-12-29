@@ -608,6 +608,32 @@ def test_one_slow_answer_costs_one_record() -> None:
         run_supervisor._SWEEP_LIMIT_S = saved
 
 
+def test_a_run_is_cancelled_only_once() -> None:
+    """A strict service from before `no_such_run` answers 409 to a cancel of a
+    container that has stopped, so a second one could never lead to a cleanup."""
+    with _tmp() as root:
+        remote = Remote()
+        real = remote.provider._transport
+        failing = [True]
+
+        def delete_fails(method, *rest):
+            answer = real(method, *rest)
+            if method == "DELETE" and failing[0]:
+                raise TimeoutError
+            return answer
+
+        remote.provider._transport = delete_fails
+        path = remote.record(root, "a")
+        got, _said = remote.recover(root)
+        check("a run whose cleanup failed is not recovered yet",
+              got == [] and _state(path) == "running", got)
+        failing[0] = False
+        remote.calls.clear()
+        got, _said = remote.recover(root)
+        check("the next start cleans it up without a second cancel",
+              got == ["a"] and remote.about_runs() == [("delete", "a")], remote.calls)
+
+
 def test_a_missing_credential_is_named() -> None:
     with _tmp() as root:
         remote = Remote(authorization=None)
@@ -1771,6 +1797,7 @@ if __name__ == "__main__":
             test_a_provider_that_fails_does_not_stop_recovery,
             test_an_unreachable_provider_is_asked_once_a_sweep,
             test_one_slow_answer_costs_one_record,
+            test_a_run_is_cancelled_only_once,
             test_a_missing_credential_is_named,
             test_a_finished_run_that_was_never_cleaned,
             test_a_refusal_is_read_up_to_a_limit,
