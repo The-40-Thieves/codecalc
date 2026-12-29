@@ -633,6 +633,30 @@ def test_a_run_is_cancelled_only_once() -> None:
         check("the next start cleans it up without a second cancel",
               got == ["a"] and remote.about_runs() == [("delete", "a")], remote.calls)
 
+    with _tmp() as root:
+        remote = Remote()
+        real_first = remote.provider._transport
+
+        def first_delete_fails(method, *rest):
+            answer = real_first(method, *rest)
+            if method == "DELETE":
+                raise TimeoutError
+            return answer
+
+        remote.provider._transport = first_delete_fails
+        path = _put(root, "old", state="running", cleaned=False, provider_id="linux-strict")
+        remote.recover(root)
+        other = Remote()
+        other.provider = providers.RemoteStrictExecutionProvider(
+            client_platform="linux", base_url="https://two.example",
+            authorization="Bearer hunter2", transport=other._transport)
+        got, _said = other.recover(root)
+        check("an older record, once cancelled, belongs to the service that did it",
+              got == [] and other.calls == [] and _state(path) == "running", other.calls)
+        remote.provider._transport = real_first
+        got, _said = remote.recover(root)
+        check("and that service cleans it up later", got == ["old"], got)
+
 
 def test_a_missing_credential_is_named() -> None:
     with _tmp() as root:

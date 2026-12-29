@@ -1266,6 +1266,11 @@ class RunSupervisor:
                                                 "service ran it")
                                 raise UnknownProvider(provider_id, ()) from None
                         record["stopped"] = changed = True
+                        # Now known also for an older record: this service had it.
+                        asked_service = _provider_service(provider)
+                        if asked_service is not None:
+                            record["provider_kind"] = _provider_kind(provider)
+                            record["provider_service"] = asked_service
                     if capabilities.get("cleanup"):
                         if asked and remotes.late():
                             raise UnknownProvider(provider_id, ())  # the next start does it
