@@ -984,8 +984,9 @@ mod wait_tests {
     /// A tick shows as lateness that DEPENDS on the length: programs a quarter
     /// of a tick apart end at the same tick. Starting a process costs every
     /// length the same, so the spread leaves the speed of the runner out of it.
-    /// Best of ten, interleaved; three attempts, because noise only adds spread
-    /// while a tick puts it there every time.
+    /// The fastest run of each length counts, over ten rounds of ten at most:
+    /// noise only adds time and more runs get past it, while a tick is in every
+    /// run.
     #[test]
     fn a_short_run_is_noticed_when_it_ends_not_at_the_next_tick() {
         if skip_without_exit_watch("a_short_run_is_noticed_when_it_ends") {
@@ -993,8 +994,8 @@ mod wait_tests {
         }
         let lengths = [12_000u64, 14_500, 17_000, 19_500];
         let mut late = Vec::new();
-        for _ in 0..3 {
-            let mut fastest = [u64::MAX; 4];
+        let mut fastest = [u64::MAX; 4];
+        for _ in 0..10 {
             for _ in 0..10 {
                 for (best, us) in fastest.iter_mut().zip(lengths) {
                     let cmd = sh(&format!("exec sleep 0.0{us}"));

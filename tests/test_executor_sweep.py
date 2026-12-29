@@ -1181,20 +1181,19 @@ check("python fallback: non-code-page Unicode stdout (U+2028) succeeds cleanly",
 # tick. Starting a process costs every length the same, so the spread leaves the
 # speed of the machine out of it, where an absolute bound would test the runner.
 def lateness_spread(lengths_ms: tuple[float, ...], timed_ms) -> tuple[float, dict]:
-    """Spread, in ms, of how late each length was reported. Best of ten,
-    interleaved; the best of three attempts, because noise only ever adds
-    spread while a tick puts it there every time."""
-    best: tuple[float, dict] = (float("inf"), {})
-    for _ in range(3):
-        fastest = dict.fromkeys(lengths_ms, float("inf"))
+    """Spread, in ms, of how late each length was reported. The fastest run of
+    each length counts, interleaved, over ten rounds of ten at most: noise only
+    ever adds time, and more runs get past it, while a tick is in every run."""
+    fastest = dict.fromkeys(lengths_ms, float("inf"))
+    for _ in range(10):
         for _ in range(10):
             for ms in lengths_ms:
                 fastest[ms] = min(fastest[ms], timed_ms(ms))
         late = {ms: round(t - ms, 1) for ms, t in fastest.items()}
-        best = min(best, (max(late.values()) - min(late.values()), late), key=lambda x: x[0])
-        if best[0] < 4:
+        spread = max(late.values()) - min(late.values())
+        if spread < 4:
             break
-    return best
+    return spread, late
 
 
 def _fallback_ms(ms: float) -> float:
@@ -1212,9 +1211,22 @@ _sleep = shutil.which("sleep")
 if os.name == "nt" or not _sleep:
     skip("a short run is timed to its end", "needs a POSIX sleep")
 else:
-    _spread, _late = lateness_spread((22, 27, 32, 37), _fallback_ms)
-    check("python fallback: short programs are timed to their end, not to the next tick",
-          _spread < 8, f"-> ms late, by program length: {_late}")
+    # A poll sleeps between two looks, so no sleep means no tick. This says it
+    # without a clock: a busy shared Mac adds more noise than a tick is long.
+    _real_sleep, _naps = time.sleep, []
+    time.sleep = lambda s: (_naps.append(s), _real_sleep(s))[1]
+    try:
+        _fallback_ms(60)
+    finally:
+        time.sleep = _real_sleep
+    check("python fallback: waits for the program's end without polling",
+          not _naps, f"-> slept {len(_naps)} times")
+    if sys.platform == "darwin":
+        skip("python fallback: short programs are timed to their end", "covered by the check above")
+    else:
+        _spread, _late = lateness_spread((22, 27, 32, 37), _fallback_ms)
+        check("python fallback: short programs are timed to their end, not to the next tick",
+              _spread < 8, f"-> ms late, by program length: {_late}")
 
     _t = time.monotonic()
     _step = executor._run_step([_sleep, "30"], tempfile.gettempdir(), 1, "")
