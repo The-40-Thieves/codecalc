@@ -197,8 +197,8 @@ def bash_loops(code: str) -> tuple[int, int]:
             elif part == "case":
                 push("case").pattern = True
             elif part in ("for", "select", "while", "until"):
-                if s[i:i + 1] in tuple(";&|)<>"):
-                    continue  # `for)` in a `case`
+                if s[i:i + 1] in tuple(";&|)<>" if part in ("for", "select") else ";&|)"):
+                    continue  # `for)` in a `case`; but `while<file read x` is a loop
                 new = push("for" if part in ("for", "select") else "loop")
                 if not new.quiet:
                     new.depth += 1

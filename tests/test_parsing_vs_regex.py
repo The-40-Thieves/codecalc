@@ -445,6 +445,7 @@ for _lbl, _src, _want, _ts in (
     ("two loops on one line", "for i in a; do :; done; while x; do :; done", (2, 1), (2, 1)),
     ("nested on one line", "for i in a; do for j in b; do :; done done", (2, 2), (2, 2)),
     ("a loop in a condition", "while $(for i in a; do x; done); do y; done", (2, 2), (2, 2)),
+    ("a redirection right after the word", "while<f read x; do until>o y; do :; done; done<g", (2, 2), None),
     ("loops with braces", "for ((i=0;i<3;i++)) { a; }; for ((;;)) { b; }", (2, 1), (2, 1)),
     ("quotes nested in a string", 'echo "$(echo "a # b")"; for i in a; do :; done', (1, 1), (1, 1)),
     ("a loop in a string, as the parser", 'x="$(for i in a; do :; done)"', (0, 0), (0, 0)),
