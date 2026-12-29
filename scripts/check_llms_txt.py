@@ -32,6 +32,7 @@ matching and this file would report a clean tree with nothing checked.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -92,7 +93,8 @@ with tempfile.TemporaryDirectory() as tmpdir:
     out_path = Path(tmpdir) / "llms-full.txt"
     proc = subprocess.run(
         [sys.executable, str(BUILD_SCRIPT), "--output", str(out_path)],
-        cwd=REPO, capture_output=True, text=True, check=False,
+        cwd=REPO, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        capture_output=True, encoding="utf-8", check=False,
     )
     if proc.returncode != 0:
         fail(f"scripts/build_llms_full.py exited {proc.returncode} building to a "

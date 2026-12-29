@@ -89,7 +89,7 @@ def _validate_git_ref(ref: str) -> str:
 
 def run_git(*args: str) -> str:
     result = subprocess.run(
-        ["git", *args], cwd=REPO, capture_output=True, text=True, check=False
+        ["git", *args], cwd=REPO, capture_output=True, encoding="utf-8", check=False
     )
     if result.returncode != 0:
         print(f"::error::`git {' '.join(args)}` failed: {result.stderr.strip()}")
@@ -102,7 +102,7 @@ def read_at(ref: str, rel_path: str) -> str | None:
     safe_ref = _validate_git_ref(ref)
     result = subprocess.run(
         ["git", "show", f"{safe_ref}:{rel_path}"], cwd=REPO,
-        capture_output=True, text=True, check=False,
+        capture_output=True, encoding="utf-8", check=False,
     )
     return result.stdout if result.returncode == 0 else None
 
