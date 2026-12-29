@@ -116,6 +116,19 @@ def config_path(client: str, *, platform: str = sys.platform,
     return home / ".config" / "zed" / "settings.json"
 
 
+def _config_exists(path: Path) -> bool:
+    """`path.is_file()`, with a path this user cannot look at counted as absent.
+
+    `is_file()` raises there before Python 3.14 (`codecalc setup` run from an
+    unreadable folder ended in a PermissionError) and answers False from 3.14
+    (THE-2135).
+    """
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def detect_client(explicit: str | None = None, *, platform: str = sys.platform,
                   home: Path | None = None, appdata: str | None = None,
                   cwd: Path | None = None) -> dict:
@@ -138,8 +151,8 @@ def detect_client(explicit: str | None = None, *, platform: str = sys.platform,
             "found": [], "ambiguous": False,
         }
     found = [c for c in CLIENTS
-             if config_path(c, platform=platform, home=home, appdata=appdata,
-                            cwd=cwd).is_file()]
+             if _config_exists(config_path(c, platform=platform, home=home,
+                                           appdata=appdata, cwd=cwd))]
     if len(found) == 1:
         return {
             "client": found[0],

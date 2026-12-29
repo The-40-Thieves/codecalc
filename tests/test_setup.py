@@ -823,6 +823,47 @@ check("...and exits 0 or 1, never a crash code",
       cli.returncode in (0, 1), f"-> exit {cli.returncode}")
 
 
+# ── a folder this user cannot read is not a crash (THE-2135) ───────────────
+# `codecalc setup` run from such a folder: looking for `.mcp.json` there raised
+# PermissionError before Python 3.14.
+if os.name == "nt":
+    print("SKIP unreadable folder — needs POSIX modes")
+else:
+    with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
+        home = pathlib.Path(d) / "home"
+        cwd = pathlib.Path(d) / "locked"
+        zed = setup.config_path("zed", platform="linux", home=home, cwd=cwd)
+        zed.parent.mkdir(parents=True)
+        zed.write_text("{}", encoding="utf-8")
+        cwd.mkdir()
+        cwd.chmod(0o000)
+        try:
+            if os.access(cwd, os.X_OK):
+                print("SKIP unreadable folder — this user (root) reads everything")
+            else:
+                try:
+                    detected, crash = setup.detect_client(
+                        platform="linux", home=home, cwd=cwd), ""
+                except OSError as exc:
+                    detected, crash = {}, f"{type(exc).__name__}: {exc}"
+                check("detect_client survives an unreadable folder",
+                      not crash, f"-> {crash}")
+                check("...and still finds the config it can read",
+                      detected.get("client") == "zed", f"-> {detected}")
+                buf = io.StringIO()
+                try:
+                    code, crash = setup.run_setup(
+                        do_write=False, out=buf, home=home, cwd=cwd,
+                        platform="linux"), ""
+                except OSError as exc:
+                    code, crash = None, f"{type(exc).__name__}: {exc}"
+                check("`codecalc setup` from there prints a verdict",
+                      code in (0, 1) and "verdict:" in buf.getvalue(),
+                      f"-> {crash or code}")
+        finally:
+            cwd.chmod(0o755)
+
+
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else "\n=== SETUP IS NON-DESTRUCTIVE AND CORRECT ===")
 for f in FAILS:
     print(f"  {f}")
