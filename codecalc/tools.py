@@ -353,11 +353,12 @@ MIN_STRONG_EXPONENTIAL_RATIOS = 2
 #: The ratio median must also describe the measurements: its class may miss them
 #: by at most this much more, on average, than the best-fitting class does.
 #: Sizes whose work is hidden in the start-up time give ratios of noise over
-#: noise, and three of those have a median too (THE-999). Chosen on the timings
-#: that 1140 hosted macOS and Windows runs printed for one O(n^2) program:
-#: together with the limit below, answers of another class fell from 72 to 5 and
-#: 2 became "inconclusive".
-RATIO_FIT_MARGIN = 0.10
+#: noise, and three of those have a median too (THE-999). Checked on two sets,
+#: together with the limit below. The timings that 1140 hosted macOS and Windows
+#: runs printed for one O(n^2) program: 5 other classes and 2 "inconclusive",
+#: from 72 other classes without it. 10682 simulated programs of eight classes:
+#: 8.1% wrong, from 17.6%. A margin of 0.10 gives the same 5 and 2, but 10.6%.
+RATIO_FIT_MARGIN = 0.05
 
 #: How well the curve fit must describe the data to replace a ratio median that
 #: was refused. Such data has a step in it, and some class always fits a step
@@ -485,18 +486,20 @@ ESTIMATE_BASES = ("ratio-median", "curve-fit", "noise-floor", "inconclusive")
 
 
 def _ratios_describe_data(label: str, ratios: list[float], fit: dict,
-                          resolved: list[bool]) -> bool:
+                          raw_ratios: list[float], resolved: list[bool]) -> bool:
     """Does the class from the ratio median hold up against the measurements?
 
     The curve fit has no exponential candidate to compare with, so that class
     needs one ratio past every polynomial from a pair whose smaller size did
-    work that can be seen (`resolved`).
+    work that can be seen (`resolved`), or one between the whole measured times.
+    The second is for a slow start: 305, 309, 328, 564, 24302 ms never doubles
+    from work longer than the 305 ms, but 564 to 24302 needs no correction.
     """
     errors_by_class = {s["class"]: s["relative_error"] for s in fit.get("scores", [])}
     if label in errors_by_class:
         return errors_by_class[label] <= min(errors_by_class.values()) + RATIO_FIT_MARGIN
-    return any(seen and _classify_by_ratio([r]) == label
-               for r, seen in zip(ratios, resolved, strict=True))
+    return any(_classify_by_ratio([raw]) == label or (seen and _classify_by_ratio([r]) == label)
+               for r, raw, seen in zip(ratios, raw_ratios, resolved, strict=True))
 
 
 def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
@@ -551,10 +554,11 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
         return "O(c^n) (exponential or worse)", "ratio-median"
 
     refused = None
+    if resolved is None:
+        resolved = [True] * len(ratios)
     if len(ratios) >= MIN_ROBUST_RATIOS:
         label = _classify_by_ratio(ratios)
-        if _ratios_describe_data(label, ratios, fit,
-                                 [True] * len(ratios) if resolved is None else resolved):
+        if _ratios_describe_data(label, ratios, fit, raw_ratios, resolved):
             return label, "ratio-median"
         refused = label
     max_error = (MAX_TRUSTED_RELATIVE_ERROR if refused is None
@@ -572,9 +576,13 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
         return fit["estimate"], "curve-fit"
 
     if refused is not None:
-        reasons = [(f"insufficient resolution: the doubling ratios point to {refused}, which does "
-                   "not describe the measurements; the smaller sizes are mostly start-up time, "
-                   "so try larger ones")]
+        reason = (f"insufficient resolution: the doubling ratios point to {refused}, which does "
+                  "not describe the measurements")
+        if not all(resolved):
+            reason += "; the smaller sizes are mostly start-up time"
+            if refused in _CLASSES:  # larger sizes of an exponential only time out
+                reason += ", so try larger ones"
+        reasons = [reason]
     else:
         reasons = [f"{len(ratios)} doubling ratio(s) (<{MIN_ROBUST_RATIOS} needed for a robust median)"]
     if not fit.get("scores"):
@@ -854,7 +862,9 @@ def benchmark(code: str, language: str = "python3", sizes: str = "100,1000,10000
         # sizes give N-2 usable ratios. Five sizes is the floor for a real
         # median, not four.
         "ratio_confidence": (
-            "robust" if len(ratios) >= MIN_ROBUST_RATIOS else
+            "robust" if estimate_basis == "ratio-median" and len(ratios) >= MIN_ROBUST_RATIOS else
+            f"refused ({len(ratios)} ratios, but their median does not describe the measurements)"
+            if len(ratios) >= MIN_ROBUST_RATIOS else
             f"low ({len(ratios)} ratio(s); a median needs >= {MIN_ROBUST_RATIOS} "
             f"to reject an outlier, which needs >= {MIN_ROBUST_RATIOS + 2} "
             f"doubling sizes because the first gap is always discarded)"

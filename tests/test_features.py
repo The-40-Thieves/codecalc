@@ -704,6 +704,25 @@ _exp = _step([120.0, 130.0, 160.0, 640.0, 40000.0])
 check("control: exponential growth past the start-up time is still O(c^n)",
       _exp.get("estimate", "").startswith("O(c^n)"),
       f"-> {_exp.get('estimate')!r} ratios={_exp.get('doubling_ratios')}")
+_slow = _step([305.0, 309.0, 328.0, 564.0, 24302.0])
+check("exponential growth is found on a host with a 300 ms start-up time too",
+      _slow.get("estimate", "").startswith("O(c^n)")
+      and _slow.get("ratio_confidence") == "robust",
+      f"-> {_slow.get('estimate')!r} ratios={_slow.get('doubling_ratios')}")
+check("a refused median is not called robust",
+      _flat.get("ratio_confidence", "").startswith("refused")
+      and _hidden.get("ratio_confidence", "").startswith("refused"),
+      f"-> {_flat.get('ratio_confidence')!r}")
+check("start-up time is named where it hides work, without advice to enlarge an exponential",
+      "start-up time" in _flat["estimate"] and "larger" not in _flat["estimate"],
+      f"-> {_flat.get('estimate')!r}")
+_mac2 = _step([37.0, 166.0, 214.0, 347.0, 1131.0])
+check("...nor where every doubling began with visible work",
+      "insufficient resolution" in _mac2["estimate"] and "start-up" not in _mac2["estimate"],
+      f"-> {_mac2.get('estimate')!r}")
+_small = _step([120.0, 180.0, 160.0, 1200.0, 1250.0])
+check("larger sizes are suggested where that can help",
+      "try larger ones" in _small["estimate"], f"-> {_small.get('estimate')!r}")
 _idle = _public_benchmark("100000000,200000000,400000000",
                           {100_000_000: 90.0, 200_000_000: 91.0, 400_000_000: 90.0})
 check("work below the noise floor reports the start-up time too",

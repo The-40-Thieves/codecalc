@@ -276,8 +276,16 @@ else:
 # on `O(c^n)`, two classes away, because dividing by a small denominator can
 # only ever inflate — a wider band would have hidden that rather than fixed it.
 _BENCH_SIZES = "250,500,1000,2000,4000"
-r = tools.benchmark("import sys\nn=int(sys.stdin.readline())\ns=0\nfor i in range(n):\n    for j in range(n): s+=i*j\nprint(s)",
-                    sizes=_BENCH_SIZES, timeout=15, repeats=5)
+_BENCH_CODE = ("import sys\nn=int(sys.stdin.readline())\ns=0\n"
+               "for i in range(n):\n    for j in range(n): s+=i*j\nprint(s)")
+r = tools.benchmark(_BENCH_CODE, sizes=_BENCH_SIZES, timeout=15, repeats=5)
+# "inconclusive" means that this host's timings could not decide: 2 of 577 on
+# hosted macOS. Only that is measured again, once, and both are printed. A class
+# is an answer and is never asked for twice, however wrong it is.
+if r.get("estimate_basis") == "inconclusive":
+    print(f"benchmark, first measurement: {r.get('estimate')} "
+          f"durations_ms={[x.get('duration_ms') for x in r.get('runs', [])]}")
+    r = tools.benchmark(_BENCH_CODE, sizes=_BENCH_SIZES, timeout=15, repeats=5)
 est = r.get("estimate", "")
 
 
@@ -298,7 +306,8 @@ def _bench_detail() -> str:
 
 
 check("benchmark detects polynomial growth (no eval regression)",
-      "O(n" in est and est not in ("O(1)", "O(log n)"),
+      # startswith: an "inconclusive" text names the class that did not fit
+      est.startswith("O(n"),
       _bench_detail())
 
 # ── the safety screen must run BEFORE any parse ───────────────────────────
