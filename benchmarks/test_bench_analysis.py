@@ -107,15 +107,35 @@ def test_unit_conversions(benchmark):
     benchmark(run)
 
 
-def test_mann_whitney_exact(benchmark):
+# CodSpeed kept reporting the normal approximation 11 to 14 % faster or slower on
+# pull requests that never touched it. The input is fixed and the instruction
+# count moves by 1 %. What moved was the simulated cache: 300 values a side need
+# about as much memory as the first-level cache has, so the number of misses
+# depended on where the allocator put them, which depends on what ran before.
+# Forty a side fit, and calling the 300 more often did not help. The exact test
+# spent over half its cost on filling a cache that starts empty, so it repeats too.
+# New names, because the numbers cannot be compared with the old ones.
+def test_mann_whitney_exact_50_calls(benchmark):
     a = [1.1, 2.3, 3.2, 4.8, 5.0, 6.7, 7.1, 8.4, 9.9, 10.2]
     b = [2.0, 3.9, 5.5, 6.1, 7.7, 8.8, 9.3, 11.0, 12.4, 13.6]
-    result = benchmark(stats.mann_whitney_u, a, b)
+
+    def run():
+        for _ in range(50):
+            result = stats.mann_whitney_u(a, b)
+        return result
+
+    result = benchmark(run)
     expect(result["method"] == "exact")
 
 
-def test_mann_whitney_normal_approx(benchmark):
-    a = [float((i * 37) % 101) for i in range(300)]
-    b = [float((i * 53) % 103) + 2 for i in range(300)]
-    result = benchmark(stats.mann_whitney_u, a, b, "two-sided")
+def test_mann_whitney_normal_approx_50_calls(benchmark):
+    a = [float((i * 37) % 101) for i in range(40)]
+    b = [float((i * 53) % 103) + 2 for i in range(40)]
+
+    def run():
+        for _ in range(50):
+            result = stats.mann_whitney_u(a, b, "two-sided")
+        return result
+
+    result = benchmark(run)
     expect(result["method"] != "exact")
