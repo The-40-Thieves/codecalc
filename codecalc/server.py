@@ -3067,7 +3067,7 @@ def verify_translation(source_code: Annotated[str, Field(description="Original p
                        mask: Annotated[list[str] | None, Field(description="Regexes for volatile text to leave out, e.g. timestamps")] = None,
                        float_tolerance: Annotated[dict[str, Any] | None, Field(description="{rel (max 0.01), abs (max 1e-6), why}: how far apart printed floats may be, and the reason")] = None,
                        generate_inputs: Annotated[bool, Field(description="Also run boundary, huge, reordered and malformed stdin inputs")] = False,
-                       min_inputs: Annotated[int | None, Field(description="With generate_inputs, how many inputs in all; default 20, at most 50")] = None,
+                       min_inputs: Annotated[int | None, Field(description="With generate_inputs, how many different inputs in all; default 20, at most 50")] = None,
                        canary_code: Annotated[str | None, Field(description="`target_code` with one deliberate mistake; tells whether the inputs would notice")] = None) -> dict[str, Any]:
     """PROVE that a port is equivalent: run both programs, compare their output.
 

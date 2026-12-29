@@ -2662,14 +2662,14 @@ check("  ...as is a wrong answer before it", _v["reason"] == "not equivalent: th
 _v, _ = _fake_verify(lambda n, k: (100 + k, str(n * 2) if k < 5 else tle(stdout="9")), _fast)
 check("  ...an original that prints something else before a timeout does not repeat itself",
       _v["accepted"] is False and _v["verification"]["passed"] is False
-      and "the original does not repeat its own output" in [c["reason"] for c in _v["verification"]["cases"]], f"-> {_v['reason']!r}")
+      and any(c["reason"].startswith("the original does not repeat its own output") for c in _v["verification"]["cases"]), f"-> {_v['reason']!r}")
 _crashes = lambda n, k: (100 + k, str(n * 2) if k < 5 else rte(stdout=str(n * 2)))  # noqa: E731
 _v, _ = _fake_verify(_crashes, _fast)
 check("  ...one that crashes in turns after the same text is not said to print something else",
       _v["reason"] == "not confirmed: the original failed at n=1000 when the two were timed in turns", f"-> {_v['reason']!r}")
 _v, _ = _fake_verify(lambda n, k: (100 + k, str(n * 2) if k < 5 else rte(stdout="9")), _fast)
 check("  ...one that crashes after other text does not repeat itself", _v["accepted"] is False and
-      "the original does not repeat its own output" in [c["reason"] for c in _v["verification"]["cases"]], f"-> {_v['reason']!r}")
+      any(c["reason"].startswith("the original does not repeat its own output") for c in _v["verification"]["cases"]), f"-> {_v['reason']!r}")
 _v, _ = _fake_verify(_crashes, lambda n, k: (20 + k, "0" if n == 1000 else str(n * 2)))
 check("  ...and does not hide a difference that was seen before",
       _v["reason"] == "not equivalent: the outputs differ at size 1000", f"-> {_v['reason']!r}")
@@ -2932,13 +2932,13 @@ check("a size with no recorded pair is counted",
 
 
 # ── a candidate that crashes at a timed size is said to crash ───────────────
-def _with_runs(at, runs, original=_slow, candidate=_fast):
-    """verify_optimization, the candidate's recorded runs at size `at` replaced by `runs`."""
+def _with_runs(at, runs, original=_slow, candidate=_fast, who="candidate"):
+    """verify_optimization, the recorded runs of `who` at size `at` replaced by `runs`."""
     real = optimization._timed
 
     def timed(code, *args, **kw):
         found = real(code, *args, **kw)
-        return {**found, "outputs": {**found["outputs"], at: runs}} if code == "candidate" else found
+        return {**found, "outputs": {**found["outputs"], at: runs}} if code == who else found
 
     optimization._timed, optimization._time_in_turns = timed, _same_times
     try:
@@ -3984,6 +3984,22 @@ check("  ...with ten inputs of the caller's there is one of each core kind", len
 _r = translation.verify_translation("python3", _ECHO, "python3", _ECHO, ["1"] * 20, generate_inputs=True)
 check("  ...an input given twenty times leaves room for them", len(_r["generated_inputs"]["inputs"]) == 19 and _r["total"] == 39,
       f"-> {len(_r['generated_inputs']['inputs'])} {_r['total']}")
+
+
+# ── an original that varies: the case shows how (THE-2222) ──────────────────
+for _name, _later, _shown_ok in (("prints 9 later", ok("9"), True), ("crashes later, after 9", rte(stdout="9", exit_code=3), False),
+                                 ("is stopped later, after 9", tle(stdout="9"), False)):
+    _v = _with_runs(2000, [ok("2000"), ok("2000"), _later], who="original")
+    _case = next(c for c in _v["verification"]["cases"] if c["reason"].startswith("the original does not repeat"))
+    check(f"timed sizes: an original that {_name} shows that run beside its first",
+          _case["outcome"] == "inconclusive" and _case["source"]["stdout"] == "2000" and _case["source"]["ok"] is True
+          and _case["target"]["stdout"] == "9" and _case["target"]["ok"] is _shown_ok
+          and "both sides show the original" in _case["reason"], f"-> {_case}")
+    check("  ...the verdict is as it was", _v["accepted"] is False and _v["reason"] == "equivalence not verified at size 2000"
+          and _v["detail"] == "size 2000: the original does not repeat its own output"
+          and _v["verification"]["mismatched"] == 0, f"-> {_v['reason']!r} {_v['detail']!r}")
+check("  ...and a run that was stopped is said to be the original's", "source program timed out" in _case["target"].get("error", ""),
+      f"-> {_case['target']}")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else

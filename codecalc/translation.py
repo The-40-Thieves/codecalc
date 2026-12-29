@@ -813,10 +813,10 @@ def verify_translation(source: str, source_code: str, target: str,
 
     Without `test_inputs` (None), the default ones are used. `generate_inputs`
     adds the default ones and generated ones (`input_gen`) to the caller's, up to
-    `min_inputs` in all. One of those on which both programs fail, or both print
-    nothing, is set aside: it says nothing about the port. Where they fail, their
-    exit codes have to be equal for PROVEN, unless the source appears to have crashed
-    (`_crashed`): it did not choose its code then. stderr does not
+    `min_inputs` different inputs in all. One of those on which both programs
+    fail, or both print nothing, is set aside: it says nothing about the port.
+    Where they fail, their exit codes have to be equal for PROVEN, unless the
+    source appears to have crashed (`_crashed`): it did not choose its code then. stderr does not
     count, as on a run that succeeds. The result is not PROVEN either if only the
     source runs out of time on one, but `passed` does not depend on that. Anything
     else counts, as on an input that the caller chose.
