@@ -389,16 +389,6 @@ with tempfile.TemporaryDirectory(prefix="tool_select_llm_eval_test_") as _tmp:
               proc5.returncode == 1 and "::warning::" in proc5.stdout,
               f"-> rc={proc5.returncode} stdout={proc5.stdout[-500:]!r}")
 
-        # ── D2: a baseline for other prompts is refused before any call ──────
-        other_baseline = TMP / "other_baseline.json"
-        other_baseline.write_text(json.dumps({"prompt_set_sha256": "other", "models": {}}), encoding="utf-8")
-        cmd6 = [*cmd4, "--no-cache", "--strict"]
-        cmd6[cmd6.index(str(doctored_baseline))] = str(other_baseline)
-        proc6 = subprocess.run(cmd6, cwd=REPO_ROOT, env=env4, capture_output=True, text=True, timeout=120)
-        check("run D2 (--strict): a baseline for other prompts stops the run before a call is made",
-              proc6.returncode == 1 and "CORPUS CHANGED" in proc6.stdout and "calls complete" not in proc6.stderr,
-              f"-> rc={proc6.returncode} stdout={proc6.stdout[-500:]!r} stderr={proc6.stderr[-200:]!r}")
-
         # ── E: the secret never appears, across every run above ─────────────
         all_stdout_stderr = "".join([
             proc1.stdout, proc1.stderr, proc2.stdout, proc2.stderr,

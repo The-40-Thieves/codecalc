@@ -564,7 +564,6 @@ jobs:
             tests/test_dependencies.py \
             tests/test_matrix.py \
             tests/test_mcpb_manifest.py \
-            tests/test_plan_order.py \
             tests/test_session_snapshot.py \
             tests/test_setup.py \
             tests/test_solver_concurrency.py \

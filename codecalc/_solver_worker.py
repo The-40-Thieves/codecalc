@@ -114,17 +114,10 @@ def _branch_reachability(arguments: dict[str, Any], solving: Callable[[], None])
     return branch_reachability._analyze(**arguments)
 
 
-def _plan_order(arguments: dict[str, Any], solving: Callable[[], None]) -> dict[str, Any]:
-    from . import plan_order
-
-    return plan_order._search(**arguments)
-
-
 #: Everything the server may ask for.
 OPERATIONS: dict[str, Callable[[dict[str, Any], Callable[[], None]], dict[str, Any]]] = {
     "z3_check": _z3_check,
     "branch_reachability": _branch_reachability,
-    "plan_order": _plan_order,
 }
 
 

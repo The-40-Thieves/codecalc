@@ -159,7 +159,7 @@ the per-tool deadlines in one table rather than scattered across decorators.
 **It bounds the RESPONSE, not the CPU.** The guarded tools are synchronous and
 run on a worker thread; a deadline stops us *waiting* for that thread, it cannot
 interrupt it. The load-bearing bounds are the input caps (16 variables, 2,000
-chars) and, for `z3_check`, `branch_reachability` and `plan_order`, a process of their own with
+chars) and, for `z3_check` and `branch_reachability`, a process of their own with
 memory and total-time limits (`codecalc/solver_process.py`), which is ended when
 it meets one. `solver.set("timeout", 5000)` still limits solving inside it.
 
@@ -220,7 +220,7 @@ tests/test_features.py    → ALL NEW-FEATURE TESTS PASS (62 checks, 19 async:
                              the async half used to be dead code, see the file's own docstring)
 tests/test_gap4.py        → ITEMS 1-4 ALL PASS (resources, inline images, multi-file, units)
 tests/test_calc_port.py   → ALL 19 PORTED FEATURES PASS (calc skill parity: exact, bitop, float, radix, ...)
-tests/test_mcp_all.py     → 52/52 tools round-trip over stdio + session file resources
+tests/test_mcp_all.py     → 51/51 tools round-trip over stdio + session file resources
 tests/test_runtimes_mcp.py → runtimes_status: dry-run safe, summary agrees with
                              the per-language detail (the counts are whatever
                              that machine has installed)
@@ -639,7 +639,7 @@ Moved from fastmcp to the official `mcp` SDK 2.0, protocol revision
    down where it was previously glossed. The guarded tools are synchronous and
    run on a worker thread; a deadline stops us *waiting* for that thread, it
    cannot interrupt it. The load-bearing bounds are the input caps (16
-   variables, 2,000 chars) and, for `z3_check`, `branch_reachability` and `plan_order`, a
+   variables, 2,000 chars) and, for `z3_check` and `branch_reachability`, a
    process of their own with memory and total-time limits
    (`codecalc/solver_process.py`), which is ended when it meets one.
 

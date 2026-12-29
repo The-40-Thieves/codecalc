@@ -23,8 +23,8 @@ and those are the load-bearing part of HIGH-05:
     truth_table          max 16 variables (65,536 rows), 2,000-char input
     evaluate_expression  2,000-char input
 
-`z3_check`, `branch_reachability` and `plan_order` are the exception: solver_process.py
-runs each solver call in a process of its own, with memory and time limits, and ends it when they
+`z3_check` and `branch_reachability` are the exception: solver_process.py runs each
+call in a process of its own, with memory and time limits, and ends it when they
 are met. Those limits, its queue included, stay below the deadlines here.
 """
 
@@ -82,8 +82,6 @@ TOOL_TIMEOUTS: dict[str, float] = {
     # caller who actually asks for the full 120s gets a real answer back
     # instead of this middleware cutting the response off first.
     "branch_reachability": 150,
-    # The same solving time at most, and the same margin above it.
-    "plan_order": 150,
     # calc_exact and its sympy-backed siblings in exact.py were absent here,
     # so they inherited DEFAULT_TIMEOUT_SECONDS (900s) instead of the 20s
     # deadline their logic.py counterparts (evaluate_expression, symbolic,
@@ -250,7 +248,7 @@ async def timeout_middleware(ctx: ServerRequestContext, call_next: CallNext) -> 
 
 
 #: The tools that run in a process of their own.
-_SOLVER_TOOLS = frozenset({"z3_check", "branch_reachability", "plan_order"})
+_SOLVER_TOOLS = frozenset({"z3_check", "branch_reachability"})
 
 
 async def end_abandoned_solver_middleware(ctx: ServerRequestContext, call_next: CallNext) -> HandlerResult:

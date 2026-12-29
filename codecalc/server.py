@@ -83,9 +83,6 @@ from . import (
 from . import (
     dependencies as dependencies_module,
 )
-from . import (
-    plan_order as plan_order_module,
-)
 from .mcp_middleware import (
     end_abandoned_solver_middleware,
     redact_validation_errors_middleware,
@@ -2294,29 +2291,6 @@ def z3_check(smt2: Annotated[str, Field(description="SMT-LIB2 script to check fo
     return grades.grade_z3_check(logic.z3_check(smt2))
 
 
-@mcp.tool(group="verification")
-def plan_order(
-    steps: Annotated[list[dict[str, Any]], Field(description="The steps, each {id, depends_on?: [ids], exclusive_with?: [ids], cost?: number}. exclusive_with: never in the same wave. Input order breaks ties")],
-    max_parallel: Annotated[int | None, Field(description="Most steps in one wave; null means no limit")] = None,
-    timeout: Annotated[int, Field(description="Seconds the solver may take, 1 to 120. Only exclusive_with and max_parallel can need it")] = 30,
-) -> dict[str, Any]:
-    """Put steps or tasks that depend on each other in a valid order, grouped
-    into the fewest parallel waves, or name the exact dependency cycle. With a
-    cost on each step, also the critical path and slack.
-
-    For a build, migration or work schedule. Use z3_check, not this, for rules
-    beyond prerequisites, exclusions and a limit per wave.
-
-    `outcome` is ordered, cyclic or unknown. `wave_count_proven_minimal` says
-    whether fewer waves are ruled out, and `proven_by` how: graph or solver.
-    unknown: the solver hit `timeout`, and no schedule is given. The proof is
-    about the dependencies listed, not about missing ones. `critical_path` and
-    `slack` ignore exclusive_with and max_parallel. At most 1,000 steps, or 100
-    with exclusive_with or max_parallel.
-    """
-    return plan_order_module.plan_order(steps, max_parallel=max_parallel, timeout=timeout)
-
-
 @mcp.tool(group="calculator")
 def matrix(rows: Annotated[list[list[int | float | str]], Field(description="Row-major matrix as a JSON array of arrays; each entry is a number or a scalar expression string like 'sqrt(2)' ('xy' is one name, not x*y)")],
           op: Annotated[str, Field(description="Operation to apply: one of det, inverse, eigenvalues, transpose, rank, trace")]) -> dict[str, Any]:
@@ -3260,8 +3234,7 @@ _GROUP_ROUTING_TEXT: dict[str, str] = {
         "z3_check (SMT satisfiability) vs symbolic (op=solve, one "
         "equation's roots); algebraic_equiv (symbolic identity); "
         "verify_translation/verify_optimization (prove two programs match "
-        "by running both); compare_edge_cases (find divergent inputs); "
-        "plan_order (order dependent steps, parallel waves, critical path)."
+        "by running both); compare_edge_cases (find divergent inputs)."
     ),
     "execution": (
         f"run code ({len(set(registry.LANGUAGES) - _ALIAS_ENTRIES)} "

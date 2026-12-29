@@ -622,19 +622,6 @@ def _safe_cli_path(raw: Path) -> Path:
     return resolved
 
 
-def corpus_changed(baseline_path: Path, prompt_set_sha256: str) -> str | None:
-    """Why no comparison with this baseline is possible, or None. A missing or
-    broken file is `compare_baseline`'s to report."""
-    try:
-        baseline = json.loads(_safe_cli_path(baseline_path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if baseline.get("prompt_set_sha256") == prompt_set_sha256:
-        return None
-    return ("CORPUS CHANGED since the baseline was generated, so this run will compare nothing "
-            "with it. Pass --no-baseline to measure anyway; --json writes what a new baseline needs")
-
-
 def compare_baseline(report: dict, baseline_path: Path, epsilon: int) -> list[str]:
     """Returns a list of warning strings — empty means "no regression found".
     Never raises for a missing file or a corpus mismatch; both are reported
@@ -757,12 +744,6 @@ def main(argv: list[str] | None = None) -> int:
               f"tool_select_eval.py's validate_prompts()")
         return 1
     prompt_set_sha256 = tse.prompts_content_hash(prompts)
-
-    # Said before the live calls are paid for, not after.
-    if not args.no_baseline and (moved := corpus_changed(args.baseline, prompt_set_sha256)):
-        print(f"::{'error' if args.strict else 'warning'}::{moved}", flush=True)
-        if args.strict:
-            return 1
 
     schemas_by_group = {group: load_tool_schemas(group) for group in groups}
     applicable_by_group = {
