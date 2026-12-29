@@ -341,6 +341,13 @@ jobs:
       - name: skill-miss detector (offline SKILL.md-trigger measurement)
         shell: bash
         run: uv run --no-sync --no-build python tests/test_skill_detect.py
+      # Fails when a crate, Rust or Zig moves and THIRD_PARTY_NOTICES.md does not.
+      # The test also builds a wheel and an sdist and looks for the file in them.
+      - name: third-party notices match the lockfiles and are in the packages
+        shell: bash
+        run: |
+          uv run --no-sync --no-build python scripts/third_party_notices.py
+          uv run --no-sync --no-build python tests/test_third_party_notices.py
       # behavioral floor: every public sympy-backed tool must reject an
       # oversized expression VIA THE LENGTH CAP (before sp.sympify), not via the
       # "stack overflow" message backstop. Pure logic over the tool surface (no

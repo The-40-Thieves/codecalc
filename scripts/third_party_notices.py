@@ -133,6 +133,10 @@ NOT_COVERED = """\
   and add Debian packages. Those packages keep their notices inside the image,
   under `/usr/share/doc`, and installed Python packages keep theirs in their
   `.dist-info` folders.
+- **Code in the public domain.** The parser for inline script metadata in
+  `codecalc/dependencies.py` follows the reference code of PEP 723, by Ofek Lev.
+  That document is in the public domain or under CC0 1.0, whichever permits
+  more, so no text is needed. This line is the credit.
 """
 
 
