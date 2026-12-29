@@ -122,7 +122,8 @@ Sizes are limited too:
 
 - `calc_stats` and `percentiles` take at most 1,000,000 numbers.
 - `truth_table` refuses a table of more than 32 MiB of JSON. Only long variable
-  names reach that.
+  names reach that. The size is worked out before the table is built, so a mostly
+  true table close to the limit can be refused although it would just fit.
 - A request is at most 16 MiB. `call` and `call_json` refuse a longer one before
   reading it, and in the browser build `request` returns 0.
 - One request uses at most 384 MiB of memory on top of its own text, the answer

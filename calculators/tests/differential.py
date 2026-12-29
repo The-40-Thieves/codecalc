@@ -349,7 +349,8 @@ def cancelled(expr):
     past 2**40 the remainder keeps none of the dividend's digits. Both operands
     are worked out again with libm nudged, one call at a time: the remainder may
     move as far as they did in all, and anywhere below the divisor only if that
-    carries it over a multiple or if a nudge has no result."""
+    carries it over a multiple. A nudge with no result adds nothing: another libm
+    would then be refused there and not answer something else."""
     total = Fraction(0)
     try:
         lines = expr.encode("utf-8").splitlines(keepends=True)
@@ -363,15 +364,13 @@ def cancelled(expr):
             if not LIBM.intersection(exact._FLOAT_FUNCS_USED) or abs(a) <= abs(b) * 2**40:
                 continue
             by_a, by_b = collections.Counter(), collections.Counter()
-            lost = False
             for which, moved in shifts(work):
                 if moved is None:
-                    lost = True
                     continue
                 by_a[which] = max(by_a[which], abs(moved[0] - a))
                 by_b[which] = max(by_b[which], abs(moved[1] - b))
             most, left = sum(by_a.values()) + sum(by_b.values()) * abs(a / b), abs(a % b)
-            total += abs(b) if lost or most >= min(left, abs(b) - left) else most
+            total += abs(b) if most and most >= min(left, abs(b) - left) else most
     except Exception:  # an expression Python refuses has no slack
         return Fraction(0)
     return total
@@ -386,7 +385,20 @@ def close(expr, x, y):
         return True
     if ONE_CALL.fullmatch(expr):
         return ulps(float(x), float(y)) <= MAX_ULPS
-    return abs(x - y) <= MAX_RELATIVE * max(abs(x), abs(y)) + cancelled(expr)
+    return abs(x - y) <= MAX_RELATIVE * max(abs(x), abs(y)) + cancelled(expr) and remainder_fits(expr, y)
+
+
+def remainder_fits(expr, value):
+    """Whether `value` can be the result of `expr` where that is one `%`: it has
+    the divisor's sign and is smaller. True for any other expression."""
+    try:
+        node = ast.parse(expr, mode="eval").body
+        if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)):
+            return True
+        divisor = exact._num(exact._ev(node.right, expr.encode("utf-8").splitlines(keepends=True)))
+    except Exception:
+        return True
+    return value * divisor >= 0 and abs(value) <= abs(divisor)
 
 
 def size_in_ulps(x, y):
@@ -987,6 +999,16 @@ def forgeries():
     error = run_python(mixed)["error"]
     yield "an exact shift count beside a large libm value", mixed, changed(
         mixed, error=error.replace("1" + "0" * 30, "1" + "0" * 29 + "1", 1))
+    for expr, right, wrong in (
+        ("(10**30+factorial(log2(8)))%7", "0", "1"),
+        ("5+((10**30+factorial(log2(8)))%7)*0", "5", "6"),
+        ("(expm1(49)+asin(sin(pi/2)))%7", None, "12"),
+    ):
+        case = ("calc_exact", {"expr": expr})
+        answer = run_python(case)
+        if right not in (None, answer["value"]):
+            sys.exit(f"{expr} is no longer {right}: {answer}")
+        yield f"a wrong remainder in {expr}", case, {**answer, "value": wrong, "approx": wrong}
     for text in ("1e5000", "1.5e10001", "1/3"):
         short = ("percentage", {"part": text, "total": "1"})
         yield f"an exponent refusal of {text}", short, EXPONENT_REFUSAL
