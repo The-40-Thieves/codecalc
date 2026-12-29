@@ -513,7 +513,9 @@ def constants(name: str | None = None) -> dict:
         tgt = _parse_unit(target)
         _, u = _sympy()
         val = float(u.convert_to(expr, tgt).evalf(12) / tgt.evalf(12))
-        source = "sympy"
+        # A name defined in this file is this file's number, not sympy's.
+        source = ("sympy" if sym not in _COMPOSITES else
+                  "hardcoded (IAU)" if sym == "astronomical_unit" else "hardcoded (CODATA)")
     except Exception:
         val, source = None, None
     if val is None:

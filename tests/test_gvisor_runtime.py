@@ -117,6 +117,8 @@ def test_launch_is_shell_free_and_applies_every_outer_limit() -> None:
     check("launch applies the CPU limit", "--cpus=1.5" in argv)
     check("launch uses the pinned image", IMAGE in argv)
     check("source is sent through stdin", kwargs["input"] == "print(42)")
+    check("source is sent as UTF-8, not in the host locale's encoding",
+          kwargs.get("encoding") == "utf-8")
     check("launch never uses a shell", kwargs["shell"] is False)
     check("result carries gvisor-v1 receipt", result["strict_receipt"]["isolation_profile"] == "gvisor-v1")
     check("container is removed after collection",
