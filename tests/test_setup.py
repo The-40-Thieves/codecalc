@@ -944,6 +944,152 @@ else:
                   and list(cwd.glob("*.tmp")) == [])
 
 
+# ── review of the --write refusals (THE-2135) ──────────────────────────────
+def _call(fn, *args) -> dict:
+    """The result dict, or `{"crash": ...}` when the call raised."""
+    try:
+        return fn(*args)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"crash": f"{type(exc).__name__}: {exc}"}
+
+
+def _full_disk(*targets: pathlib.Path):
+    """Writes to `targets` stop halfway and renames onto them fail, as on a
+    full disk. Returns the undo."""
+    real_write, real_replace = pathlib.Path.write_bytes, pathlib.Path.replace
+    wanted = {t.resolve() for t in targets}
+
+    def _write(self, data):
+        if self.resolve() in wanted:
+            real_write(self, data[: len(data) // 2])
+            raise OSError(28, "No space left on device")
+        return real_write(self, data)
+
+    def _replace(self, dest):
+        if pathlib.Path(dest).resolve() in wanted:
+            raise OSError(28, "No space left on device")
+        return real_replace(self, dest)
+
+    pathlib.Path.write_bytes, pathlib.Path.replace = _write, _replace
+
+    def _undo() -> None:
+        pathlib.Path.write_bytes, pathlib.Path.replace = real_write, real_replace
+
+    return _undo
+
+
+_SEEDED = '{"mcpServers": {"other": {"command": "x"}}}'
+
+with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
+    home = pathlib.Path(d) / "home"
+    home.mkdir()
+
+    # A backup name that is a link out of the folder: our own refusal.
+    if os.name != "nt":
+        cwd = pathlib.Path(d) / "escaping-backup"
+        skill = cwd / "skills" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("mine", encoding="utf-8")
+        (cwd / ".mcp.json").write_text(_SEEDED, encoding="utf-8")
+        for target in (cwd / ".mcp.json", skill):
+            target.with_name(target.name + ".codecalc-bak").symlink_to(home / "elsewhere")
+        for label, result in (
+                ("config", _call(setup.write_config, cwd / ".mcp.json", "claude-code")),
+                ("skill", _call(setup.write_skill, skill))):
+            check(f"a {label} backup link leaving the folder is `ok: false`",
+                  result.get("ok") is False and "escapes" in result.get("error", ""),
+                  f"-> {result}")
+        code, out = _setup_write(home, cwd)
+        check("...and `setup --write` exits 1 without a traceback", code == 1,
+              f"-> {code} {out[-200:]}")
+        check("...and nothing outside was written", not (home / "elsewhere").exists())
+    result = _call(setup.write_config, pathlib.Path(d) / "a\x00b", "claude-code")
+    check("a NUL byte in the path is `ok: false`",
+          result.get("ok") is False, f"-> {result}")
+
+    # The disk fills after the backup was taken.
+    cwd = pathlib.Path(d) / "full"
+    skill = cwd / ".claude" / "skills" / "codecalc" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("mine", encoding="utf-8")
+    (cwd / ".mcp.json").write_text(_SEEDED, encoding="utf-8")
+    undo = _full_disk(cwd / ".mcp.json", skill)
+    try:
+        config_result = _call(setup.write_config, cwd / ".mcp.json", "claude-code")
+        skill_result = _call(setup.write_skill, skill)
+        code, out = _setup_write(home, cwd)
+    finally:
+        undo()
+    for label, result, target, before in (
+            ("config", config_result, cwd / ".mcp.json", _SEEDED),
+            ("skill", skill_result, skill, "mine")):
+        backup = target.with_name(target.name + ".codecalc-bak").resolve()
+        check(f"full disk: the {label} is left whole",
+              target.read_text(encoding="utf-8") == before,
+              f"-> {target.read_text(encoding='utf-8')[:60]!r}")
+        check(f"full disk: the {label} result names the backup already written",
+              result.get("ok") is False and result.get("backup") == str(backup),
+              f"-> {result}")
+        check(f"full disk: ...and `setup --write` prints it for the {label}",
+              f"(backup: {backup})" in out, f"-> {out[-400:]}")
+    check("full disk: no temp file is left", not list(cwd.rglob("*.tmp")),
+          f"-> {list(cwd.rglob('*.tmp'))}")
+
+    # A degraded host keeps its reasons when a write is refused.
+    cwd = pathlib.Path(d) / "degraded"
+    (cwd / ".mcp.json").mkdir(parents=True)
+    real_rust = executor._rust
+    executor._rust = None
+    try:
+        code, out = _setup_write(home, cwd)
+    finally:
+        executor._rust = real_rust
+    reasons = out.split("verdict:")[-1]
+    check("a refused write on a degraded host keeps both reasons",
+          "was not written" in reasons and "python fallback" in reasons,
+          f"-> {reasons}")
+
+# A config that cannot be looked at may be the client the person meant.
+if os.name == "nt":
+    print("SKIP unreadable candidate — needs POSIX links")
+else:
+    with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
+        home = pathlib.Path(d) / "home"
+        cwd = pathlib.Path(d) / "cwd"
+        cwd.mkdir(parents=True)
+        zed = setup.config_path("zed", platform="linux", home=home, cwd=cwd)
+        zed.parent.mkdir(parents=True)
+        zed.write_text("{}", encoding="utf-8")
+        hidden = cwd / ".mcp.json"
+        hidden.symlink_to(".mcp.json")  # a link loop: unreadable even to root
+
+        real_prefetch = prefetch.main
+        prefetch.main = lambda argv=None: 0
+        try:
+            outputs = {}
+            for do_write in (False, True):
+                buf = io.StringIO()
+                code = setup.run_setup(do_write=do_write, out=buf, home=home,
+                                       cwd=cwd, platform="linux")
+                outputs[do_write] = (code, buf.getvalue())
+        finally:
+            prefetch.main = real_prefetch
+        code, out = outputs[False]
+        check("dry run still reports the client it can read",
+              "client: zed (detected)" in out, f"-> {out[:300]}")
+        code, out = outputs[True]
+        check("--write without --client refuses when a candidate is unreadable",
+              code == 1 and zed.read_text(encoding="utf-8") == "{}",
+              f"-> {code} {zed.read_text(encoding='utf-8')[:60]!r}")
+        check("...writes no skill either", not (home / ".claude").exists())
+        check("...names the path and asks for --client",
+              str(hidden) in out.split("verdict:")[-1]
+              and "--client" in out.split("verdict:")[-1], f"-> {out[-300:]}")
+        code, out = _setup_write(home, cwd.parent / "other")
+        check("...and an explicit --client still writes", "✓ wrote" in out,
+              f"-> {out[-300:]}")
+
+
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else "\n=== SETUP IS NON-DESTRUCTIVE AND CORRECT ===")
 for f in FAILS:
     print(f"  {f}")
