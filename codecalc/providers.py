@@ -907,6 +907,14 @@ _CLEANUP_TIMEOUT_S = 40
 #: The health check makes two Docker calls.
 _HEALTH_TIMEOUT_S = 25
 
+#: What a run may take there beyond its own timeout: 10 s to read the request, 10
+#: to look at Docker, 5 for the container to start and end, 30 to remove it, and
+#: 10 to spare. A run over the service's limit is refused at once: no queue.
+_EXECUTE_OVERHEAD_S = 65
+#: The same for whoever waits for `execute_managed`, which checks the service's
+#: health and may have to connect before that.
+MANAGED_RUN_OVERHEAD_S = 120
+
 #: How much of a refusal's body is read; the service's own are far shorter.
 _MAX_REFUSAL_BYTES = 64 * 1024
 
@@ -1090,7 +1098,7 @@ class RemoteStrictExecutionProvider:
         try:
             response = self._transport(
                 "POST", f"/v1/runs/{run_id}/execute", dict(self._headers),
-                payload, spec.timeout + 5,
+                payload, spec.timeout + _EXECUTE_OVERHEAD_S,
             )
         except Exception as exc:
             return self._failure(

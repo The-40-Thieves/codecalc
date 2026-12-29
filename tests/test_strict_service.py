@@ -24,9 +24,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1007,6 +1009,113 @@ def test_serve_strict_refuses_without_a_token(monkeypatch_env=None) -> None:
 
 
 # ── REAL runsc end-to-end (Cave-only, SKIPS without runsc) ───────────────────
+def test_the_client_waits_as_long_as_the_service_may_take() -> None:
+    """The service answers after its own Docker calls, the clean-up included. A
+    client that gives up before that loses the result of a run that went well."""
+    allowed: list[float] = []
+
+    class SlowestDocker(FakeDocker):
+        def __call__(self, argv, **kwargs):
+            allowed.append(kwargs["timeout"])
+            if argv[1] == "inspect" and "{{.Id}}" in argv:
+                return subprocess.CompletedProcess(argv, 0, "0af3\n", "")
+            return super().__call__(argv, **kwargs)
+
+    docker = SlowestDocker()
+    docker.stuck = True  # the longest way: `rm` fails, so it looks once more
+    spec = providers.ComputationSpec("python3", "print(1)", timeout=30)
+    result = docker_runtime(docker).execute("slow", language=spec.language,
+                                            source=spec.code, timeout=spec.timeout)
+    longest = strict_service.MAX_BODY_READ_SECONDS + sum(allowed)
+    check("the slowest run still has its result", result.get("verdict") == "OK"
+          and bool(result.get("cleanup_error")))
+
+    waits: dict[str, float] = {}
+
+    def transport(method, path, headers, payload, timeout):
+        waits[path.rpartition("/")[2]] = timeout
+        if path == "/v1/health":
+            return {"interface_version": providers.PROVIDER_INTERFACE_VERSION,
+                    "provider_id": "linux-strict", "ready": True, "strict": True,
+                    "isolation_profile": ISOLATION_PROFILE,
+                    "enforcement": dict.fromkeys(ENFORCEMENT_CONTROLS, True)}
+        return {"ok": True, "verdict": "OK", "stdout": "", "unenforced": [],
+                "enforcement": dict.fromkeys(ENFORCEMENT_CONTROLS, True)}
+
+    provider = providers.RemoteStrictExecutionProvider(
+        client_platform="macos", base_url="https://strict.example",
+        authorization=f"Bearer {TOKEN}", transport=transport)
+    registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
+    registry.register(provider)
+
+    class Supervisor(run_supervisor.RunSupervisor):
+        def wait(self, run_id, *, timeout=None):
+            waits["supervisor"] = timeout
+            return super().wait(run_id, timeout=timeout)
+
+    with run_state_dir("codecalc-strict-wait-") as root:
+        service = execution_service.ExecutionService(
+            registry, supervisor=Supervisor(registry, state_dir=Path(root)))
+        service.execute(spec)
+    check("the client waits longer than the service may take",
+          longest < waits["execute"] < longest + 60, f"-> {waits} against {longest}")
+    check("the caller waits longer than the client's two requests",
+          waits["health"] + waits["execute"] < waits["supervisor"] < waits["execute"] + 120,
+          f"-> {waits}")
+
+
+def test_serve_strict_starts_without_docker() -> None:
+    """No `docker` program is a host that is not ready, like a Docker that is
+    down: the service says so and serves /v1/health, which is not ready."""
+    with tempfile.TemporaryDirectory(prefix="codecalc-no-docker-") as empty, \
+            socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        env = {**os.environ, "PATH": empty, strict_service.STRICT_SERVICE_TOKEN_ENV: TOKEN,
+               "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "codecalc.server", "serve-strict", "--port", str(port)],
+            env=env, cwd=empty, stderr=subprocess.PIPE, text=True)
+        health: dict = {}
+        try:
+            until = time.monotonic() + 60
+            while time.monotonic() < until and proc.poll() is None and not health:
+                try:
+                    health = _ask(f"http://127.0.0.1:{port}", "/v1/health", "GET")[1]
+                except OSError:
+                    time.sleep(0.1)
+        finally:
+            proc.terminate()
+            said = proc.communicate(timeout=30)[1]
+    check("without docker the service starts and is not ready",
+          health.get("ready") is False and "Docker" in str(health.get("error")),
+          f"-> {health}")
+    check("it says plainly that docker could not be run",
+          "could not run 'docker'" in said and "Traceback" not in said, f"-> {said[-400:]}")
+
+
+def test_cancel_without_docker_is_a_clear_503() -> None:
+    def gone(argv, **_kwargs):
+        raise FileNotFoundError(2, "No such file or directory", argv[0])
+
+    def silent(argv, **_kwargs):
+        raise subprocess.TimeoutExpired(argv, 10)
+
+    for what, docker, words in (("no docker program", gone, "could not run 'docker'"),
+                                ("a silent docker", silent, "did not answer in time")):
+        server, url = serve(docker_runtime(docker))
+        try:
+            status, answer = _ask(url, "/v1/runs/some-run/cancel")
+        finally:
+            server.shutdown()
+            server.server_close()
+        check(f"cancel with {what}: 503 in plain words",
+              status == 503 and words in str(answer.get("error"))
+              and "Errno" not in str(answer) and answer.get("cancelled") is False,
+              f"-> {status} {answer}")
+
+
 def _runsc_registered() -> bool:
     try:
         proc = subprocess.run(["docker", "info", "--format", "{{json .Runtimes}}"],
@@ -1132,5 +1241,8 @@ if __name__ == "__main__":
     test_service_never_leaks_the_credential()
     test_missing_authorization_never_reaches_the_runtime()
     test_serve_strict_refuses_without_a_token()
+    test_the_client_waits_as_long_as_the_service_may_take()
+    test_serve_strict_starts_without_docker()
+    test_cancel_without_docker_is_a_clear_503()
     test_real_runsc_end_to_end()
     sys.exit(1 if FAILS else 0)

@@ -60,6 +60,7 @@ from .strict_runtime import (
     ENFORCEMENT_CONTROLS,
     ISOLATION_PROFILE,
     DockerGVisorRuntime,
+    StrictDockerUnavailable,
     StrictRunNotFound,
     StrictRunNotStarted,
     StrictRuntimeUnavailable,
@@ -506,7 +507,8 @@ class StrictService:
             ) from None
         except StrictRuntimeUnavailable as exc:
             raise _HttpError(
-                HTTPStatus.CONFLICT,
+                HTTPStatus.SERVICE_UNAVAILABLE if isinstance(exc, StrictDockerUnavailable)
+                else HTTPStatus.CONFLICT,
                 {"ok": False, "cancelled": False,
                  "error": self._redact(str(exc)), "run_id": run_id},
             ) from None
@@ -722,7 +724,8 @@ def main(argv: list[str]) -> int:
                 f"strict container(s)\n"
             )
     except StrictRuntimeUnavailable as exc:
-        sys.stderr.write(f"codecalc serve-strict: orphan recovery skipped: {exc}\n")
+        sys.stderr.write(f"codecalc serve-strict: orphan recovery skipped: {exc}\n"
+                         "codecalc serve-strict: /v1/health says whether this host is ready\n")
 
     server = StrictHTTPServer((host, port), service)
     sys.stderr.write(f"codecalc serve-strict: listening on {host}:{port}\n")

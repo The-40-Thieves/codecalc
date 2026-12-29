@@ -124,6 +124,16 @@ class StrictRuntimeUnavailable(RuntimeError):
     """The host cannot prove the configured strict runtime boundary."""
 
 
+class StrictDockerUnavailable(StrictRuntimeUnavailable):
+    """Docker could not be asked: no program to run, or no answer in time."""
+
+
+def _docker_not_run(docker: str, exc: OSError) -> StrictDockerUnavailable:
+    return StrictDockerUnavailable(
+        f"could not run {docker!r} ({exc.strerror or type(exc).__name__}); "
+        "is Docker installed and on PATH?")
+
+
 class StrictRunNotFound(StrictRuntimeUnavailable):
     """Docker says there is no container for this run."""
 
@@ -466,6 +476,16 @@ class DockerGVisorRuntime:
         return proc.returncode != 0 and _says_absent(proc.stderr)
 
     def cancel(self, run_id: str) -> None:
+        try:
+            self._cancel(run_id)
+        except subprocess.TimeoutExpired:
+            raise StrictDockerUnavailable(
+                "Docker did not answer in time; the strict run may still be going on"
+            ) from None
+        except OSError as exc:
+            raise _docker_not_run(self.config.docker, exc) from None
+
+    def _cancel(self, run_id: str) -> None:
         owned = self._owned(run_id)
         if owned is None and self._absent(run_id):
             raise StrictRunNotFound("no such strict container")
@@ -559,6 +579,8 @@ class DockerGVisorRuntime:
             )
         except subprocess.TimeoutExpired:
             proc = None
+        except OSError as exc:  # no such program, most often
+            raise _docker_not_run(self.config.docker, exc) from None
         if proc is None or proc.returncode != 0:
             raise StrictRuntimeUnavailable(
                 "failed to enumerate owned strict containers for orphan recovery"

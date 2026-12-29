@@ -285,7 +285,8 @@ class ExecutionService:
                     cleanup_failure = None
                     try:
                         result = dict(self.supervisor.wait(
-                            handle.run_id, timeout=run_spec.timeout + 10
+                            handle.run_id,
+                            timeout=run_spec.timeout + providers.MANAGED_RUN_OVERHEAD_S,
                         ))
                     finally:
                         try:
