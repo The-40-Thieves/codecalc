@@ -698,8 +698,20 @@ check("two hidden sizes and then O(n^2) growth: the curve fit decides, not O(c^n
 # Real timings of the O(n^2) program in test_security.py on a hosted macOS runner.
 _mac = _step([165.0, 73.0, 178.0, 314.0, 1320.0])
 check("a slow first start does not turn O(n^2) into O(n)",
-      not _mac.get("estimate", "").startswith("O(n)"),
+      _mac.get("estimate", "").startswith("O(n^2"),
       f"-> {_mac.get('estimate')!r} ratios={_mac.get('doubling_ratios')}")
+_jump = _step([120.0, 124.0, 170.0, 2300.0, 2350.0])
+check("a jump that the largest size does not continue is not O(c^n)",
+      _jump.get("estimate_basis") == "inconclusive",
+      f"-> {_jump.get('estimate')!r} ratios={_jump.get('doubling_ratios')}")
+_least_bad = _step([100.0, 104.0, 110.0, 160.0, 2400.0])
+check("the least bad of eight bad fits does not confirm the median",
+      _least_bad.get("estimate_basis") == "inconclusive",
+      f"-> {_least_bad.get('estimate')!r} ratios={_least_bad.get('doubling_ratios')}")
+_negative = _step([100.0, 104.0, 150.0, 180.0, 180.0])
+check("a fit that needs a start-up time below zero does not overrule the median",
+      _negative.get("estimate", "").startswith("O(n)"),
+      f"-> {_negative.get('estimate')!r} ratios={_negative.get('doubling_ratios')}")
 _exp = _step([120.0, 130.0, 160.0, 640.0, 40000.0])
 check("control: exponential growth past the start-up time is still O(c^n)",
       _exp.get("estimate", "").startswith("O(c^n)"),

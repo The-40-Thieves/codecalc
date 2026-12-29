@@ -485,21 +485,29 @@ def _classify_by_ratio(ratios: list[float]) -> str:
 ESTIMATE_BASES = ("ratio-median", "curve-fit", "noise-floor", "inconclusive")
 
 
+def _plausible_scores(fit: dict) -> list[dict]:
+    """The fits that need no start-up time below zero, best first."""
+    return [s for s in fit.get("scores", []) if s["intercept"] >= -INTERCEPT_NOISE_TOLERANCE_MS]
+
+
 def _ratios_describe_data(label: str, ratios: list[float], fit: dict,
                           raw_ratios: list[float], resolved: list[bool]) -> bool:
     """Does the class from the ratio median hold up against the measurements?
 
     The curve fit has no exponential candidate to compare with, so that class
-    needs one ratio past every polynomial from a pair whose smaller size did
-    work that can be seen (`resolved`), or one between the whole measured times.
-    The second is for a slow start: 305, 309, 328, 564, 24302 ms never doubles
-    from work longer than the 305 ms, but 564 to 24302 needs no correction.
+    needs the last doubling to be past every polynomial: from a size whose work
+    can be seen (`resolved`), or between the whole measured times. The second is
+    for a slow start: 305, 309, 328, 564, 24302 ms never doubles from work longer
+    than the 305 ms, but 564 to 24302 needs no correction. A jump that a later
+    size does not continue is a step.
     """
-    errors_by_class = {s["class"]: s["relative_error"] for s in fit.get("scores", [])}
-    if label in errors_by_class:
-        return errors_by_class[label] <= min(errors_by_class.values()) + RATIO_FIT_MARGIN
-    return any(_classify_by_ratio([raw]) == label or (seen and _classify_by_ratio([r]) == label)
-               for r, raw, seen in zip(ratios, raw_ratios, resolved, strict=True))
+    if label not in _CLASSES:
+        return (_classify_by_ratio([raw_ratios[-1]]) == label
+                or (resolved[-1] and _classify_by_ratio([ratios[-1]]) == label))
+    plausible = {s["class"]: s["relative_error"] for s in _plausible_scores(fit)}
+    return (label in plausible
+            and plausible[label] <= min(min(plausible.values()) + RATIO_FIT_MARGIN,
+                                        MAX_ERROR_AFTER_REFUSED_RATIOS))
 
 
 def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
@@ -564,7 +572,7 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
     max_error = (MAX_TRUSTED_RELATIVE_ERROR if refused is None
                  else MAX_ERROR_AFTER_REFUSED_RATIOS)
 
-    best = fit.get("best_score")
+    best = next(iter(_plausible_scores(fit)), fit.get("best_score"))
     n_pts = fit.get("n_points", 0)
     fit_is_trustworthy = (
         best is not None
@@ -573,7 +581,7 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
         and best["intercept"] >= -INTERCEPT_NOISE_TOLERANCE_MS
     )
     if fit_is_trustworthy:
-        return fit["estimate"], "curve-fit"
+        return best["class"], "curve-fit"
 
     if refused is not None:
         reason = (f"insufficient resolution: the doubling ratios point to {refused}, which does "
@@ -593,7 +601,7 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
             f"2-parameter fit to discriminate reliably across {len(_CLASSES)} candidate classes)")
     else:
         reasons.append(
-            f"the curve fit's best candidate ({fit['estimate']}) does not actually describe the "
+            f"the curve fit's best candidate ({best['class']}) does not actually describe the "
             f"data (relative_error={best['relative_error']}, intercept={best['intercept']}ms) — "
             f"none of the {len(_CLASSES)} candidate shapes fit")
     return "inconclusive (" + "; ".join(reasons) + ")", "inconclusive"
