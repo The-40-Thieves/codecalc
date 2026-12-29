@@ -8,13 +8,16 @@ Whose key it is, only a database can say: test_project_guests.py.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import getpass
 import os
 import pathlib
 import secrets
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,7 +32,7 @@ from _frames import in_frames
 from _project_db import stop_after
 
 from codecalc import sessions
-from codecalc.project import errors, keys
+from codecalc.project import _macos, errors, keys
 from codecalc.project.database import Address, Database
 from codecalc.project.secret import Secret
 
@@ -320,6 +323,171 @@ with swapped(keys, "allow", lambda *_: None):
         check(f"an error about {name} keeps the key out of every variable",
               exc is not None and TAIL not in repr(exc) and in_frames(exc, TAIL, __file__) == [],
               (repr(exc), in_frames(exc, TAIL, __file__)))
+    keys.forget(project)
+
+# ---- macOS: an access list beside the mode ----------------------------------
+
+ALLOW, DENY, READ, WRITE = 1, 2, 1 << 1, 1 << 2
+MINE, OTHER = b"m" * 16, b"o" * 16
+
+
+class StandIn:
+    """The calls of macOS that `_macos` makes. `lists(fd)` gives a file's entries as (tag, whose, rights),
+    None for no list, or the number of an error."""
+
+    def __init__(self, lists) -> None:
+        self.lists, self.held, self.out = lists, {}, set()
+
+    def _new(self, thing: object) -> int:
+        at = 1000 + len(self.held)
+        self.held[at] = thing
+        self.out.add(at)
+        return at
+
+    def acl_get_fd_np(self, fd: int, kind: int):
+        found = errno.EINVAL if kind != 0x100 else self.lists(fd)
+        if found is None or isinstance(found, int):
+            ctypes.set_errno(found or errno.ENOENT)
+            return None
+        return self._new([found, -1])
+
+    def acl_get_entry(self, held: int, which: int, to) -> int:
+        entries, at = self.held[held]
+        at = {0: 0, -1: at + 1}[which]
+        if at >= len(entries):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+        self.held[held][1] = at
+        to._obj.value = self._new(entries[at])
+        self.out.remove(to._obj.value)      # part of the list
+        return 0
+
+    def acl_get_tag_type(self, entry, to) -> int:
+        to._obj.value = self.held[entry.value][0]
+        return 0
+
+    def acl_get_permset_mask_np(self, entry, to) -> int:
+        to._obj.value = self.held[entry.value][2]
+        return 0
+
+    def acl_get_qualifier(self, entry) -> int:
+        text = ctypes.create_string_buffer(self.held[entry.value][1], 16)
+        self.held[ctypes.addressof(text)] = text
+        self.out.add(ctypes.addressof(text))
+        return ctypes.addressof(text)
+
+    def mbr_uid_to_uuid(self, uid: int, to) -> int:
+        to.raw = MINE if uid == os.geteuid() else OTHER
+        return 0
+
+    def acl_free(self, at: int) -> int:
+        self.out.remove(at)
+        return 0
+
+
+@contextlib.contextmanager
+def on_macos(lists):
+    api = StandIn(lists)
+    with swapped(sys, "platform", "darwin"), swapped(_macos, "_api", lambda: api):
+        yield
+    check("  ... what the system lent is given back", not api.out, api.out)
+
+
+def listed_at(path: pathlib.Path, found: object):
+    """`found` is the list of what is at `path` now, and nothing else has one."""
+    at = path.stat().st_ino
+    return lambda fd: found if os.fstat(fd).st_ino == at else None
+
+
+def refused(name: str, work, command: pathlib.Path | None) -> None:
+    exc = raised(work)
+    check(name, isinstance(exc, keys.KeyFileUnsafe)
+          and (command is None or str(exc).endswith(f"chmod -N {shlex.quote(str(command))}")), repr(exc))
+    # A module in a variable leads to every other one, this test with its key too.
+    found = [where for where in in_frames(exc, TAIL, __file__) if "sys.modules['__main__']" not in where]
+    check("  ... without a text of the key", exc is not None and TAIL not in repr(exc) and found == [], (exc, found))
+
+
+with swapped(keys, "allow", lambda *_: None):
+    keys.save(project, address)
+    others = [(DENY, OTHER, READ), (ALLOW, MINE, READ), (ALLOW, OTHER, READ)]
+    invitation = home / "with a space" / "invitation"
+    invitation.parent.mkdir()
+    for path, uses in {file: "a key file", file.parent: "the folder of the keys"}.items():
+        with on_macos(listed_at(path, others)):
+            refused(f"macOS: a list that lets another account use {uses} is refused, with the way out",
+                    lambda: keys.load(project), path)
+        with on_macos(listed_at(path, others[:2])):
+            check(f"macOS: ... not one that only forbids, or names this user ({uses})", keys.load(project) == address)
+        with on_macos(listed_at(path, [])):
+            check(f"macOS: ... nor an empty one ({uses})", keys.load(project) == address)
+        with on_macos(listed_at(path, errno.EIO)):
+            refused(f"macOS: ... but one that cannot be read is ({uses})", lambda: keys.load(project), None)
+    with on_macos(listed_at(file.parent, others)):
+        refused("macOS: no key is stored in such a folder", lambda: keys.save(project, address), file.parent)
+    with on_macos(listed_at(file.parent.parent, [(ALLOW, OTHER, WRITE)])):
+        refused("macOS: nor where others could put another folder in its place", lambda: keys.save(project, address),
+                file.parent.parent)
+    with on_macos(listed_at(file.parent.parent, others)):
+        check("macOS: ... to read ~/.codecalc is allowed, as its mode allows it", keys.load(project) == address)
+    given.write_text(address.url().reveal(), encoding="utf-8")
+    with on_macos(listed_at(given, others)):
+        refused("macOS: a key is not taken from a file that others can read", lambda: keys.from_file(given), given)
+
+    # A folder gives its list to every new file in it.
+    sizes = []
+
+    def inherited(fd: int):
+        about = os.fstat(fd)
+        if not stat.S_ISREG(about.st_mode) or about.st_ino == file.stat().st_ino:
+            return None
+        sizes.append(about.st_size)
+        return others
+
+    with on_macos(inherited):
+        refused("macOS: an invitation does not take over the list of its folder",
+                lambda: keys.hand_over(guest, invitation), invitation.parent)
+        refused("macOS: ... nor does a key", lambda: keys.save(project, address), file.parent)
+    check("macOS: ... which is found out before the key is written", sizes == [0, 0], sizes)
+    check("macOS: ... and no file is left", list(invitation.parent.iterdir()) == []
+          and [p.name for p in file.parent.iterdir()] == [file.name])
+
+    if sys.platform == "darwin":
+        def chmod(*args: object) -> None:
+            subprocess.run(["/bin/chmod", *map(str, args)], check=True, capture_output=True, timeout=60)
+
+        def way_out(exc: BaseException | None) -> None:
+            """What the message says to type."""
+            chmod(*shlex.split(str(exc).rpartition("chmod ")[2]))
+
+        me = getpass.getuser()
+        for path, uses in {file: "a key file", file.parent: "the folder of the keys"}.items():
+            chmod("+a", "everyone deny delete", path)
+            chmod("+a", f"user:{me} allow read", path)
+            check(f"real macOS: a list that opens nothing is no matter ({uses})", keys.load(project) == address)
+            chmod("+a", "everyone allow read", path)
+            check("  ... the mode does not show the next one", path.stat().st_mode & 0o077 == 0)
+            exc = raised(lambda: keys.load(project))
+            refused(f"real macOS: everybody may read {uses}: refused", lambda: keys.load(project), path)
+            way_out(exc)
+            check("  ... and what the message says helps", raised(lambda: keys.load(project)) is None)
+        chmod("+a", "group:staff allow add_subdirectory,delete_child", base)
+        refused("real macOS: a group may change ~/.codecalc: refused", lambda: keys.load(project), base)
+        chmod("-N", base)
+        chmod("+a", "everyone allow read", base)
+        check("  ... it may read there", keys.load(project) == address)
+        chmod("-N", base)
+        chmod("+a", "everyone allow read,file_inherit", invitation.parent)
+        (invitation.parent / "plain").touch(0o600)
+        plain = raised(lambda: keys.from_file(invitation.parent / "plain"))
+        check("real macOS: a new file does take over its folder's list", isinstance(plain, keys.KeyFileUnsafe), plain)
+        (invitation.parent / "plain").unlink()
+        refused("real macOS: ... an invitation is not written there", lambda: keys.hand_over(guest, invitation),
+                invitation.parent)
+        check("  ... and leaves nothing", list(invitation.parent.iterdir()) == [])
+        way_out(raised(lambda: keys.hand_over(guest, invitation)))
+        keys.hand_over(guest, invitation)
+        check("  ... until the list is gone", keys.from_file(invitation) == address)
     keys.forget(project)
 
 # ---- the full key, for one command ------------------------------------------

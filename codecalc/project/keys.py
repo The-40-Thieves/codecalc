@@ -35,6 +35,7 @@ import hmac
 import os
 import re
 import secrets
+import shlex
 import signal
 import stat
 import sys
@@ -49,7 +50,7 @@ from uuid import UUID, uuid4
 
 from codecalc import errors as codes
 
-from . import _windows
+from . import _macos, _windows
 from .database import Address, Database, Row, Tx, migrate, to_json
 from .errors import (
     AddressInvalid,
@@ -193,11 +194,15 @@ def _folder() -> Path:
     with _opened(base) as fd:
         about = os.fstat(fd)
         _check(base, about, stat.S_ISDIR, 0)
+        _check_list(base, fd, change=True)
         if about.st_mode & 0o022:
             os.fchmod(fd, stat.S_IMODE(about.st_mode) & ~0o022)
         with contextlib.suppress(FileExistsError):
             os.mkdir(folder.name, 0o700, dir_fd=fd)
         _check(folder, os.stat(folder.name, dir_fd=fd, follow_symlinks=False), stat.S_ISDIR, 0o077)
+        if sys.platform == "darwin":
+            with _opened(folder) as keys_fd:
+                _check_list(folder, keys_fd)
         # From here on nobody else can change what the name leads to.
         if not os.path.samestat(about, base.lstat()):
             raise KeyFileUnsafe(f"{base} was replaced while it was looked at")
@@ -229,6 +234,25 @@ def _check(path: Path, about: os.stat_result, kind: Callable[[int], bool], forbi
     raise KeyFileUnsafe(f"{path} {problem}")
 
 
+def _check_list(path: Path, fd: int, *, change: bool = False, new: bool = False) -> None:
+    """macOS: `path`, open as `fd`, has no access list that lets others use it, or
+    with `change`, change it. A `new` file can only have one from its folder."""
+    if sys.platform != "darwin":
+        return
+    try:
+        if not _macos.lets_others(fd, change=change):
+            return
+    except OSError as exc:
+        raise KeyFileUnsafe(f"{path} does not say whether an access list opens it to other users "
+                            f"({type(exc).__name__})") from None
+    if new:
+        path = path.parent
+        problem = "passes an access list on to new files that opens them to other users. Use another folder, or take"
+    else:
+        problem = "has an access list that opens it to other users. Take"
+    raise KeyFileUnsafe(f"{path} {problem} the whole list away with: chmod -N {shlex.quote(str(path))}")
+
+
 def _check_windows(path: Path, what: int | Path, kind: Callable[[int], bool], *, strict: bool) -> None:
     """`what` is the open file at `path`, or `path` itself."""
     try:
@@ -251,6 +275,9 @@ def _write_new(path: Path, secret: Secret, end: str = "") -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             if windows:     # before anything is in it
                 _check_windows(path, fd, stat.S_ISREG, strict=True)
+            # Not taken off here: whom it lets in may have opened the empty file, and
+            # would read the key through that.
+            _check_list(path, fd, new=True)
             f.write(secret.reveal() + end)
             f.flush()
             os.fsync(f.fileno())
@@ -282,6 +309,7 @@ def _read_private(path: Path, *, ours: bool = True) -> Secret:
             _check_windows(path, fd, stat.S_ISREG, strict=ours)
         else:
             _check(path, os.fstat(fd), stat.S_ISREG, 0o077)
+            _check_list(path, fd)
         found = _decoded(f.read(_MAX_KEY_BYTES + 1))
     if found is None:
         raise AddressInvalid(f"{path} does not hold an address")
