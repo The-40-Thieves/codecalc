@@ -63,7 +63,8 @@ def compare_execution(snippets: dict[str, str], stdin: str = "", timeout: int = 
     `outputs_differ` compares the stdout of the languages that ran (see
     `_outputs_differ`). When it is true `fastest` is null: a program that
     computed something else is not a faster way to the answer, and which one
-    is right is not known here. Every row keeps its `duration_ms`.
+    is right is not known here. The same when it is null, as nothing shows that
+    they agree. Every row keeps its `duration_ms`.
 
     No per-run dependency installs happen here (see the `compare_execution`
     MCP tool's own docstring for why) — but a python3 snippet carrying a PEP
@@ -155,9 +156,11 @@ def compare_execution(snippets: dict[str, str], stdin: str = "", timeout: int = 
     # beside node printing 0 gave `fastest: node`.
     differ = _outputs_differ(list(ran.values()))
     fastest_note = None if ok_runs else "no language ran successfully"
-    if differ and ok_runs:
+    if differ is not False and ok_runs:
         fastest = None
-        fastest_note = (f"stdout differs between the languages that ran ({', '.join(ran)}), "
+        why = ("stdout differs" if differ else
+               "stdout was cut at the output cap, so it cannot be shown to agree")
+        fastest_note = (f"{why} between the languages that ran ({', '.join(ran)}), "
                         "so none is called fastest; each row's duration_ms still stands")
 
     # VANISHED OUTPUT (/ #42).

@@ -1847,7 +1847,7 @@ def build_schema(dialect: str | None = None, schema_id: str | None = None) -> di
                     },
                     "fastest": {
                         "type": ["string", "null"],
-                        "description": "The language with the lowest duration_ms among rows that both succeeded and reported one; null when none did, and null when `outputs_differ` is true.",
+                        "description": "The language with the lowest duration_ms among rows that both succeeded and reported one; null when none did, and null unless `outputs_differ` is false.",
                     },
                     "fastest_note": {
                         "type": ["string", "null"],

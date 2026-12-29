@@ -11,7 +11,7 @@ whether the languages printed the same thing:
   output was cut and what was kept shows no difference.
 * **`output_truncated` (integer)** counts the rows with output over the cap, and
   each row has **`output_truncated` (boolean)**.
-* **`fastest` is now null when `outputs_differ` is true**, and `fastest_note`
+* **`fastest` is now null unless `outputs_differ` is false**, and `fastest_note`
   says why. An earlier version named the quickest run whatever it printed. Each
   row keeps `duration_ms`.
 

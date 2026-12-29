@@ -381,7 +381,8 @@ check("cut outputs are reported on the result and on each row",
       and [x.get("output_truncated") for x in r["results"]] == [True, True], f"-> {r}")
 check("...and agreement on what was kept is not called agreement",
       "outputs_differ" in r and r["outputs_differ"] is None, f"-> {r.get('outputs_differ')}")
-check("...and fastest, which nothing contradicts, is still named", r["fastest"] == "node")
+check("...so no language is called fastest", r["fastest"] is None and "cut" in (r["fastest_note"] or ""),
+      f"-> {r['fastest']} {r['fastest_note']}")
 
 r = compare(python3=cut_result("aaaa"), node=cut_result("bbbb", 20))
 check("a difference inside what was kept is still a difference",

@@ -2347,7 +2347,7 @@ def compare_execution(snippets: Annotated[dict[str, str], Field(description="Lan
     """Run the same code in multiple languages side by side.
 
     Returns per-language stdout/stderr/exit/duration plus which was fastest
-    (none when their stdout differs).
+    (none unless their stdout agrees).
     Example: {"python3": "print(6*7)", "node": "console.log(6*7)"}
 
     This tool fans out across every language with no per-language install
