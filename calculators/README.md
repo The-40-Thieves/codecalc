@@ -126,6 +126,8 @@ Sizes are limited too:
 - A request is at most 16 MiB. `call` and `call_json` refuse a longer one before
   reading it, and in the browser build `request` returns 0.
 - One request uses at most 384 MiB of memory on top of its own text, the answer
-  included. A list takes far less, about 25 MiB, because numbers past the limit
-  are counted and not stored. `tests/memory.rs` measures both. Give a server
-  that answers several requests at once that much for each.
+  included. Only an answer that quotes a very long text back comes near that. A
+  list takes far less, about 25 MiB, because numbers past the limit are counted
+  and not stored, unless one number in it is itself megabytes long.
+  `tests/memory.rs` measures all of these. Give a server that answers several
+  requests at once that much for each.

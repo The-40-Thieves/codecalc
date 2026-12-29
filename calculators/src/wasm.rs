@@ -35,6 +35,8 @@ pub extern "C" fn request(len: usize) -> *mut u8 {
 /// Runs the request and returns the length of the answer in bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn call() -> usize {
+    // The last answer goes first, so that it is not held beside the next one.
+    *hold(&RESPONSE) = Vec::new();
     let bytes = std::mem::take(&mut *hold(&REQUEST));
     let answer = crate::call_json(&String::from_utf8_lossy(&bytes)).to_json();
     let mut buffer = hold(&RESPONSE);

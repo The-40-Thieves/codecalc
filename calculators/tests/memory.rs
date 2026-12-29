@@ -36,10 +36,10 @@ static ALLOCATOR: Counting = Counting;
 const MIB: usize = 1024 * 1024;
 const REQUEST: usize = 16 * MIB;
 /// The most any request may use on top of its own text, the answer included.
-/// README.md states it. What comes near it is an answer that quotes a name of
+/// README.md states it. What comes near it is an answer that quotes a text of
 /// 16 MiB back.
 const LIMIT: usize = 384 * MIB;
-/// The most for reading a list or many names, whatever is in them.
+/// The most for a request made of many short items: a list or a lot of names.
 const LIST_LIMIT: usize = 32 * MIB;
 
 /// `head`, then `item` as often as fits a request of the largest size, then
@@ -108,11 +108,40 @@ fn the_largest_request_stays_under_the_memory_limit() {
     ];
     let texts = [
         (
+            "one long number",
+            filled(r#"{"tool":"calc_stats","args":{"nums":[1,1"#, "9", "]}}"),
+        ),
+        // An escape makes the parser copy the name.
+        (
+            "one long name beside the tool",
+            filled(
+                r#"{"tool":"data_sizes","args":{"n":1},"a\n"#,
+                "a",
+                r#"":1}"#,
+            ),
+        ),
+        (
+            "one long argument name with an escape",
+            filled(
+                r#"{"tool":"data_sizes","args":{"n":1,"a\n"#,
+                "a",
+                r#"":1}}"#,
+            ),
+        ),
+        (
             "one long argument name",
             filled(r#"{"tool":"calc_stats","args":{""#, quoted, "\":1}}"),
         ),
         ("one long tool name", filled(r#"{"tool":""#, quoted, "\"}")),
         ("mode", text("bits", "mode", quoted)),
+        (
+            "operation",
+            filled(
+                r#"{"tool":"bits","args":{"mode":"op","a":1,"b":1,"op":""#,
+                quoted,
+                "\"}}",
+            ),
+        ),
         (
             "operator",
             filled(
