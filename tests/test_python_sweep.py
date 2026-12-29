@@ -34,7 +34,7 @@ import tempfile
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from codecalc import executor, registry, sessions
+from codecalc import errors, executor, registry, sessions
 
 FAILS: list[str] = []
 SKIPS: list[str] = []
@@ -206,6 +206,39 @@ for lang in WORKER_LANGS:
               r.get("output_truncated") is True and r.get("verdict") == "OLE",
               f"-> truncated={r.get('output_truncated')} verdict={r.get('verdict')}")
     finally:
+        sessions.stop(s)
+
+# ═══ 3b. a timeout ends a stateful session, and the message says so ════════
+# It said only "python3 worker timed out", with the advice to raise `timeout`.
+# That the variables were lost came out on the next call (THE-2136).
+# The Node timeout is staged: its worker has the same deadline and sometimes
+# answers first, and then the session does live on.
+for lang in WORKER_LANGS:
+    s = sessions.start(lang)["session_id"]
+    _real_readline = sessions._readline_timeout
+    try:
+        sessions.execute(s, SET_STATE[lang])
+        sessions.write_file(s, "kept.txt", "still here")
+        if lang == "python3":
+            r = sessions.execute(s, "while True: pass", timeout=2)
+        else:
+            sessions._readline_timeout = lambda stream, timeout: None
+            r = sessions.execute(s, "1", timeout=2)
+            sessions._readline_timeout = _real_readline
+        _said = r.get("error") or ""
+        check(f"{lang}: a timeout says that the session and its variables are gone",
+              r.get("verdict") == "TLE" and "timed out after 2s" in _said
+              and "session has ended" in _said and "variables" in _said, f"-> {r}")
+        check(f"{lang}: ...and is still classified as a timeout",
+              errors.ensure_code(dict(r)).get("code") == errors.TIMEOUT, f"-> {_said!r}")
+        r = sessions.execute(s, USE_STATE[lang])
+        check(f"{lang}: ...which is true: the next call has no worker",
+              r.get("ok") is False and "worker died" in (r.get("error") or ""), f"-> {r}")
+        _kept = sessions._session_dir(s) / "kept.txt"
+        check(f"{lang}: ...and so is the rest: the file is still there",
+              _kept.is_file() and _kept.read_text(encoding="utf-8") == "still here", f"-> {_kept}")
+    finally:
+        sessions._readline_timeout = _real_readline
         sessions.stop(s)
 
 # ═══ 4. documented per-call ceilings must not be silently dropped ══════════

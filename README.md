@@ -1382,7 +1382,7 @@ does and does not buy you:
 | `max_memory_mb` / `max_cpu` / `no_net` | applied | **reported in `unenforced`** |
 | `RLIMIT_AS` / `NPROC` / `FSIZE` / `NOFILE` | per call | applied once, at worker start |
 | Output cap + `OLE` | yes | yes |
-| Per-call wall clock | yes | yes — a worker that blows it is killed |
+| Per-call wall clock | yes | yes — a worker that blows it is killed; the session ends and its variables are gone |
 
 A worker cannot take a per-call rlimit after the fact, and `--no-net` is decided
 at exec time. Rather than accept those arguments and drop them, the result lists
