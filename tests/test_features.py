@@ -740,7 +740,9 @@ for _what, _pairs, _class in (
          [(1, 100.0), (2, 110.0), (4, 1450.0), (8, 18000.0), (12, 18100.0)], "inconclusive"),
         ("a plateau between two jumps",
          [(1, 100.0), (2, 110.0), (4, 1450.0), (5, 1460.0), (7, 1470.0), (14, 18000.0)],
-         "O(n^3)"),  # the curve fit's answer; what matters is that it is no exponential
+         "inconclusive (insufficient resolution"),
+        ("a size too large for a float", [(1, 100.0), (2, 110.0), (4, 1450.0), (10**400, 18000.0)],
+         "inconclusive"),
         ("a plateau after three jumps",
          [(1, 100.0), (2, 110.0), (4, 1450.0), (8, 18000.0), (16, 220000.0), (24, 221000.0)],
          "inconclusive"),

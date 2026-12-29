@@ -495,21 +495,19 @@ def _best_plausible(fit: dict) -> dict | None:
     return next(iter(_plausible_scores(fit)), fit.get("best_score"))
 
 
-#: Two sizes closer than this say too little about growth to judge a stretch by.
-MIN_STRETCH = 1.25
-
-
 def _least_growth(in_order: list[tuple[int, float]], start: int) -> float:
     """The slowest growth per doubling over any stretch from size `start` on.
 
     A stretch need not be an exact doubling: 8 to 12 at the same time is growth
     of 1.0 and rules an exponential out as surely as 8 to 16 would. A real
-    exponential only gets steeper, so it passes wherever its doublings do.
+    exponential only gets steeper, so it passes wherever its doublings do. Sizes
+    less than a quarter apart say too little to judge a stretch by. Integers
+    throughout: a size may be too large for a float.
     """
     later = [(n, t) for n, t in in_order if n >= start]
-    return min(((tb / ta) ** (1 / math.log2(nb / na))
+    return min(((tb / ta) ** (1 / (math.log2(nb) - math.log2(na)))
                 for i, (na, ta) in enumerate(later) for nb, tb in later[i + 1:]
-                if nb >= MIN_STRETCH * na and ta > 0), default=math.inf)
+                if 4 * nb >= 5 * na and ta > 0), default=math.inf)
 
 
 def _ratios_describe_data(label: str, ratios: list[float], fit: dict,
@@ -582,17 +580,19 @@ def _decide_estimate(ratios: list[float], fit: dict, raw_ratios: list[float],
     pair on, and from the end of the last pair on. An exponential has to keep
     growing at sizes that are nobody's double, too.
     """
+    refused = None
     if (len(ratios) >= MIN_STRONG_EXPONENTIAL_RATIOS
             and len(raw_ratios) == len(ratios)
             and all(r >= STRONG_EXPONENTIAL_RATIO for r in ratios)
-            and all(r >= STRONG_EXPONENTIAL_RATIO for r in raw_ratios)
-            and growth[0] >= STRONG_EXPONENTIAL_RATIO):
-        return "O(c^n) (exponential or worse)", "ratio-median"
+            and all(r >= STRONG_EXPONENTIAL_RATIO for r in raw_ratios)):
+        label = "O(c^n) (exponential or worse)"
+        if growth[0] >= STRONG_EXPONENTIAL_RATIO:
+            return label, "ratio-median"
+        refused = label  # steps, so a loose curve fit is no answer either
 
-    refused = None
     if resolved is None:
         resolved = [True] * len(ratios)
-    if len(ratios) >= MIN_ROBUST_RATIOS:
+    if refused is None and len(ratios) >= MIN_ROBUST_RATIOS:
         label = _classify_by_ratio(ratios)
         goes_on = label in _CLASSES or _classify_by_ratio([growth[1]]) == label
         if goes_on and _ratios_describe_data(label, ratios, fit, raw_ratios, resolved):
