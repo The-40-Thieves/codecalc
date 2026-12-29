@@ -303,7 +303,8 @@ def add_job(tx: Tx, unit_id: UUID, language: str) -> UUID:
     return tx.value("select id from codecalc.jobs where unit_id = %s and language = %s", unit_id, language)
 
 
-#: Which rows of each table are a project's. %s is the project.
+#: Which rows of each table are a project's. %s is the project. Every table is here
+#: but schema_migrations and case_set_key, which are the whole database's.
 _ROWS = {
     "projects": "id = %s",
     "members": "project_id = %s",
@@ -311,6 +312,8 @@ _ROWS = {
     "unit_dependencies": "unit_id in (select id from codecalc.units where project_id = %s)",
     "cases": "unit_id in (select id from codecalc.units where project_id = %s)",
     "hidden_cases": "unit_id in (select id from codecalc.units where project_id = %s)",
+    "shown_inputs": "unit_id in (select id from codecalc.units where project_id = %s)",
+    "held_inputs": "unit_id in (select id from codecalc.units where project_id = %s)",
     "jobs": "project_id = %s",
     "attempts": "job_id in (select id from codecalc.jobs where project_id = %s)",
     "runs": "attempt_id in (select a.id from codecalc.attempts a join codecalc.jobs j on j.id = a.job_id "

@@ -149,6 +149,12 @@ def units(label: str, url: str) -> None:
         size, other = record.size(tx, w.project), record.size(tx, second)
         check(f"{label}: size() counts this project's rows only", size.tables["cases"] > 100 and size.tables["runs"] == 0
               and other.tables["cases"] == 0 and other.tables["projects"] > 0, f"-> {size}")
+        tables = {row["relname"] for row in tx.rows(
+            "select relname from pg_class where relnamespace = 'codecalc'::regnamespace and relkind in ('r', 'p')")}
+        # These two belong to the whole database, whatever projects it holds.
+        check(f"{label}: ...of every table there is", tables - size.tables.keys() == {"schema_migrations", "case_set_key"}
+              and size.tables.keys() <= tables and size.tables.get("shown_inputs", 0) > 0 and size.tables.get("held_inputs", 0) > 0
+              and other.tables.get("shown_inputs") == 0, tables ^ size.tables.keys())
         check(f"{label}: ...the whole database, and the limit of an anonymous one", size.database_bytes > 5_000_000
               and size.limit_bytes is None and other.limit_bytes == 100_000_000)
 
