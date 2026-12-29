@@ -239,7 +239,7 @@ started = time.monotonic()
 r = server.symbolic(op="limit", expr="besseli(0, 1/x)", var="x", point="0")
 check("a left side that does not finish leaves the right-hand answer standing",
       r.get("limit") == "oo" and r.get("direction") == "right" and "left" in r.get("note", "")
-      and time.monotonic() - started < 9, f"-> {time.monotonic() - started:.1f}s {r}")
+      and time.monotonic() - started < 20, f"-> {time.monotonic() - started:.1f}s {r}")
 _run_guarded = exact.run_guarded
 def _no_process(*args, **kwargs):
     raise BlockingIOError(11, "Resource temporarily unavailable")

@@ -95,7 +95,7 @@ def _evaluate_expression(expression: str, **variables) -> dict:
     if _err:
         _category, _message = _err
         return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
-    note, refusal = read_names([expression])
+    note, refusal = read_names([expression], bound=variables)
     if refusal:
         return errors.error_result(errors.VALIDATION, refusal)
 

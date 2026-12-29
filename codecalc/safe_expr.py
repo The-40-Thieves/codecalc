@@ -3553,7 +3553,8 @@ _VARIABLE_AFTER = {
         "discriminant", "minimum", "maximum", "stationary_points", "singularities",
         "periodicity", "is_increasing", "is_decreasing", "is_monotonic", "idiff",
         "laplace_transform", "inverse_laplace_transform", "fourier_transform",
-        "inverse_fourier_transform", "mellin_transform", "fourier_series"), 1),
+        "inverse_fourier_transform", "mellin_transform", "fourier_series",
+        "nonlinsolve", "linsolve"), 1),
     **dict.fromkeys(("resultant", "div", "quo", "rem", "pdiv", "pquo", "prem"), 2),
 }
 
@@ -3602,7 +3603,8 @@ def names_alone(parts: list[str], variables: list[str] | tuple = ()) -> frozense
     alone = set(variables)
     for part in parts:
         try:
-            alone.update(name for name, after in _names_in(part) if after != "(")
+            alone.update(name for name, after in _names_in(part)
+                         if after != "(" and not _LETTER_DIGIT_LETTER.fullmatch(name))
         except (tokenize.TokenError, SyntaxError, UnicodeError, SystemError):
             continue
     return frozenset(alone)
@@ -3688,6 +3690,15 @@ def _spelled_from(name: str, pieces: set) -> list[str] | None:
     return ways[-1]
 
 
+#: Of these, the ones that go on with something else after ONE variable: the
+#: point of `limit(f, x, rate)`, the domain of `solveset`, the start of `nsolve`.
+_ONE_VARIABLE = frozenset((
+    "limit", "Limit", "residue", "series", "fps", "solveset", "nsolve", "minimum", "maximum",
+    "stationary_points", "singularities", "periodicity", "is_increasing", "is_decreasing",
+    "is_monotonic", "laplace_transform", "inverse_laplace_transform", "fourier_transform",
+    "inverse_fourier_transform", "mellin_transform", "fourier_series"))
+
+
 def _lost_variable(var: str, names: list[str]) -> str | None:
     """Reason not to use `var` as the variable of an expression with these
     names: it is not among them, but one of them contains it."""
@@ -3706,7 +3717,7 @@ def _calculus_violation(tokens: list[_Token], i: int, namespace: dict) -> str | 
     arguments: list[list[_Token]] = [[]]
     depth = 0
     for tok in tokens[i + 2:end]:
-        depth += (tok.text == "(") - (tok.text == ")")
+        depth += (tok.text in ("(", "[")) - (tok.text in (")", "]"))
         if tok.text == "," and depth == 0:
             arguments.append([])
         else:
@@ -3715,10 +3726,12 @@ def _calculus_violation(tokens: list[_Token], i: int, namespace: dict) -> str | 
     names = [t.text for arg in arguments[:first] for t in arg
              if t.kind == tokenize.NAME and not _is_word(t.text)
              and not _is_sympy_name(t.text, namespace)]
-    for arg in arguments[first:]:
-        if len(arg) > 1 and arg[0].text == "(":
+    last = first + 1 if tokens[i].text in _ONE_VARIABLE else None
+    for arg in arguments[first:last]:
+        if len(arg) > 1 and arg[0].text in ("(", "["):
             # (x, 0, 1) is one variable and its bounds; solve's (x, y) is two.
-            several = tokens[i].text in ("solve", "solveset", "nsolve")
+            several = tokens[i].text in ("solve", "solveset", "nsolve",
+                                         "nonlinsolve", "linsolve")
             asked = arg[1:-1] if several else arg[1:2]
         else:
             asked = arg if len(arg) == 1 else []
@@ -3800,7 +3813,8 @@ def _make_explicit(expression: str, local_dict: dict | None,
             # name, and as a symbol it would hide the power the caller wrote.
             return expression, _unsupported_character(name)
         after_number = i and tokens[i - 1].kind == tokenize.NUMBER and tokens[i - 1].end == tok.start
-        if name not in namespace and (_LETTER_DIGIT_LETTER.fullmatch(name) or (
+        if name not in namespace and ((_LETTER_DIGIT_LETTER.fullmatch(name)
+                                       and name not in alone) or (
                 after_number and _LETTERS_DIGITS_LETTERS.fullmatch(name))):
             return expression, (
                 f"'{name}' could be a name or a product: write "
@@ -3883,11 +3897,13 @@ def _make_explicit(expression: str, local_dict: dict | None,
     return expression, None
 
 
-def read_names(parts: list[str], variables: list[str] | tuple = ()) -> tuple[str | None, str | None]:
+def read_names(parts: list[str], variables: list[str] | tuple = (),
+               bound: dict | None = None) -> tuple[str | None, str | None]:
     """How the names in one request were read: `(note, refusal)`.
 
     `parts` are all the expressions of ONE request, each already accepted by
-    `safe_parse`; `variables` are the names it asks to solve for. Looks across
+    `safe_parse`; `variables` are the names it asks to solve for, and `bound`
+    has the names the caller gave a value, which need no reading. Looks across
     all of them, which `safe_parse` cannot: `xy` alone is a fair name, but
     `xy` compared with `x*y` is a product that lost its `*`.
     """
@@ -3911,7 +3927,7 @@ def read_names(parts: list[str], variables: list[str] | tuple = ()) -> tuple[str
                 continue
             if after != "(" and not callable(namespace.get(name)):
                 alone.add(name)
-            if not _is_sympy_name(name, namespace) and name not in unknown:
+            if not _is_sympy_name(name, namespace) and name not in unknown and name not in (bound or {}):
                 unknown.append(name)
             if after == "(" and not _is_sympy_name(name, namespace) and name not in products:
                 products.append(name)
@@ -3962,7 +3978,9 @@ def _rename_functions(tokens: list, local_dict: dict, global_dict: dict) -> list
         elif (kind, text) == (tokenize.OP, ")") and open_parens:
             closing = open_parens.pop()
             if closing:
-                result += [(tokenize.OP, ","), (tokenize.NUMBER, closing)]
+                last = next((t for t in reversed(result) if t[0] not in breaks), None)
+                comma = [] if last == (tokenize.OP, ",") else [(tokenize.OP, ",")]
+                result += [*comma, (tokenize.NUMBER, closing)]
         result.append((kind, text))
     return result
 
