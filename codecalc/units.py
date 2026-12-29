@@ -129,11 +129,24 @@ _UNITS: dict[str, tuple[str, bool]] = {
     "Tbit": ("terabit", False), "Tb": ("terabit", False),
     "Kib": ("kibibit", False), "Mib": ("mebibit", False),
     "Gib": ("gibibit", False),
+    # the words a refusal gives for the symbols above
+    "kilobyte": ("kilobyte", False), "kilobytes": ("kilobyte", False),
+    "megabyte": ("megabyte", False), "megabytes": ("megabyte", False),
+    "gigabyte": ("gigabyte", False), "gigabytes": ("gigabyte", False),
+    "terabyte": ("terabyte", False), "terabytes": ("terabyte", False),
+    "kibibyte": ("kibibyte", False), "mebibyte": ("mebibyte", False),
+    "gibibyte": ("gibibyte", False),
+    "kilobit": ("kilobit", False), "megabit": ("megabit", False),
+    "gigabit": ("gigabit", False), "terabit": ("terabit", False),
+    "kibibit": ("kibibit", False), "mebibit": ("mebibit", False),
+    "gibibit": ("gibibit", False),
     # frequency
     "Hz": ("hertz", False), "hertz": ("hertz", False),
     "mHz": ("millihertz", False), "millihertz": ("millihertz", False),
     "kHz": ("kilohertz", False), "MHz": ("megahertz", False),
     "GHz": ("gigahertz", False),
+    "kilohertz": ("kilohertz", False), "megahertz": ("megahertz", False),
+    "gigahertz": ("gigahertz", False),
 }
 
 #: Spellings that are no alias here but do mean something, so folding their case
@@ -142,6 +155,7 @@ _UNITS: dict[str, tuple[str, bool]] = {
 _OTHER_MEANINGS: dict[str, tuple[str, tuple[str, ...]]] = {
     "b": ("b is the symbol for a bit, B for a byte", ("bit", "B")),
     "C": ("C could be Celsius, the speed of light or the coulomb", ("°C", "c")),
+    "M": ("M is molar, or the prefix mega", ("m",)),
     "G": ("G is the gauss or the prefix giga", ("g",)),
     "kG": ("kG is the kilogauss", ("kg",)),
     "mG": ("mG is the milligauss", ("mg",)),

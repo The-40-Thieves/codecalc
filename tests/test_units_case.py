@@ -11,9 +11,12 @@ units.py or sympy, so a wrong factor there fails here.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import pathlib
+import re
 import sys
+from types import SimpleNamespace
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -103,7 +106,13 @@ FACTORS = {
     },
     "B": {
         "B": 1, "byte": 1, "bytes": 1, "kB": 1e3, "KB": 1e3, "MB": 1e6,
-        "GB": 1e9, "TB": 1e12, "KiB": 2 ** 10, "MiB": 2 ** 20, "GiB": 2 ** 30,
+        "GB": 1e9, "TB": 1e12,
+        "kilobyte": 1e3, "kilobytes": 1e3, "megabyte": 1e6, "megabytes": 1e6,
+        "gigabyte": 1e9, "gigabytes": 1e9, "terabyte": 1e12, "terabytes": 1e12,
+        "kibibyte": 2 ** 10, "mebibyte": 2 ** 20, "gibibyte": 2 ** 30,
+        "kilobit": 1e3 / 8, "megabit": 1e6 / 8, "gigabit": 1e9 / 8, "terabit": 1e12 / 8,
+        "kibibit": 2 ** 10 / 8, "mebibit": 2 ** 20 / 8, "gibibit": 2 ** 30 / 8,
+        "KiB": 2 ** 10, "MiB": 2 ** 20, "GiB": 2 ** 30,
         "bit": 1 / 8, "bits": 1 / 8, "kbit": 1e3 / 8, "Kb": 1e3 / 8,
         "Mbit": 1e6 / 8, "Mb": 1e6 / 8, "Gbit": 1e9 / 8, "Gb": 1e9 / 8,
         "Tbit": 1e12 / 8, "Tb": 1e12 / 8,
@@ -111,7 +120,7 @@ FACTORS = {
     },
     "Hz": {
         "Hz": 1, "hertz": 1, "mHz": 1e-3, "millihertz": 1e-3, "kHz": 1e3,
-        "MHz": 1e6, "GHz": 1e9,
+        "MHz": 1e6, "GHz": 1e9, "kilohertz": 1e3, "megahertz": 1e6, "gigahertz": 1e9,
     },
 }
 TEMPERATURES = {"K", "kelvin", "celsius", "degC", "°C", "f", "F", "fahrenheit", "degF", "°F"}
@@ -154,8 +163,11 @@ for spelling, unit in [
     ("GHZ", "GHz"), ("KW", "kW"), ("kw", "kW"), ("kwh", "kWh"), ("KWH", "kWh"),
     ("kj", "kJ"), ("kpa", "kPa"), ("pa", "Pa"), ("n", "N"), ("j", "J"),
     ("w", "W"), ("k", "K"), ("wh", "Wh"), ("ev", "eV"), ("degc", "degC"),
-    ("°c", "°C"), ("M", "m"), ("Min", "min"), ("Bar", "bar"), ("LB", "lb"),
+    ("°c", "°C"), ("Min", "min"), ("Bar", "bar"), ("LB", "lb"),
     ("FT", "ft"), ("MILLIMETER", "millimeter"), ("Megawatt", "megawatt"),
+    ("KiloByte", "kilobyte"), ("MEGABYTES", "megabytes"), ("Gigabit", "gigabit"),
+    # left as they are: nobody writes these for the other symbol in a conversion
+    ("cM", "cm"), ("uG", "ug"), ("pA", "Pa"), ("fT", "ft"), ("Ha", "ha"), ("Gal", "gal"),
 ]:
     loose = server.convert_units(1, spelling, unit)
     check(f"{spelling!r} reads as {unit}", loose.get("ok") is True and loose.get("value") == 1.0,
@@ -173,7 +185,7 @@ for spelling, names in [
     ("C", ["°C", "c"]), ("Cal", ["cal", "kcal"]), ("CAL", ["cal", "kcal"]),
     ("Nm", ["nm"]), ("NM", ["nm"]), ("nM", ["nm"]), ("mM", ["mm"]),
     ("uM", ["um"]), ("mS", ["ms"]), ("G", ["g"]), ("kG", ["kg"]),
-    ("mG", ["mg"]), ("S", ["s"]), ("H", ["h"]),
+    ("mG", ["mg"]), ("S", ["s"]), ("H", ["h"]), ("M", ["m"]),
 ]:
     for side, args in (("from", (spelling, "m")), ("to", ("m", spelling))):
         r = server.convert_units(1, *args)
@@ -182,6 +194,25 @@ for spelling, names in [
               r.get("ok") is False and r.get("code") == "validation"
               and f"'{spelling}'" in error and all(f"'{n}'" in error for n in names),
               f"-> {r}")
+
+# Every name a refusal gives in brackets is itself a unit.
+for spelling in ("kb", "mb", "gb", "tb", "kib", "mib", "gib", "mw", "mpa", "mhz", "Mm"):
+    error = server.convert_units(1, spelling, "m").get("error", "")
+    words = re.findall(r"\((\w+)\)", error)
+    check(f"the words offered for {spelling!r} are units",
+          bool(words) and all(w in listed for w in words), f"-> {words} {error}")
+
+# ── completing a unit name ignores case; other arguments do not ─────────────
+def complete(name, value):
+    arg = SimpleNamespace(name=name, value=value)
+    return asyncio.run(server._complete_argument(None, arg, None)).values
+
+
+for typed, offered in [("gb", {"GB", "Gb", "Gbit"}), ("mw", {"mW", "MW"}),
+                       ("hz", {"Hz"}), ("degc", {"degC"}), ("MEGAW", {"megawatt"})]:
+    got = complete("unit", typed)
+    check(f"unit completion of {typed!r}", offered <= set(got), f"-> {got}")
+check("language completion still reads case", complete("language", "PY") == [])
 
 r = server.convert_units(1, "furlong", "m")
 check("an unknown unit is still unknown",

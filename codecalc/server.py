@@ -585,7 +585,8 @@ _COMPLETION_LIMIT = 100
 async def _complete_argument(ref, argument, context):
     """Prefix-complete `language`/`unit`/`provider`/`session_id`/`run_id`.
 
-    Case-sensitive, prefix-only (no fuzzy/substring matching — the SDK's own
+    Prefix-only, and case-sensitive except for unit names, where the point of
+    completing `gb` is to be offered `GB` and `Gb` (no fuzzy/substring matching — the SDK's own
     `Completion.values` contract is a ranked list of exact continuations, not
     a search result). `total` is the FULL match count before the 100-item
     cap; `has_more` is only true when the cap actually dropped something, so
@@ -605,7 +606,11 @@ async def _complete_argument(ref, argument, context):
         # that only asked for completions. Same empty shape the SDK itself
         # returns when a completion handler answers `None`.
         return Completion(values=[], total=None, has_more=None)
-    matches = [v for v in candidates if v.startswith(prefix)]
+    if argument.name == "unit":
+        low = prefix.lower()
+        matches = [v for v in candidates if v.lower().startswith(low)]
+    else:
+        matches = [v for v in candidates if v.startswith(prefix)]
     values = matches[:_COMPLETION_LIMIT]
     return Completion(values=values, total=len(matches), has_more=len(matches) > len(values))
 
