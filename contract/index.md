@@ -1,8 +1,8 @@
 ---
 title: "The codecalc result contract"
 ---
-**Current version: `1.24.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/948d50976c951d765652a1f5ef16e2860b63f3df/docs/contract/result-v1.schema.json) ·
-Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/948d50976c951d765652a1f5ef16e2860b63f3df/codecalc/contract.py)
+**Current version: `1.24.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/5f730de872a5623d10dab0165dfc9d7c1604d0e4/docs/contract/result-v1.schema.json) ·
+Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/5f730de872a5623d10dab0165dfc9d7c1604d0e4/codecalc/contract.py)
 
 `1.24.0` is a MINOR bump over `1.23.0`. A `compare_execution` result says
 whether the languages printed the same thing:
@@ -1589,8 +1589,8 @@ identity is a byte encoding plus a digest over it:
 
 | Artifact | Where |
 |---|---|
-| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/948d50976c951d765652a1f5ef16e2860b63f3df/docs/contract/computation-spec-v1.schema.json) |
-| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/948d50976c951d765652a1f5ef16e2860b63f3df/docs/contract/computation-spec-v1.vectors.json) |
+| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/5f730de872a5623d10dab0165dfc9d7c1604d0e4/docs/contract/computation-spec-v1.schema.json) |
+| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/5f730de872a5623d10dab0165dfc9d7c1604d0e4/docs/contract/computation-spec-v1.vectors.json) |
 | Implementation | `codecalc/spec_identity.py` |
 | Version | `COMPUTATION_SPEC_VERSION` — **1.0.0** |
 
