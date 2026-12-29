@@ -580,6 +580,30 @@ def test_one_slow_answer_costs_one_record() -> None:
             check("past the limit no remote is asked, and local runs still recover",
                   got == ["z"] and remote.calls == [] and said.count("\n") == 1,
                   (got, remote.calls, said))
+        run_supervisor._SWEEP_LIMIT_S = 0.5
+        for slow, fails, expected in (
+                ("health", False, ["health"]),
+                ("cancel", False, ["health", "cancel"]),
+                ("cancel", True, ["health", "cancel"])):
+            with _tmp() as root:
+                remote = Remote()
+                real = remote.provider._transport
+
+                def late(method, path, *rest, real=real, slow=slow, fails=fails):
+                    answer = real(method, path, *rest)
+                    if path.endswith(slow):
+                        time.sleep(0.7)
+                        if fails:
+                            raise TimeoutError
+                    return answer
+
+                remote.provider._transport = late
+                path = remote.record(root, "a")
+                remote.recover(root)
+                check(f"a {slow} that uses up the time is the last request"
+                      f"{' though it failed' if fails else ''}",
+                      [call[0] for call in remote.calls] == expected
+                      and _state(path) == "running", remote.calls)
     finally:
         run_supervisor._SWEEP_LIMIT_S = saved
 
@@ -631,6 +655,23 @@ def test_a_finished_run_that_was_never_cleaned() -> None:
             check("beyond the limit the oldest goes, and is named",
                   [p.exists() for p in paths] == [False, True, True]
                   and "gave up on cleaning" in said and "r1" in said.splitlines()[-1], said)
+        with _tmp() as root:
+            remote = Remote(**{name: TimeoutError() for name in names})
+            _dead_owner(root, "dead")
+            others = [remote.record(root, f"other{n}", "finished", owner="dead",
+                                    provider_service="0" * 64) for n in range(4)]
+            for path in others:
+                os.utime(path, (500, 500))
+            paths = [remote.record(root, name, "finished", owner="dead") for name in names]
+            for n, path in enumerate(paths):
+                os.utime(path, (1000 + n, 1000 + n))
+            with _Refuse("unlink", "r1.json", float("inf")):
+                _got, said = remote.recover(root)
+            check("the limit neither counts nor drops the runs of another service",
+                  all(p.exists() for p in others) and paths[1].exists() and paths[2].exists(),
+                  said)
+            check("a record that could not be deleted is not named as given up",
+                  paths[0].exists() and "gave up" not in said, said)
     finally:
         run_supervisor._MAX_UNCLEANED = saved
 

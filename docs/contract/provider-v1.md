@@ -269,8 +269,9 @@ Recovery starts no new request to a remote service after 5 minutes.
 
 A run that finished but whose `DELETE` never succeeded gets it again at each
 start, from the same service. Its record is kept until then. At most 256 such
-records are kept: past that the oldest are deleted and named on stderr, and a
-container they left stays until the strict service restarts.
+records of the configured service are kept: past that the oldest are deleted and
+named on stderr, and a container they left stays until the strict service
+restarts. Records of another service are left alone.
 
 A run record holds a digest of the service's scheme, host and port, and of the
 path if the URL has one, but not of the credential. Do not put a secret in the

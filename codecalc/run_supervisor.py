@@ -232,20 +232,24 @@ class _Remotes:
 
     def may_ask(self, provider: ExecutionProvider) -> bool:
         """Raises if the provider does not answer at all."""
-        if provider.provider_id in self.left:
-            return False
-        if time.monotonic() >= self._deadline:
-            if not self._said_late:
-                self._said_late = True
-                with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
-                    print("codecalc: recovering runs took too long, the remaining "
-                          "remote ones are left for a later start", file=sys.stderr)
+        if provider.provider_id in self.left or self.late():
             return False
         if provider.provider_id not in self._answered:
             check = getattr(provider, "check_answers", None)
             if check is not None:
                 check()
             self._answered.add(provider.provider_id)
+        return not self.late()
+
+    def late(self) -> bool:
+        """Whether the time for asking is over. To be asked before every request."""
+        if time.monotonic() < self._deadline:
+            return False
+        if not self._said_late:
+            self._said_late = True
+            with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
+                print("codecalc: recovering runs took too long, the remaining "
+                      "remote ones are left for a later start", file=sys.stderr)
         return True
 
     def failed(self, provider: ExecutionProvider | None, exc: Exception) -> None:
@@ -253,7 +257,7 @@ class _Remotes:
         if provider is None:
             return
         gone = getattr(exc, "unreachable", isinstance(exc, ConnectionError))
-        if not gone and getattr(exc, "no_reply", False):
+        if not gone and getattr(exc, "no_reply", False) and not self.late():
             # One slow call, or a service that hangs? Its health check tells.
             try:
                 provider.check_answers()
@@ -969,6 +973,13 @@ class RunSupervisor:
             self._prune()
             return {"run_id": run_id, "cleaned": True, "already_cleaned": False}
 
+    def _is_of_a_configured_service(self, record: dict) -> bool:
+        try:
+            provider = self.registry.select(str(record.get("provider_id")))
+        except UnknownProvider:
+            return False
+        return record.get("provider_service") == _provider_service(provider)
+
     def _prune(self) -> bool:
         """Delete the oldest journal files beyond `max_completed` — but ONLY
         ones recorded as terminal (fix round, review Important #3b).
@@ -994,7 +1005,9 @@ class RunSupervisor:
 
         Nor is one that a remote service has not confirmed as cleaned, up to
         `_MAX_UNCLEANED` of them. Past that the oldest are dropped and named: a
-        container of theirs stays until the service itself restarts.
+        container of theirs stays until the service itself restarts. Only runs of
+        the service configured now count and are dropped. Another's cannot be
+        cleaned now, and no new ones of it are added.
         """
         candidates: list[tuple[float, Path]] = []
         uncleaned: list[tuple[float, Path]] = []
@@ -1013,16 +1026,23 @@ class RunSupervisor:
                 continue
             if _workdir_is_left(record):
                 continue
-            (uncleaned if _is_uncleaned(record) else candidates).append((modified, path))
+            if not _is_uncleaned(record):
+                candidates.append((modified, path))
+            elif self._is_of_a_configured_service(record):
+                uncleaned.append((modified, path))
         candidates.sort(reverse=True)
         uncleaned.sort(reverse=True)
-        given_up = [path for _, path in uncleaned[_MAX_UNCLEANED:]]
+        excess = {path for _, path in uncleaned[_MAX_UNCLEANED:]}
+        given_up: list[Path] = []
         wait = True
-        for path in [path for _, path in candidates[self.max_completed:]] + given_up:
+        for path in [path for _, path in candidates[self.max_completed:]] + sorted(excess):
             try:
                 _retry_denied(lambda path=path: path.unlink(missing_ok=True), wait)
             except OSError:
                 wait = False  # only the first refusal is waited out
+            else:
+                if path in excess:
+                    given_up.append(path)
         if given_up:
             with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
                 print(f"codecalc: gave up on cleaning {len(given_up)} finished remote "
@@ -1227,7 +1247,8 @@ class RunSupervisor:
                     # nothing to signal: a `local` run is a subprocess of the
                     # now-dead PARENT process, already gone with it, so recovery
                     # here is "nothing to do", not "failed to do it".
-                    if active and capabilities.get("cancel"):
+                    asked = active and capabilities.get("cancel")
+                    if asked:
                         try:
                             provider.cancel(run_id)
                         except ProviderOperationFailure as exc:
@@ -1242,6 +1263,8 @@ class RunSupervisor:
                                                 "service ran it")
                                 raise UnknownProvider(provider_id, ()) from None
                     if capabilities.get("cleanup"):
+                        if asked and remotes.late():
+                            raise UnknownProvider(provider_id, ())  # the next start does it
                         provider.cleanup(run_id)
                     record["state"] = "recovered" if active else "cleaned"
                     record["cleaned"] = True
