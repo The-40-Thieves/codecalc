@@ -3688,9 +3688,11 @@ def _cleanup_cmd(write: bool = False, include_unmarked: bool = False) -> int:
 def _keep_owner_rights() -> None:
     """Take out of the umask what it takes from the user: a server whose own new
     files it cannot open can keep neither runs nor snapshots. What it takes from
-    others stays."""
+    others stays. The programs it runs still start with the umask as it was."""
     before = os.umask(0o077)
     os.umask(before & ~0o700)
+    if before & 0o700:
+        executor.program_umask = before
 
 
 def main() -> None:

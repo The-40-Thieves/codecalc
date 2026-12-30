@@ -991,9 +991,12 @@ def test_a_cancelled_stream_ends_what_the_program_started() -> None:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
-        with contextlib.suppress(OSError):
+        if not Path("/proc/self/stat").exists():
+            return True  # macOS
+        try:
             return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
-        return True
+        except OSError:
+            return False  # gone since the question above
 
     waited: list[bool] = []
 
@@ -1045,7 +1048,8 @@ def test_a_cancelled_stream_ends_what_the_program_started() -> None:
             if not _alive(pid):
                 return True
             await asyncio.sleep(0.1)
-        os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
         return False
 
     for by_scope in (False, True):
@@ -1054,6 +1058,63 @@ def test_a_cancelled_stream_ends_what_the_program_started() -> None:
         check("rust: a stream cancelled by " + ("an anyio scope" if by_scope else "its task")
               + " ends what the program started", ended)
         check("... and waits for the executor to end", waited.pop())
+
+
+def test_a_cancelled_stream_reads_the_executor_to_its_end() -> None:
+    """A cancel can come while the executor hands over a large result. What is
+    left of it is read, or the wait for the ended executor lasts its full time."""
+    if os.name == "nt":
+        print("SKIP a cancel during a large result: the stand-in executor is a script")
+        return
+    import anyio
+
+    async def scenario(folder: str, by_scope: bool) -> float:
+        spec = providers.ComputationSpec("python3", "", workdir=folder)
+
+        async def started() -> None:
+            for _ in range(100):
+                if Path(folder, "writing").exists():
+                    return
+                await asyncio.sleep(0.1)
+
+        if by_scope:
+            async with anyio.create_task_group() as group:
+                group.start_soon(executor.execute_stream, spec)
+                await started()
+                since = time.monotonic()
+                group.cancel_scope.cancel()
+        else:
+            task = asyncio.create_task(executor.execute_stream(spec))
+            await started()
+            since = time.monotonic()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        return time.monotonic() - since
+
+    real = executor._rust
+    for by_scope in (False, True):
+        with tempfile.TemporaryDirectory(prefix="codecalc-cancel-") as folder:
+            # On SIGTERM it still writes 1 MB, more than the pipe and asyncio hold.
+            script = Path(folder, "executor")
+            script.write_text(
+                f"#!{sys.executable}\n"
+                "import os, pathlib, signal, sys, time\n"
+                "def end(*_):\n"
+                "    sys.stdout.write('x' * 1_000_000)\n"
+                "    sys.stdout.flush()\n"
+                "    os._exit(0)\n"
+                "signal.signal(signal.SIGTERM, end)\n"
+                f"pathlib.Path({folder!r}, 'writing').touch()\n"
+                "time.sleep(60)\n", encoding="utf-8")
+            script.chmod(0o700)
+            executor._rust = str(script)
+            try:
+                took = asyncio.run(scenario(folder, by_scope))
+            finally:
+                executor._rust = real
+        check("a stream cancelled by " + ("an anyio scope" if by_scope else "its task")
+              + f" during a large result does not wait out its deadline ({took:.1f}s)", took < 2.5)
 
 
 def test_session_service_reads_bounded_files_and_runs_workspace_entries() -> None:
@@ -2451,6 +2512,7 @@ if __name__ == "__main__":
     test_execute_code_stream_drains_output_larger_than_the_pipe_buffer()
     test_execute_code_stream_kills_the_process_on_caller_cancellation()
     test_a_cancelled_stream_ends_what_the_program_started()
+    test_a_cancelled_stream_reads_the_executor_to_its_end()
     test_session_service_reads_bounded_files_and_runs_workspace_entries()
     test_session_file_pagination_is_shared_and_cursor_based()
     test_mcp_session_adapters_delegate_to_the_shared_service()

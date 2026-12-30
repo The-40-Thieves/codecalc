@@ -4055,6 +4055,7 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
+                umask=executor.program_umask,
                 preexec_fn=_worker_preexec(workdir, proto_file),
             )
             if proto_file is not None:
@@ -4091,6 +4092,7 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
+                umask=executor.program_umask,
                 **extra,
             )
             if pipe is not None:

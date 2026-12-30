@@ -353,6 +353,12 @@ def session_worker_limits():
     return _apply
 
 
+#: The umask the programs we run start with. A server that changes its own sets
+#: this to the one it was started with (`server._keep_owner_rights`); -1 leaves
+#: a program the one of this process.
+program_umask = -1
+
+
 def _popen_group(argv: list[str]) -> subprocess.Popen:
     """Spawn with the child at the head of its own process group/job.
 
@@ -365,7 +371,7 @@ def _popen_group(argv: list[str]) -> subprocess.Popen:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    return subprocess.Popen(argv, **kwargs)
+    return subprocess.Popen(argv, umask=program_umask, **kwargs)
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -734,7 +740,7 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             popen_kwargs["start_new_session"] = True
-        proc = subprocess.Popen(argv, **popen_kwargs)
+        proc = subprocess.Popen(argv, umask=program_umask, **popen_kwargs)
         out_reader = _BoundedDrain(proc.stdout, max_output_bytes)
         err_reader = _BoundedDrain(proc.stderr, max_output_bytes)
         # The two drain threads are held separately as well as in `threads`.
@@ -2328,6 +2334,7 @@ async def execute_stream(spec, on_progress=None) -> dict:
         proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            umask=program_umask,
         )
         if proc.stdin is None:
             raise RuntimeError("streaming executor stdin pipe was not created")
@@ -2400,8 +2407,6 @@ async def execute_stream(spec, on_progress=None) -> dict:
         # CancelledError itself is never caught anywhere above, so it keeps
         # propagating to the caller once this block finishes — cancellation
         # must never come back as a `stream failed:` result.
-        if communicate_task is not None and not communicate_task.done():
-            communicate_task.cancel()
         try:
             if proc is not None and proc.returncode is None:
                 # SIGTERM first: the executor ends the program's whole process
@@ -2410,19 +2415,25 @@ async def execute_stream(spec, on_progress=None) -> dict:
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
                 # Confirms that it is gone before the workdir it was writing
-                # into is removed. Bounded and best-effort. Shielded, because an
-                # anyio cancel scope, which is how a client's cancel arrives,
-                # ends every further await at once.
+                # into is removed. Its pipes are read meanwhile: asyncio reports
+                # a process as ended only after both are at their end, which a
+                # large result nobody reads would prevent. Bounded and
+                # best-effort. Shielded, because an anyio cancel scope, which is
+                # how a client's cancel arrives, ends every further await at once.
+                if communicate_task is None or communicate_task.done():
+                    communicate_task = asyncio.create_task(proc.communicate())
                 import anyio
                 with anyio.CancelScope(shield=True):
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=3)
-                    except TimeoutError:
+                    ended, _ = await asyncio.wait({communicate_task}, timeout=3)
+                    if not ended:
                         with contextlib.suppress(ProcessLookupError):
                             proc.kill()
-                        with contextlib.suppress(Exception):
-                            await asyncio.wait_for(proc.wait(), timeout=5)
+                        await asyncio.wait({communicate_task}, timeout=5)
         finally:
+            if communicate_task is not None and not communicate_task.cancel():
+                # Done: take its error, if any, or asyncio logs it as unseen.
+                with contextlib.suppress(asyncio.CancelledError):
+                    communicate_task.exception()
             if stdin_path:
                 Path(stdin_path).unlink(missing_ok=True)
             if owned:

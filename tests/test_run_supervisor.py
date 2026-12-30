@@ -982,17 +982,21 @@ def test_a_record_stays_readable_at_any_umask() -> None:
         return
     with tempfile.TemporaryDirectory() as tmp:
         record = Path(tmp) / "run.json"
+        lock = None
         before = os.umask(0o777)
         try:
-            run_supervisor.RunSupervisor._write_record(record, {"a": 1})
-            lock = run_supervisor._lock_file(Path(tmp) / "owner", os.O_CREAT)
+            try:
+                run_supervisor.RunSupervisor._write_record(record, {"a": 1})
+                lock = run_supervisor._lock_file(Path(tmp) / "owner", os.O_CREAT)
+            finally:
+                os.umask(before)
+            mode = record.stat().st_mode & 0o777
+            check("a run record is the user's to read whatever the umask", mode == 0o600)
+            mode = (Path(tmp) / "owner").stat().st_mode & 0o777
+            check("... and so is its owner's lock file", lock is not None and mode == 0o600)
         finally:
-            os.umask(before)
-        mode = record.stat().st_mode & 0o777
-        check("a run record is the user's to read whatever the umask", mode == 0o600)
-        mode = (Path(tmp) / "owner").stat().st_mode & 0o777
-        check("... and so is its owner's lock file", lock is not None and mode == 0o600)
-        run_supervisor._close_lock(lock)
+            if lock is not None:
+                run_supervisor._close_lock(lock)
         supervisor = run_supervisor.RunSupervisor(
             providers.ProviderRegistry(default_provider_id="blocking"), state_dir=Path(tmp))
         os.umask(0o777)
@@ -1004,9 +1008,12 @@ def test_a_record_stays_readable_at_any_umask() -> None:
         check("... and the folder of owners that a recovery makes", mode == 0o700)
         (Path(tmp) / "owner").chmod(0o660)
         lock = run_supervisor._lock_file(Path(tmp) / "owner", os.O_CREAT)
-        mode = (Path(tmp) / "owner").stat().st_mode & 0o777
-        check("a lock file that is there keeps its mode", lock is not None and mode == 0o660)
-        run_supervisor._close_lock(lock)
+        try:
+            mode = (Path(tmp) / "owner").stat().st_mode & 0o777
+            check("a lock file that is there keeps its mode", lock is not None and mode == 0o660)
+        finally:
+            if lock is not None:
+                run_supervisor._close_lock(lock)
 
 
 def test_a_server_keeps_the_rights_of_its_own_user() -> None:
@@ -1014,7 +1021,7 @@ def test_a_server_keeps_the_rights_of_its_own_user() -> None:
     if os.name == "nt":
         print("SKIP the server's umask: POSIX modes")
         return
-    before = os.umask(0o777)
+    before, programs = os.umask(0o777), server.executor.program_umask
     try:
         server._keep_owner_rights()
         strict = os.umask(0o022)
@@ -1022,6 +1029,7 @@ def test_a_server_keeps_the_rights_of_its_own_user() -> None:
         usual = os.umask(0o022)
     finally:
         os.umask(before)
+        server.executor.program_umask = programs
     check("a server takes nothing from its own user", (strict, usual) == (0o077, 0o022))
 
 

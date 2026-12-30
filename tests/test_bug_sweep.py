@@ -1006,6 +1006,56 @@ if os.name != "nt":
     finally:
         _ex._rust = _saved_rust
 
+# A server gives itself back the rights a umask takes from its own user. The
+# programs it runs still make their files with the umask it was started with.
+if os.name != "nt":
+    import asyncio as _asyncio
+
+    from codecalc import providers as _providers
+    from codecalc import server as _server
+    from codecalc import sessions as _sessions
+
+    _new_file = ("import os\nopen('new', 'w').close()\n"
+                 "print(oct(os.stat('new').st_mode & 0o777))\n")
+    _new_file_node = ("require('fs').writeFileSync('new', '');"
+                      "console.log('0o' + (require('fs').statSync('new').mode & 0o777).toString(8))")
+
+    def _in_session(language, code):
+        _sid = _sessions.start(language)["session_id"]
+        try:
+            return _sessions.execute(_sid, code)
+        finally:
+            _sessions.stop(_sid)
+
+    _saved_rust, _saved_programs = _ex._rust, _ex.program_umask
+    _routes = [("fallback", None, lambda: _ex.execute("python3", _new_file)),
+               ("python session", None, lambda: _in_session("python3", _new_file))]
+    if _saved_rust:
+        _routes += [("rust", _saved_rust, lambda: _ex.execute("python3", _new_file)),
+                    ("rust stream", _saved_rust, lambda: _asyncio.run(
+                        _ex.execute_stream(_providers.ComputationSpec("python3", _new_file))))]
+    else:
+        print("SKIP rust: a program's new file has the starting umask (no native executor)")
+    if _shutil.which("node"):
+        _routes.append(("node session", None, lambda: _in_session("javascript", _new_file_node)))
+    else:
+        print("SKIP node session: a program's new file has the starting umask (no node)")
+    for _route, _binary, _run in _routes:
+        _ex._rust = _binary
+        for _bits, _want in ((0o222, "0o444"), (0o022, "0o644")):
+            _umask = os.umask(_bits)
+            try:
+                _server._keep_owner_rights()
+                _r = _run()
+            finally:
+                os.umask(_umask)
+                _ex._rust, _ex.program_umask = _saved_rust, _saved_programs
+            _ex._rust = _binary
+            check(f"{_route}: a program's new file has the starting umask {_bits:04o}",
+                  str(_r.get("stdout", "")).strip() == _want,
+                  f"-> {_r.get('stdout')!r} {_r.get('error')!r} {_r.get('stderr')!r}")
+    _ex._rust = _saved_rust
+
 # A run's folder, its scratch folder and the files in it are the user's own,
 # whatever the umask, on both backends and in a folder the caller supplied.
 if os.name != "nt":
