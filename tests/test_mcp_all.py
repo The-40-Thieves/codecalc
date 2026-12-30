@@ -273,6 +273,16 @@ async def main():
               and reach_branches[0].get("witness", {}).get("x", -999) > 5,
               f"-> {reach_branches}")
 
+        # ── plan_order ────────────────────────────────────────────────────
+        ring = [{"id": str(i), "exclusive_with": [str((i + 1) % 5)]} for i in range(5)]
+        r = data(await client.call_tool("plan_order", {"steps": ring}))
+        check("plan_order: five steps, each apart from the next, need three waves",
+              r.get("waves") == [["0", "2"], ["1", "3"], ["4"]] and r.get("proven_by") == "solver",
+              f"-> {r}")
+        r = data(await client.call_tool("plan_order", {"steps": [
+            {"id": "ship", "depends_on": ["build"]}, {"id": "build", "depends_on": ["ship"]}]}))
+        check("plan_order: names the cycle", r.get("cycle") == ["ship", "build", "ship"], f"-> {r}")
+
         # ── symbolic(op="solve_linear") ──────────────────────────────────
         r = data(await client.call_tool(
             "symbolic", {"op": "solve_linear", "system": "x + y = 10; x - y = 2",
