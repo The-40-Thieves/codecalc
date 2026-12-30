@@ -495,8 +495,13 @@ class DockerGVisorRuntime:
     def _cancel(self, run_id: str) -> None:
         owned = self._owned(run_id)
         if owned is None:
-            if self._exists(self._name(run_id)) is False:
+            exists = self._exists(self._name(run_id))
+            if exists is False:
                 raise StrictRunNotFound("no such strict container")
+            if exists:
+                raise StrictDockerUnavailable(
+                    "the strict container is there, but Docker could not read its labels; "
+                    "the strict run may still be going on")
             raise StrictDockerUnavailable("Docker did not say whether there is such a container")
         if owned is False:
             raise StrictRuntimeUnavailable("refusing to cancel container without matching ownership")

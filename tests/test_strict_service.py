@@ -1152,6 +1152,26 @@ def test_cancel_while_the_daemon_is_down_is_a_503() -> None:
         check(f"cancel of a {state} run, daemon down after {calls} calls: 503",
               status == 503 and answer.get("cancelled") is False
               and "ownership" not in str(answer), f"-> {status} {answer}")
+
+    class NoLabels(FakeDocker):
+        def __call__(self, argv, **kwargs):
+            if "{{json .Config.Labels}}" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "template parsing error")
+            return super().__call__(argv, **kwargs)
+
+    docker = NoLabels()
+    docker.containers["some-run"] = "running"
+    server, url = serve(docker_runtime(docker))
+    try:
+        status, answer = _ask(url, "/v1/runs/some-run/cancel")
+    finally:
+        server.shutdown()
+        server.server_close()
+    check("cancel when Docker has the container but not its labels: 503 that says so",
+          status == 503 and "could not read its labels" in str(answer.get("error"))
+          and answer.get("cancelled") is False and docker.containers["some-run"] == "running",
+          f"-> {status} {answer}")
+
     docker = FakeDocker()
     docker.containers["some-run"] = "foreign"
     server, url = serve(docker_runtime(docker))

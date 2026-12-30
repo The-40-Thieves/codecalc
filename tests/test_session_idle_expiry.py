@@ -542,7 +542,10 @@ def _child_pid_gone(pid: int) -> bool:
         except OSError:
             return True
         time.sleep(0.02)
-    os.kill(pid, 9)
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:  # it ended since the last look
+        return True
     return False
 
 

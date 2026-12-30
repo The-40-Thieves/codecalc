@@ -25,6 +25,7 @@ languages than the registry defines is a failure, not a quiet skip.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import pathlib
@@ -1424,7 +1425,10 @@ def gone(pid):
     while running(pid) and time.monotonic() < until:
         time.sleep(0.02)
     if running(pid):
-        os.kill(pid, 9)
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:  # it ended since the last look
+            return True
         return False
     return True
 
@@ -1517,7 +1521,8 @@ worker.close()
               _raised == "can't start new thread" and not _alive,
               f"-> raised={_raised!r} still alive={_alive}")
         for _p in _alive:
-            os.kill(_p, 9)
+            with contextlib.suppress(ProcessLookupError):  # it ended since the last look
+                os.kill(_p, 9)
         shutil.rmtree(_pids.parent, ignore_errors=True)
 
     _watched = True
