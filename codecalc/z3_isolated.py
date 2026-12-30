@@ -26,7 +26,7 @@ from typing import Any
 _NEEDS_CTX = frozenset({"Int", "Bool", "String", "IntVal", "BoolVal", "StringVal",
                         "Solver", "Optimize"})
 #: Operators on existing terms, predicates and constants: no context to choose.
-_FORWARDED = frozenset({"Not", "And", "Or", "If", "Length", "sat", "unsat", "is_true",
+_FORWARDED = frozenset({"Not", "And", "Or", "If", "AtMost", "Length", "sat", "unsat", "is_true",
                         "is_int_value", "is_string_value", "get_version_string"})
 
 
