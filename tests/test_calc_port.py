@@ -112,7 +112,7 @@ for _part, _total in (("1e999999999", "1"), ("1", "1e999999999"), ("-2.5e-999999
     _t0 = time.perf_counter()
     r = exact.percentage(_part, _total)
     _dt = time.perf_counter() - _t0
-    check(f"pct refuses {_part[:16]} of {_total}, coded and at once",
+    check(f"pct refuses {_part[:16]!a} of {_total}, coded and at once",
           r["ok"] is False and r.get("code") == "resource_exhausted" and "exponent" in r["error"]
           and _dt < 0.2, f"-> {_dt:.2f}s {str(r)[:120]}")
 for _part, _total in (("1." + "0" * 3_000_000, "1"), ("1", "9" * 10_001)):
@@ -123,7 +123,7 @@ for _part, _total in (("1." + "0" * 3_000_000, "1"), ("1", "9" * 10_001)):
           r == errors.error_result(errors.RESOURCE_EXHAUSTED, "a number is too long (max 10000 chars)")
           and _dt < 0.2, f"-> {_dt:.2f}s {str(r)[:120]}")
 r = exact.percentage("1e" + "\u0660" * 25 + "\u0663", "4e3")
-check("pct reads an exponent in another script's digits", r["ok"] and r["percent"] == 25.0, f"-> {str(r)[:120]}")
+check("pct reads an exponent in another script's digits", r["ok"] and r["percent"] == 25.0, f"-> {ascii(r)[:120]}")
 for _part, _total in (("1e5000", "1"), ("1e-4000", "1e4000")):
     r = exact.percentage(_part, _total)
     check(f"pct {_part} of {_total}: a result too long to print is refused, coded",
