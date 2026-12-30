@@ -14,7 +14,8 @@ FAILS = []
 
 
 def check(name, cond, detail=""):
-    print(f"{'PASS' if cond else 'FAIL':4} {name} {detail}")
+    line = f"{'PASS' if cond else 'FAIL':4} {name} {detail}"
+    print(line.encode("ascii", "backslashreplace").decode())  # a Windows console is cp1252
     if not cond:
         FAILS.append(name)
 
@@ -112,7 +113,7 @@ for _part, _total in (("1e999999999", "1"), ("1", "1e999999999"), ("-2.5e-999999
     _t0 = time.perf_counter()
     r = exact.percentage(_part, _total)
     _dt = time.perf_counter() - _t0
-    check(f"pct refuses {_part[:16]!a} of {_total}, coded and at once",
+    check(f"pct refuses {_part[:16]} of {_total}, coded and at once",
           r["ok"] is False and r.get("code") == "resource_exhausted" and "exponent" in r["error"]
           and _dt < 0.2, f"-> {_dt:.2f}s {str(r)[:120]}")
 for _part, _total in (("1." + "0" * 3_000_000, "1"), ("1", "9" * 10_001)):
@@ -123,7 +124,7 @@ for _part, _total in (("1." + "0" * 3_000_000, "1"), ("1", "9" * 10_001)):
           r == errors.error_result(errors.RESOURCE_EXHAUSTED, "a number is too long (max 10000 chars)")
           and _dt < 0.2, f"-> {_dt:.2f}s {str(r)[:120]}")
 r = exact.percentage("1e" + "\u0660" * 25 + "\u0663", "4e3")
-check("pct reads an exponent in another script's digits", r["ok"] and r["percent"] == 25.0, f"-> {ascii(r)[:120]}")
+check("pct reads an exponent in another script's digits", r["ok"] and r["percent"] == 25.0, f"-> {str(r)[:120]}")
 for _part, _total in (("1e5000", "1"), ("1e-4000", "1e4000")):
     r = exact.percentage(_part, _total)
     check(f"pct {_part} of {_total}: a result too long to print is refused, coded",
@@ -132,13 +133,13 @@ r = exact.percentage("1e400", "1")
 check("pct past the largest double is null with a note, and share stays exact",
       r["ok"] and r["percent"] is None and "note" in r and r["share"] == "1" + "0" * 400 + "/1",
       f"-> {str(r)[:120]}")
-for _part, _total, _percent in (("1_000", "2_000", 50.0), (" 1e3 ", "4E3", 25.0), ("0e99999", "1", 0.0),
+for _part, _total, _percent in (("1_000", "2_000", 50.0), (" 1e3 ", "4E3", 25.0), ("0e99999", "1", 0.0), ("0e" + "0" * 4300, "1", 0.0),
                                 ("1.5e-2", "3e-2", 50.0), ("1/3", "2/3", 50.0), ("1e-" + "0" * 30 + "2", "0.02", 50.0), (".5", "1.", 50.0)):
     r = exact.percentage(_part, _total)
     check(f"pct {_part!r} of {_total!r} = {_percent}",
           r["ok"] and r["percent"] == _percent and "note" not in r, f"-> {r}")
 for _bad in ("x", "", "1/3e5", "1e5e6", "1 e5", "1e", "1/0", "e99999999", "1__0e99999999",
-             "1e" + "9" * 5000):
+             "1e" + "9" * 5000, "0e" + "0" * 4301):
     r = exact.percentage(_bad, "1")
     check(f"pct {_bad!r} is not a number", r == {"ok": False, "error": "part and total must be numbers"},
           f"-> {r}")

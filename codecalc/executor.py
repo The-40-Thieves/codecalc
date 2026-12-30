@@ -718,7 +718,9 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
             popen_kwargs["start_new_session"] = True
         proc = subprocess.Popen(argv, **popen_kwargs)
         if limits is not None and limit_notes is not None:
-            limit_notes += [n for n in limits.unenforced() if n not in limit_notes]
+            # `_unmeasured` has the macOS note for a ceiling the caller asked for.
+            said = {rlimits.MEMORY_NOT_ENFORCED_ON_MACOS} if max_memory_mb > 0 else set()
+            limit_notes += [n for n in limits.unenforced() if n not in said.union(limit_notes)]
         out_reader = _BoundedDrain(proc.stdout, max_output_bytes)
         err_reader = _BoundedDrain(proc.stderr, max_output_bytes)
         # The two drain threads are held separately as well as in `threads`.

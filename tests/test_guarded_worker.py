@@ -209,6 +209,18 @@ def limits_that_cannot_be_set() -> None:
     check("macOS: the result says that memory is not limited",
           r.get("ok") is True and r.get("unenforced") == ["memory_limit_not_enforced_on_macos"], f"-> {r}")
 
+    real_eval = exact.eval_exact
+    try:
+        for value, a, op in (("3", "3", ">"), ("9" * 4000, "9" * 4000, ">"), ("x", "x", ">")):
+            exact.eval_exact = lambda text, value=value, a=a: (
+                {"ok": True, "value": value, "type": "rational", "unenforced": ["one", "both"]} if text == a
+                else {"ok": True, "value": "1/" + "7" * 4000, "type": "rational", "unenforced": ["both", "other"]})
+            r = exact.compare_threshold(a, op, "b")
+            check(f"compare_threshold keeps what was not enforced for either side ({value[:5]})",
+                  r.get("unenforced") == ["one", "both", "other"], f"-> {str(r)[:120]}")
+    finally:
+        exact.eval_exact = real_eval
+
 
 def windows_start() -> None:
     """What is started there is the interpreter itself, which the job then holds."""

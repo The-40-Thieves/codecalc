@@ -1449,7 +1449,8 @@ def edge_cases():
         yield "percentage", {"part": text, "total": "3"}
         yield "percentage", {"part": "3", "total": text}
         yield "percentage", {"part": text, "total": "x"}
-    for text in ["0e10001", "-0e10001", "+0e+10001", "0e-10001", "-0.000e-20000", "0.0e123456"]:
+    for text in ["0e10001", "-0e10001", "+0e+10001", "0e-10001", "-0.000e-20000", "0.0e123456",
+                 "0e" + "0" * 4300, "0e" + "0" * 4301, "0e" + "9" * 5000, "1e" + "0" * 4301]:
         yield "percentage", {"part": text, "total": "1"}
         yield "percentage", {"part": "1", "total": text}
         yield "percent_change", {"from_value": "1", "to_value": text}
