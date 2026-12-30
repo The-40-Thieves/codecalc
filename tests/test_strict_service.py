@@ -1204,6 +1204,92 @@ def test_leftovers_are_looked_for_once_docker_is_back() -> None:
               and "recovered 1" in said.getvalue(), f"-> {said.getvalue()!r}")
 
 
+def test_leftovers_stay_owed_until_docker_has_answered_for_each() -> None:
+    class Sweep(FakeDocker):
+        """Goes down after `answers` calls; `hung` never gets an answer."""
+
+        def __init__(self, answers: int | None = None, hung: str | None = None) -> None:
+            super().__init__()
+            self.answers, self.hung = answers, hung
+            self.containers.update({"old-1": "running", "old-2": "running"})
+
+        def __call__(self, argv, **kwargs):
+            if self.answers is not None:
+                self.down = self.answers <= 0
+                self.answers -= 1
+            if self.hung is not None and argv[-1] == f"codecalc-{self.hung}":
+                raise subprocess.TimeoutExpired(argv, 10)
+            if argv[1] == "ps" and not self.down:
+                return subprocess.CompletedProcess(
+                    argv, 0, "\n".join(f"codecalc-{r}" for r in self.containers), "")
+            return super().__call__(argv, **kwargs)
+
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    body = json.dumps({"language": "python3", "code": "x"}).encode()
+
+    def ready(service: StrictService) -> bool:
+        return service.dispatch("GET", "/v1/health", headers, b"")[1]["ready"]
+
+    # ps, then inspect and rm for each of the two.
+    for answers in range(1, 5):
+        docker = Sweep(answers)
+        service = StrictService(token=TOKEN, runtime=docker_runtime(docker))
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            service.recover_orphans()
+            docker.answers, docker.down = None, False
+            left = set(docker.containers)
+            status, _ = service.dispatch("POST", "/v1/runs/new/execute", headers, body)
+        check(f"Docker gone after {answers} calls: the rest goes before the first run",
+              bool(left) and status == 200 and not docker.containers
+              and "skipped" in said.getvalue(), f"-> {left} {status} {docker.containers}")
+
+    # What one container is like must not keep the service from working.
+    for what, docker, left in (("cannot be removed", Sweep(), {"old-1", "old-2"}),
+                               ("never gets an answer", Sweep(hung="old-1"), {"old-1"})):
+        docker.stuck = docker.hung is None
+        service = StrictService(token=TOKEN, runtime=docker_runtime(docker))
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            service.recover_orphans()
+            is_ready = ready(service)
+        check(f"a container that {what}: it is named, and the service is ready",
+              is_ready and set(docker.containers) == left
+              and all(said.getvalue().count(f"orphaned strict container codecalc-{r}:") == 1 for r in left),
+              f"-> {is_ready} {docker.containers} {said.getvalue()!r}")
+
+
+def test_a_whole_strict_call_fits_the_tools_time_limit() -> None:
+    from codecalc import mcp_middleware
+    waits: dict[str, float] = {}
+
+    class Supervisor(run_supervisor.RunSupervisor):
+        def wait(self, run_id, *, timeout=None, queue_timeout=None):
+            waits.update(run=timeout, queue=queue_timeout)
+            return {"ok": True, "verdict": "OK", "stdout": "", "unenforced": []}
+
+    class Quick(providers.RemoteStrictExecutionProvider):
+        def execute_managed(self, run_id, spec):
+            return {"ok": True}
+
+        def cleanup(self, run_id):
+            return None
+
+    provider = Quick(client_platform="macos", base_url="https://strict.example",
+                     authorization=f"Bearer {TOKEN}", transport=lambda *_a: {})
+    registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
+    registry.register(provider)
+    with run_state_dir("codecalc-strict-total-") as root:
+        service = execution_service.ExecutionService(
+            registry, supervisor=Supervisor(registry, state_dir=Path(root)))
+        for timeout in (1, 10, 120, 300, 600):
+            service.execute(providers.ComputationSpec("python3", "x", timeout=timeout))
+            total = waits["queue"] + waits["run"] + providers._CLEANUP_TIMEOUT_S
+            check(f"timeout {timeout}: waiting, running and clean-up fit in the tool's limit",
+                  waits["queue"] > 0 and total < mcp_middleware.DEFAULT_TIMEOUT_SECONDS,
+                  f"-> {waits} {total}")
+
+
 def test_waiting_for_a_worker_does_not_use_up_the_runs_time() -> None:
     release = threading.Event()
 
@@ -1371,6 +1457,8 @@ if __name__ == "__main__":
     test_cancel_without_docker_is_a_clear_503()
     test_cancel_while_the_daemon_is_down_is_a_503()
     test_leftovers_are_looked_for_once_docker_is_back()
+    test_leftovers_stay_owed_until_docker_has_answered_for_each()
+    test_a_whole_strict_call_fits_the_tools_time_limit()
     test_waiting_for_a_worker_does_not_use_up_the_runs_time()
     test_real_runsc_end_to_end()
     sys.exit(1 if FAILS else 0)
