@@ -26,6 +26,8 @@ sys.path.insert(0, str(REPO_ROOT))
 
 GOOD = "(declare-const x Int)(assert (> x 5))(assert (< x 7))(check-sat)"
 SRC = "def f(x: int):\n    if x == 3:\n        return 1\n    return 0\n"
+#: Five steps, each apart from the next: a plan that needs the solver.
+RING = [{"id": str(i), "exclusive_with": [str((i + 1) % 5)]} for i in range(5)]
 FAILS: list[str] = []
 
 
@@ -211,9 +213,10 @@ def check_time() -> None:
 
 def check_never_in_the_server() -> None:
     """No worker, no answer: a coded error, and z3 is not loaded here."""
-    from codecalc import branch_reachability, logic, solver_process
+    from codecalc import branch_reachability, logic, plan_order, solver_process
 
-    calls = {"z3_check": lambda: logic.z3_check(GOOD),
+    calls = {"plan_order": lambda: plan_order.plan_order(RING),
+             "z3_check": lambda: logic.z3_check(GOOD),
              "branch_reachability": lambda: branch_reachability.analyze("python3", SRC)}
     kept = solver_process._command
     no_limits = [sys.executable, "-c", f"raise SystemExit({solver_process.EXIT_NO_LIMITS})"]
