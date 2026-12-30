@@ -77,3 +77,13 @@ fn an_argument_that_is_not_unicode_gets_the_usual_error() {
         assert!(error.contains("not valid Unicode"), "{error}");
     }
 }
+
+#[test]
+fn the_error_repeats_only_the_start_of_a_long_argument() {
+    let mut long = OsString::from("x".repeat(20_000));
+    long.push(not_unicode());
+    let got = call(&[OsString::from("--stdin"), long]);
+    assert!(is_the_usual_error(&got), "{got:?}");
+    let error = got.1["error"].as_str().unwrap();
+    assert!(error.len() < 300, "{} characters", error.len());
+}

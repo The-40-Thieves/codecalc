@@ -43,7 +43,11 @@ pub struct Args {
 pub fn unicode_args(args: impl Iterator<Item = OsString>) -> Result<Vec<String>, String> {
     args.map(OsString::into_string)
         .collect::<Result<_, _>>()
-        .map_err(|bad| format!("argument {bad:?} is not valid Unicode"))
+        .map_err(|bad| {
+            // Only its start: the argument can be a program's whole input.
+            let start: String = bad.to_string_lossy().chars().take(100).collect();
+            format!("an argument is not valid Unicode; it starts with {start:?}")
+        })
 }
 
 /// Parse the arguments after the program name.

@@ -151,6 +151,7 @@ behind it.
 
 ### Fixed
 
+- **The executor reads `--probe`, `--languages` and `--capabilities` only as arguments of their own (THE-2232):** after a flag that takes a value, such as `--stdin`, they are that flag's value. An argument that is not valid Unicode gets a JSON error where the executor used to crash.
 - **Line breaks on Windows (THE-2234):** a program run by the native executor now reads stdin with the line breaks the caller gave. Every LF used to arrive as CR LF, and CR LF as CR CR LF. This applies to `execute_code`, `execute_code_stream` and every tool that passes stdin. The Python fallback now also writes the program's source with the caller's line breaks.
 - **Recovery removes only the dependency folders that codecalc makes (`codecalc/run_supervisor.py`, THE-2224):** a run record that names any other folder is reported once and the folder is left. Left-over folders of older versions are still removed.
 - **`verify_optimization` shows the run that differed (THE-2222):** where the original does not repeat its own output at a timed size, the case shows its first run and the one that differed, with that run's own status. It showed the candidate's run, which can look the same. Both sides show the part around the first difference, and the reason says where that is and how the run ended. Verdicts do not change. `min_inputs` is described as counting different inputs.
