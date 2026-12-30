@@ -45,7 +45,7 @@ _EXTRAS = {
     "symbolic": (
         "codecalc[symbolic]",
         ("evaluate_expression, symbolic, algebraic_equiv, truth_table, "
-         "z3_check, branch_reachability, convert_units"),
+         "z3_check, branch_reachability, plan_order's solver, convert_units"),
     ),
     "parsing": (
         "codecalc[parsing]",
