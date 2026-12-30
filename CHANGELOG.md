@@ -10,9 +10,9 @@ This project versions **two** things, and they are not the same number.
 | What | Where | Current |
 |---|---|---|
 | The **package** — the tool surface, the CLI, the Python API | `pyproject.toml`, `executor/Cargo.toml`, this file | see `version` in [`pyproject.toml`](pyproject.toml) — this cell is not re-typed on every release |
-| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.26.0` |
+| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.27.0` |
 
-The contract is at `1.26.0` and the package is at `0.x` because those claims are
+The contract is at `1.27.0` and the package is at `0.x` because those claims are
 genuinely different. The result contract has a published JSON Schema, a
 documented MAJOR/MINOR/PATCH policy, a twelve-month deprecation window, and a
 gate that fails if the schema drifts from the code — it is stable and says so.
@@ -35,6 +35,7 @@ behind it.
 
 ### Added
 
+- **`plan_order`, a new tool (THE-1100):** puts steps that depend on each other in one valid order with the fewest parallel waves, or names the exact dependency cycle. Steps can exclude each other (`exclusive_with`), `max_parallel` limits a wave, and with a cost on every step the result has the critical path and each step's slack. `wave_count_proven_minimal` and `proven_by` say what was proven and how. If the solver runs out of time, the outcome is `unknown` and no schedule is given. At most 1,000 steps, or 100 with exclusions or a limit. The idea comes from #344. Result contract `1.27.0`: the new shape `plan_order`; no existing shape changes.
 - **`THIRD_PARTY_NOTICES.md` (THE-2042):** names the third-party code in what codecalc distributes, with its copyright lines and licence texts. The wheel carries it in `.dist-info/licenses`, the source distribution at its root, the `codecalc-exec` archives beside the binary, and the executor image under `/usr/share/doc/codecalc-exec`.
 - **`verify_translation` and `verify_optimization` say how much they showed (THE-1429):** `proof` is `PROVEN`, `PARTLY` or `NOT`, with `proof_reasons`. `PROVEN` takes ten different inputs that match, with at least two different outputs, and one of the caller's own `test_inputs` among them; without those the best is `PARTLY`. It is about standard output on the inputs that were run, not about other inputs, files, stderr or later runs, so a wrong threshold between two tested numbers is not seen.
 - **Generated inputs and a canary (THE-1430):** `generate_inputs` adds boundary numbers, huge, reordered, ordinary, malformed and blank inputs, text with accents and an emoji, CSV and JSON. `canary_code` is a port broken on purpose; the result says whether any input caught it. A generated input on which both programs fail after the same output, or both print nothing, is set aside. Where both fail, the exit codes have to be equal for `PROVEN`, unless the source program appears to have crashed; `failed_differently` names codes that differ. Evidence that is missing on a generated input, such as a source program that runs out of time or memory there, does not fail the port, but the result is not `PROVEN`.
@@ -151,6 +152,7 @@ behind it.
 ### Fixed
 
 - **Bash and Python loops without a grammar (THE-2221):** where no tree-sitter grammar is installed, `analyze_complexity` now counts loops in these two languages by following the code instead of by patterns. A `#` inside a Bash word or expansion no longer hides the loops after it; loop words in arguments, here-documents, arrays and `case` patterns are not counted; loops one after another on a line are not nested. In Python, every clause of a comprehension nests whatever its line layout, and two comprehensions on one line do not. Recursion is no longer guessed for Bash.
+- **Line breaks on Windows (THE-2234):** a program run by the native executor now reads stdin with the line breaks the caller gave. Every LF used to arrive as CR LF, and CR LF as CR CR LF. This applies to `execute_code`, `execute_code_stream` and every tool that passes stdin. The Python fallback now also writes the program's source with the caller's line breaks.
 - **Recovery removes only the dependency folders that codecalc makes (`codecalc/run_supervisor.py`, THE-2224):** a run record that names any other folder is reported once and the folder is left. Left-over folders of older versions are still removed.
 - **`verify_optimization` shows the run that differed (THE-2222):** where the original does not repeat its own output at a timed size, the case shows its first run and the one that differed, with that run's own status. It showed the candidate's run, which can look the same. Both sides show the part around the first difference, and the reason says where that is and how the run ended. Verdicts do not change. `min_inputs` is described as counting different inputs.
 - **`verify_translation` with Go:** a Go program that ends its stderr with `exit status` and thousands of digits no longer makes the call fail.
