@@ -210,6 +210,8 @@ check("publish-mcp-registry still accepts a version PyPI got in an earlier run",
 
 check("publish-mcp-registry does not take a refused PyPI upload for one",
       "(needs.publish-pypi.result == 'skipped' && !inputs.publish_to_pypi)" in registry_job)
+check("publish-mcp-registry compares the tag with the version before it signs in",
+      0 < registry_job.find("run: python3 scripts/check_version.py") < registry_job.find("login github-oidc"))
 check("publish-mcp-registry takes server.json from a version tag only",
       "      && startsWith(github.ref, 'refs/tags/v')\n" in registry_job)
 

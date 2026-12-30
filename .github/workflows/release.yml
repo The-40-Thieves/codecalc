@@ -1048,6 +1048,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Before anything signs in: a registry-only run skips publish-pypi, which
+      # is where the tag is compared with the version otherwise.
+      - name: the tag names the version in the tree
+        run: python3 scripts/check_version.py
+
       # Pinned binary + checksum, matching how this repo installs syft and
       # actionlint elsewhere in this workflow/repo rather than the
       # `curl .../latest/...` the upstream docs show — a release tag can move
