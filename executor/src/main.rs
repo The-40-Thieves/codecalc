@@ -1934,10 +1934,12 @@ fn main() {
     let args = match unicode_args(env::args_os().skip(1)) {
         Ok(args) => args,
         Err(error) => {
-            // Read the program first, as for any other unusable command line, so
-            // that the caller is not cut off while it writes.
+            // The answer first: a caller may wait for it with stdin still open.
+            // Then what it sends is read, so that it is not cut off as it writes.
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "{}", json!({"ok": false, "error": error}));
+            let _ = out.flush();
             let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
-            println!("{}", json!({"ok": false, "error": error}));
             return;
         }
     };

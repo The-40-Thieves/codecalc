@@ -1,7 +1,10 @@
 //! How the built binary reads its command line, seen from outside.
 
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// Exit code and standard output of a call with an empty program.
 fn call(args: &[OsString]) -> (Option<i32>, serde_json::Value) {
@@ -76,6 +79,33 @@ fn an_argument_that_is_not_unicode_gets_the_usual_error() {
         let error = got.1["error"].as_str().unwrap();
         assert!(error.contains("not valid Unicode"), "{error}");
     }
+}
+
+#[test]
+fn the_error_comes_while_stdin_is_still_open() {
+    let exe = std::env::var_os("CARGO_BIN_EXE_codecalc-exec").expect("cargo names the binary");
+    let mut child = Command::new(exe)
+        .arg("--probe")
+        .arg(not_unicode())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the binary starts");
+    let stdin = child.stdin.take();
+    let mut out = BufReader::new(child.stdout.take().expect("a pipe"));
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = out.read_line(&mut line);
+        let _ = send.send(line);
+    });
+    let line = receive.recv_timeout(Duration::from_secs(20));
+    drop(stdin);
+    let _ = child.wait();
+    assert!(
+        line.expect("an answer in time")
+            .contains("not valid Unicode")
+    );
 }
 
 #[test]
