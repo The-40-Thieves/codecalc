@@ -34,7 +34,7 @@ The org convention (see the organization's CONTRIBUTING): semver tags `vX.Y.Z`, 
    gh workflow run release.yml --ref vX.Y.Z -f publish_to_pypi=true -f publish_to_crates=true
    ```
 
-   Without `--ref vX.Y.Z` the run starts from `main`, and the PyPI and crates.io jobs are skipped. On the tag, each of them first checks that the tag names the version in the tree. Add `-f publish_to_mcp_registry=true` to update the MCP Registry in the same run. The TestPyPI rehearsal (`-f publish_to_testpypi=true`) runs from any ref.
+   Without `--ref vX.Y.Z` the run starts from `main`, and the PyPI, crates.io and MCP Registry jobs are skipped. On the tag, each of them first checks that the tag names the version in the tree. Add `-f publish_to_mcp_registry=true` to update the MCP Registry in the same run. The TestPyPI rehearsal (`-f publish_to_testpypi=true`) runs from any ref.
 6. Confirm the PyPI publish finished and `uvx 'codecalc[full]' --version` reports the new version.
 
 ## Updating the PyPI publisher image

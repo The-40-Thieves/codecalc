@@ -90,7 +90,7 @@ behind it.
 
 - **The base images of the strict executor image are pinned by digest (`docker/executor.Dockerfile`):** both `FROM` lines name the multi-architecture index they were read from, so a build uses the bases that were reviewed.
 
-- **Uploads to PyPI and crates.io run from a version tag only (`.github/workflows/release.yml`):** a dispatch from a branch skips them, and each first checks that the tag names the version in the tree. The TestPyPI rehearsal and an update of the MCP Registry alone run from any ref.
+- **Uploads to PyPI and crates.io run from a version tag only (`.github/workflows/release.yml`):** a dispatch from a branch skips them, and each first checks that the tag names the version in the tree. An update of the MCP Registry, alone too, also needs the tag. The TestPyPI rehearsal runs from any ref.
 
 - **OAuth JWKS outage backoff & fresh strict executor image lock (`codecalc/auth/oauth_verifier.py`, `docker/executor-image.lock`, THE-1503):**
   - Added application-level failure backoff (`jwks_failure_backoff_s = 30.0`) and shorter outbound fetch timeout (`jwks_timeout_s = 10.0`) in `JWTTokenVerifier` (`_backoff_client`) so unknown-`kid` floods cannot hammer an unreachable JWKS endpoint while cached known-`kid` tokens continue verifying offline.

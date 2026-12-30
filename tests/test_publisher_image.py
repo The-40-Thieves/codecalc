@@ -210,6 +210,8 @@ check("publish-mcp-registry still accepts a version PyPI got in an earlier run",
 
 check("publish-mcp-registry does not take a refused PyPI upload for one",
       "(needs.publish-pypi.result == 'skipped' && !inputs.publish_to_pypi)" in registry_job)
+check("publish-mcp-registry takes server.json from a version tag only",
+      "      && startsWith(github.ref, 'refs/tags/v')\n" in registry_job)
 
 # ── a final upload comes from a version tag that names the version ──────────
 CODE = cpi.code_only(WORKFLOW)

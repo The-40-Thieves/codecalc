@@ -107,7 +107,8 @@ on:
           (registry.modelcontextprotocol.io) via GitHub OIDC — no stored
           secret. Same safety-first, owner-opt-in posture as the other
           publish_to_* switches: leave false to validate the rest of the
-          pipeline without touching the registry. Runs only after PyPI has
+          pipeline without touching the registry. Needs `--ref vX.Y.Z`, like
+          PyPI and crates.io. Runs only after PyPI has
           published (see publish-mcp-registry's `needs`), because the
           registry validates the `mcp-name` ownership marker against the
           LIVE PyPI package description, not the wheel built in this run.
@@ -1018,11 +1019,13 @@ jobs:
     # `verify` is asked for by name because a failed verify ALSO leaves
     # publish-pypi skipped, and that version never reached PyPI. So does a
     # dispatch that asks for PyPI from a branch: there a skip is not a
-    # registry-only run either.
+    # registry-only run either. A registry-only run starts from the release tag
+    # too, so that server.json is the one of that release.
     if: >-
       always()
       && github.event_name == 'workflow_dispatch'
       && inputs.publish_to_mcp_registry
+      && startsWith(github.ref, 'refs/tags/v')
       && needs.verify.result == 'success'
       && (needs.publish-pypi.result == 'success'
       || (needs.publish-pypi.result == 'skipped' && !inputs.publish_to_pypi))
