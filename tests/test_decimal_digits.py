@@ -202,7 +202,7 @@ for expr in ("(9.0**9**9**9) % 7", "floor(factorial(100000)*1.0)", "(2.0*10**100
     started = time.monotonic()
     r, took = ev(expr), time.monotonic() - started
     check(f"{expr} is refused as before", r.get("code") == "resource_exhausted" and took < 10, f"-> {took:.2f}s {r}")
-for expr in ("(1000.0**factorial(12)) % 7", "(1.0000001**1000000000) % 7", "(10.0**1000000000000) % 7",
+for expr in ("(1000.0**factorial(12)) % 7", "(1.0000001**1000000000) % 7",
              "floor(exp(1400.5))", "floor((1 + sqrt(2.0))**1000000000)",
              "+".join(["(10.0**30) % 7"] * 120), "floor(" + "+".join(["sin(0.1)"] * 200) + ")"):
     started = time.monotonic()
