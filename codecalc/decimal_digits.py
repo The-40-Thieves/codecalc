@@ -347,8 +347,11 @@ class Watch:
             self._walk(self._tree)
         except Exception:
             return _sentence(["an operation here"], sure=False)
-        found = list(dict.fromkeys(self._wrong + self._unsure))
-        return _sentence(found, sure=not self._unsure) if found else None
+        wrong, unsure = list(dict.fromkeys(self._wrong)), list(dict.fromkeys(self._unsure))
+        if not wrong:
+            return _sentence(unsure, sure=False) if unsure else None
+        rest = ", ".join(f"another {name}" if name in wrong else name for name in unsure)
+        return _sentence(wrong, sure=True) + (f"; could not be checked: {rest}" if rest else "")
 
     def _walk(self, node) -> tuple:
         """`(exact value, whether a decimal went into it)`, checking every
