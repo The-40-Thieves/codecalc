@@ -1009,10 +1009,7 @@ if os.name != "nt":
 # A server gives itself back the rights a umask takes from its own user. The
 # programs it runs still make their files with the umask it was started with.
 if os.name != "nt":
-    import asyncio as _asyncio
-
     from codecalc import providers as _providers
-    from codecalc import server as _server
     from codecalc import sessions as _sessions
 
     _new_file = ("import os\nopen('new', 'w').close()\n"
@@ -1040,9 +1037,22 @@ if os.name != "nt":
         _routes.append(("node session", None, lambda: _in_session("javascript", _new_file_node)))
     else:
         print("SKIP node session: a program's new file has the starting umask (no node)")
-    for _route, _binary, _run in _routes:
+    _cases = [(*_route, ((0o222, "0o444"), (0o022, "0o644"))) for _route in _routes]
+    # What a compiler makes is codecalc's own: it has to be startable at a umask
+    # that takes the right to execute. The program it becomes has the umask again.
+    _new_file_c = ("#include <fcntl.h>\n#include <stdio.h>\n#include <sys/stat.h>\n"
+                   "int main(void) {\n    struct stat s;\n    open(\"new\", O_CREAT | O_WRONLY, 0777);\n"
+                   "    stat(\"new\", &s);\n    printf(\"0o%o\\n\", s.st_mode & 0777);\n}\n")
+    if _shutil.which("gcc"):
+        for _name, _binary in (("fallback", None), ("rust", _saved_rust)):
+            if _name == "fallback" or _binary:
+                _cases.append((f"{_name}, compiled", _binary, lambda: _ex.execute("c", _new_file_c),
+                               ((0o111, "0o666"), (0o100, "0o677"), (0o022, "0o755"))))
+    else:
+        print("SKIP a compiled program at a umask that takes execution (no gcc)")
+    for _route, _binary, _run, _masks in _cases:
         _ex._rust = _binary
-        for _bits, _want in ((0o222, "0o444"), (0o022, "0o644")):
+        for _bits, _want in _masks:
             _umask = os.umask(_bits)
             try:
                 _server._keep_owner_rights()

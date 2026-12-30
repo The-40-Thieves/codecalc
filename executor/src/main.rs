@@ -1097,6 +1097,21 @@ fn run_step(
         no_net_applied = platform::apply_no_net(&mut cmd, &exe_dir);
     }
 
+    // The program that the compiler makes is started next, so its files keep the
+    // owner's rights whatever the umask. The program itself gets the umask as it is.
+    #[cfg(unix)]
+    if tag == "compile" {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `umask` is async-signal-safe and cannot fail.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mask = libc::umask(0o077);
+                libc::umask(mask & !0o700);
+                Ok(())
+            });
+        }
+    }
+
     let resolved = resolve_limits(limits);
     let waited = match platform::spawn_and_wait(cmd, &resolved, raw_stdio) {
         Ok(w) => w,

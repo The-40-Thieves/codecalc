@@ -283,13 +283,16 @@ def nproc_limit() -> int:
     return tasks + headroom if tasks is not None else FALLBACK_NPROC_LIMIT
 
 
-def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0):
+def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0, *,
+            builds: bool = False):
     """preexec_fn applying rlimits, or None where there are no rlimits to apply.
 
     Windows has no setrlimit and no fork, so there is nothing to hook: the
     fallback executor there gets a wall-clock timeout and a process-tree kill
     and nothing else. The Rust executor is the one that carries real limits on
     Windows (a Job Object), which is why `backend()` matters more there.
+
+    `builds` also takes out of the child's umask what it takes from the owner.
     """
     if IS_WINDOWS:
         return None
@@ -305,6 +308,8 @@ def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0):
     mem = max_memory_mb * 1024 * 1024 if max_memory_mb > 0 else AS_LIMIT_BYTES
 
     def _apply():
+        if builds:
+            os.umask(os.umask(0o077) & ~0o700)
         try:
             resource.setrlimit(resource.RLIMIT_CPU, (cpu,) * 2)
             resource.setrlimit(resource.RLIMIT_AS, (mem,) * 2)
@@ -709,7 +714,10 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
               max_memory_mb: int = 0, max_cpu: int = 0,
               max_output_bytes: int = MAX_OUTPUT_BYTES,
               pythonpath: str | None = None,
-              extra_env: dict[str, str] | None = None) -> tuple[int, bytes, bytes, bool, int]:
+              extra_env: dict[str, str] | None = None,
+              builds: bool = False) -> tuple[int, bytes, bytes, bool, int]:
+    # `builds`: this is the compiler. The program it makes is started next, so
+    # its files keep the owner's rights whatever the umask.
     # NOTE: preexec_fn is unsafe under threads (PLW1509) — this is the PYTHON
     # FALLBACK path only, used when the Rust binary is absent. It serializes
     # spawns with a lock to avoid concurrent fork+preexec races; the production
@@ -734,7 +742,7 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
-            "preexec_fn": _limits(timeout, max_memory_mb, max_cpu),
+            "preexec_fn": _limits(timeout, max_memory_mb, max_cpu, builds=builds),
         }
         if IS_WINDOWS:
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -1579,7 +1587,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                 # the workdir root.
                 rc, out, err, to, _, compile_drain_error, compile_seen = _run_step(
                     argv, run_dir_s, timeout, "", max_memory_mb, max_cpu, cap,
-                    pythonpath=workdir, extra_env=node_extra_env)
+                    pythonpath=workdir, extra_env=node_extra_env, builds=True)
             except OSError as exc:
                 # The compiler binary itself is missing or not executable.
                 # Unhandled, this escaped as a raised exception instead of the
