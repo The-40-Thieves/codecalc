@@ -1163,9 +1163,12 @@ class RemoteStrictExecutionProvider:
         except Exception as exc:
             no_connection, no_docker = _no_connection(exc), _says_no_docker(exc)
             no_reply = _no_reply(exc) and not no_docker
+            no_such_run = _says_no_such_run(exc)
+            if isinstance(exc, HTTPError):
+                exc.close()  # the connection too, whatever is left of the body
             raise ProviderOperationFailure(
                 self.provider_id, operation, unreachable=no_connection,
-                no_reply=no_reply, no_such_run=_says_no_such_run(exc),
+                no_reply=no_reply, no_such_run=no_such_run,
                 reason=("the service cannot be reached" if no_connection
                         else "the service did not answer" if no_reply
                         else "the service answered that it could not use Docker" if no_docker

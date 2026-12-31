@@ -932,7 +932,8 @@ def test_a_service_without_docker_is_not_a_service_that_is_silent() -> None:
                    "could not use Docker" in str(exc))
         check(f"{label}: {'no answer' if silent else 'an answer, which names Docker'}",
               got == (False, silent, False, silent, not silent), got)
-        check(f"{label}: its body is not read", not body.asked)
+        check(f"{label}: its body is not read, and closed", not body.asked and body.closed,
+              (body.asked, body.closed))
 
 
 def test_a_refusal_is_read_up_to_a_limit() -> None:
