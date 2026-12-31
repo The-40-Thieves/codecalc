@@ -68,7 +68,7 @@ for path in sorted(REPO.rglob("*")):
     if rel.parts[0] in SKIP_ROOT_DIRS:
         continue
     scanned += 1
-    for lineno, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+    for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         for pattern, what in PATTERNS:
             m = pattern.search(line)
             if m:
