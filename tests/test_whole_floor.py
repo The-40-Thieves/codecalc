@@ -161,6 +161,12 @@ for expr, want in (("((44*31)/6055) // (-13544976680214668)", "-1"), ("(-1/2) //
                    ("13080615197.73 // 0.01", "1308061519773"), ("(-0.3) // (-2e-14)", "15000000000000"),
                    # 83.0e28 is not held exactly, though it has bits to spare.
                    ("830000000000000000000000000000 // 83.0e28", "1"), ("83.0e28 // 830000000000000000000000000000", "1"),
+                   ("83.0e28 // (+83.0e28)", "1"), ("(-(-830000000000000000000000000000)) // (-83.0e28)", "-1"),
+                   ("floor(830000000000000000000000000000 // 83.0e28)", "1"),
+                   ("Mod(830000000000000000000000000000 // 83.0e28, 7)", "1"),
+                   ("x + 830000000000000000000000000000 // 83.0e28", "x + 1"),
+                   # Computed and held exactly, though its digits read back as the same decimal.
+                   ("(2.0**73) // 1", "9444732965739290427392"), ("(-2.0**73) // 1", "-9444732965739290427392"),
                    ("(2.0**70) // 1", "1180591620717411303424"), ("9007199254740993 // 2.0", "4503599627370496"),
                    ("10.0**30 // 7", "142857142857142857142857142857"),
                    ("frac(-1/10**20)", "99999999999999999999/100000000000000000000")):
@@ -212,6 +218,17 @@ got = random_decimals(2, 1500, 1)
 check(f"{got['answered']} of computed decimals, {len(got['wrong'])} wrong and each with a note",
       got["answered"] > 300 and not got["silent"], f"-> {got['silent'][:3]}")
 
+wrong = []
+for n in range(1, 200):
+    a, b = f"2.0**{n}", f"2.0**{max(n - n % 40, 1)}"
+    for left, truth in ((a, 2**n), (f"-{a}", -(2**n)), (f"{a} + {b}", 2**n + 2 ** max(n - n % 40, 1)),
+                        (f"{a}*{b}", 2 ** (n + max(n - n % 40, 1)))):
+        for right in (1, 3):
+            r = logic._evaluate_expression(f"({left}) // {right}")
+            if not r["ok"] or int(r["simplified"]) != truth // right or "note" in r:
+                wrong.append((left, right, r))
+check("powers of two, their sums and products are exact", not wrong, f"-> {len(wrong)} {wrong[:2]}")
+
 # ═══ no error without text ════════════════════════════════════════════════
 got = safe_expr._parse_failure(MemoryError())
 check("a parse that runs out of memory says so", got == (
@@ -245,8 +262,9 @@ r = server.compare_threshold("pi", ">", "sin(3)")
 check("both sides are named", r.get("approximated") == ["sin", "pi"] and r["exact"] is False, f"-> {r}")
 whole = exact._eval_exact("sin(3) + pi")
 check("in the words calc_exact uses", r.get("note") == whole["note"], f"-> {r}")
-for name in ("sin", "pi"):
-    check(f"the note names {name}", name in r["note"].split(";")[0], f"-> {r['note']}")
+check("the note names both, and says of both only what holds for both", r["note"] == (
+    "sin has no exact rational form, and pi is irrational; the values used are binary64 approximations, "
+    "so this result is NOT exact"), f"-> {r['note']}")
 r = server.compare_threshold("1/25", ">", "0.05")
 check("an exact comparison looks as it did", set(r) - {"contract_version"} == {
     "ok", "a", "b", "op", "holds", "difference", "shortfall"}, f"-> {r}")

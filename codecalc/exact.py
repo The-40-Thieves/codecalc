@@ -379,9 +379,10 @@ def _disclosure(approx_consts: list[str], float_funcs: list[str]) -> dict:
     consts = f"{', '.join(approx_consts)} is irrational"
     if not approx_consts:
         note = f"{funcs}; the value shown is the exact rational of a binary64 approximation"
+    elif not float_funcs:
+        note = f"{consts}; the value used is the exact rational form of its binary64 approximation"
     else:
-        note = (f"{f'{funcs}, and {consts}' if float_funcs else consts}; the value used is the "
-                "exact rational form of its binary64 approximation")
+        note = f"{funcs}, and {consts}; the values used are binary64 approximations"
     return {"approximated": [*float_funcs, *approx_consts], "note": f"{note}, so this result is NOT exact"}
 
 

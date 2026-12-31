@@ -140,14 +140,18 @@ fn disclose(floats: &BTreeSet<&str>, consts: &BTreeSet<&str>, out: &mut Object) 
                  binary64 approximation, so this result is NOT exact",
                 join(floats)
             )
-        } else {
-            let mut what = format!("{} is irrational", join(consts));
-            if !floats.is_empty() {
-                what = format!("{} has no exact rational form, and {what}", join(floats));
-            }
+        } else if floats.is_empty() {
             format!(
-                "{what}; the value used is the exact rational form of its binary64 \
-                 approximation, so this result is NOT exact"
+                "{} is irrational; the value used is the exact rational form of its binary64 \
+                 approximation, so this result is NOT exact",
+                join(consts)
+            )
+        } else {
+            format!(
+                "{} has no exact rational form, and {} is irrational; the values used are \
+                 binary64 approximations, so this result is NOT exact",
+                join(floats),
+                join(consts)
             )
         },
     );

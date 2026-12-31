@@ -28,14 +28,14 @@ QUOTIENT = "_quotient"
 #: `safe_expr.MAX_NUMERIC_DIGITS`.
 _MAX_BITS = 13_300
 
-#: A computed decimal with this many bits left over has no rounding in it.
+#: A computed decimal with this many bits left over is taken to have no rounding in it.
 _SPARE_BITS = 8
 
 _ROUNDING = ("floor", "ceiling", "frac", "Mod", "Integer")
 
 
-def quotient(a, b):
-    """`a // b`."""
+def quotient(a, b, digits=(None, None)):
+    """`a // b`. `digits` has the text of each side that is a decimal literal."""
     from sympy import Float, Integer, Number
 
     if (isinstance(a, int) and isinstance(b, int)) or isinstance(a, bool) or isinstance(b, bool):
@@ -46,27 +46,27 @@ def quotient(a, b):
             and left.is_finite and right.is_finite and right != 0):
         if left.is_Rational and right.is_Rational:
             return Integer((left.p * right.q) // (left.q * right.p))
-        return _decimal_quotient(left, right)
+        return _decimal_quotient(left, right, digits)
     return a // b
 
 
-def _decimal_quotient(left, right):
-    """The floor where at least one side is a decimal. A decimal that was typed
-    stands for its digits: 0.01 is 1/100, though it is held as a little more. One
-    that was computed has only the digits that are left, and there SymPy's own
+def _decimal_quotient(left, right, digits):
+    """The floor where at least one side is a decimal. A literal stands for its
+    digits: 0.01 is 1/100, though it is held as a little more. A decimal that was
+    computed has only what is left, and if that is not exact, SymPy's own
     division is right more often than the floor of what is held."""
-    from sympy import Integer
+    from sympy import Integer, Rational
 
-    exact = [_typed(v) for v in (left, right)]
+    exact = [Rational(text) if text else _computed(v) for v, text in zip((left, right), digits, strict=True)]
     if None in exact:
         return left // right
     quotient = exact[0] / exact[1]
     return Integer(quotient.p // quotient.q)
 
 
-def _typed(value):
+def _computed(value):
     """The fraction that a number stands for; None for a decimal that was
-    computed, which its own digits do not give back."""
+    rounded and that its own digits do not give back."""
     from sympy import Float, Rational
 
     if value.is_Rational:
@@ -74,13 +74,34 @@ def _typed(value):
     _, _, exponent, bits = value._mpf_
     if abs(exponent) > _MAX_BITS:
         return None
-    # The digits come first: 83.0e28 has bits to spare and is held as a little more.
-    digits = str(value)
-    if Float(digits, precision=value._prec) == value:
-        return Rational(digits)
     if bits <= value._prec - _SPARE_BITS or 0 <= exponent <= value._prec - bits:
-        return Rational(value)  # computed, and held exactly: 2.0**70
+        return Rational(value)  # held exactly
+    digits = str(value)
+    return Rational(digits) if Float(digits, precision=value._prec) == value else None
+
+
+def _digits(node) -> str | None:
+    """The text of a decimal literal with its signs, None for anything else."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        text = _digits(node.operand)
+        if text and isinstance(node.op, ast.USub):
+            return text[1:] if text.startswith("-") else f"-{text}"
+        return text
+    if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Float" and len(node.args) == 1:
+        text = getattr(node.args[0], "value", None)
+        return text if isinstance(text, str) else None
     return None
+
+
+def quotient_of(*digits):
+    """What `a // b` calls: `quotient`, knowing which side is a literal. Only the
+    source tells that; the value of 83.0e28 looks like a computed one."""
+    return functools.partial(quotient, digits=digits)
+
+
+def quotient_call(name: str, node) -> ast.Call:
+    """`name('0.5', None)`, for `quotient_of` under that name and the sides of `node`."""
+    return ast.Call(ast.Name(name, ast.Load()), [ast.Constant(_digits(side)) for side in (node.left, node.right)], [])
 
 
 class _FloorDivision(ast.NodeTransformer):
@@ -88,7 +109,7 @@ class _FloorDivision(ast.NodeTransformer):
         # Not generic_visit, which is one more frame for each level of a sum.
         node.left, node.right = self.visit(node.left), self.visit(node.right)
         if isinstance(node.op, ast.FloorDiv):
-            return ast.Call(ast.Name(QUOTIENT, ast.Load()), [node.left, node.right], [])
+            return ast.Call(quotient_call(QUOTIENT, node), [node.left, node.right], [])
         return node
 
 
@@ -161,7 +182,7 @@ def _without_decimals(args):
 def corrected(names: dict, *, undone: bool = False) -> dict:
     """`names` for one evaluation, with the corrections in it. `undone` is for
     the parse that leaves arithmetic undone."""
-    names[QUOTIENT] = quotient
+    names[QUOTIENT] = quotient_of
     names["mod_inverse"] = _Corrected(names["mod_inverse"], _without_decimals)
     if undone:
         for name in _ROUNDING:
