@@ -2391,11 +2391,12 @@ def catalog() -> list[dict]:
     return langs
 
 
-def probe() -> dict:
-    """Runtime availability per language (uses the Rust --probe when present)."""
+def probe(timeout: float = 15) -> dict:
+    """Runtime availability per language (uses the Rust --probe when present, and
+    waits `timeout` seconds for it)."""
     if _rust:
         try:
-            proc = subprocess.run([_rust, "--probe"], capture_output=True, timeout=15)
+            proc = subprocess.run([_rust, "--probe"], capture_output=True, timeout=timeout)
             data = json.loads(proc.stdout.decode())
             if isinstance(data, dict):
                 return data
