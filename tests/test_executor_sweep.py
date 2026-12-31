@@ -974,6 +974,23 @@ finally:
 check("a version check with no folder to run in is no evidence against the runtime",
       _got[0] is None and "not probed" in (_got[1] or "") and _got[2:4] == (False, True),
       f"-> {_got}")
+# Outside its job object a program could not be ended with what it started.
+if os.name == "nt":
+    (_there / "lua.bat").write_text(f'@echo ran>"{_there}\\ran"\r\n@echo version 7\r\n',
+                                    encoding="utf-8")
+    for _name, _answer in (("_create_windows_job", None), ("_assign_windows_job", False)):
+        _saved_job = getattr(doctor.guarded, _name)
+        setattr(doctor.guarded, _name, lambda *_a, _answer=_answer: _answer)
+        try:
+            _got = doctor._probe_version("lua", str(_there / "lua.bat"))
+        finally:
+            setattr(doctor.guarded, _name, _saved_job)
+        check(f"a version check without its job does not start the runtime ({_name})",
+              _got[0] is None and "not probed" in (_got[1] or "") and _got[2:4] == (False, True)
+              and not (_there / "ran").exists(), f"-> {_got}")
+        (_there / "ran").unlink(missing_ok=True)
+    _got = set(pathlib.Path(tempfile.gettempdir()).glob("codecalc-probe-*")) - _probe_folders
+    check("...and leaves no folder", not _got, f"-> {_got}")
 
 # Where no batch file is started, one does not hide a program further on the path.
 if os.name == "nt":
@@ -1016,6 +1033,11 @@ if os.name == "nt":
               not _got.spawned and "is a batch file" in (_got.error or "")
               and not runtimes._on_path("only")
               and packages._manager("only") == str(_first / "only.cmd"), f"-> {_got}")
+        (_first / "npm.cmd").write_text(f'@echo ran>"{_there}\\npm-ran"\r\n', encoding="utf-8")
+        _got = packages.install("node", "left-pad", workdir=str(_there))
+        check("an install that finds only npm.cmd says why it does not start",
+              _got.get("ok") is False and "npm.cmd is a batch file" in _got.get("error", "")
+              and not (_there / "npm-ran").exists(), f"-> {_got}")
         for _label in ("a session worker with no program says why", "...or that does not start"):
             _before = _proto_files()
             for _tool in ("python3", "node"):
@@ -1101,11 +1123,17 @@ else:
         _script_only = _tool_folder("script", lua="#!/bin/sh\n", lua_js="1\n")
         _amp = _tool_folder("a&b", lua_bat=_echo)
         # Laid out as Kotlin is: the batch file in `bin`, what it needs in `lib`.
+        # And a tool of another kind beside it, which needs its own folder only.
         _dist = _tool_folder("dist")
         for _part in ("bin", "lib"):
             (_dist / _part).mkdir()
-        (_dist / "bin" / "lua.bat").write_bytes(b'@type "%~dp0..\\lib\\data.txt"\r\n')
-        (_dist / "lib" / "data.txt").write_text("from lib")
+        (_dist / "bin" / "kotlinc.bat").write_bytes(
+            b'@copy /y "%~dp0..\\lib\\kotlin-compiler.jar" "%~4"\r\n')
+        (_dist / "bin" / "java.bat").write_bytes(b'@type "%~2"\r\n')
+        (_dist / "bin" / "lua.bat").write_bytes(b'@type "%~dp0own.txt"\r\n')
+        (_dist / "bin" / "own.txt").write_text("from its own folder")
+        (_dist / "lib" / "kotlin-compiler.jar").write_text("from lib")
+        _every_app = "*S-1-15-2-1"
         for _nr, (_label, _bin, _setting, _token) in enumerate(_routes):
             executor._rust = _bin
             os.environ.pop("CODECALC_WIN_JOB_AT_CREATION", None)
@@ -1130,11 +1158,27 @@ else:
             os.environ["PROGRAMFILES"] = _pf
             check(f"{_label}: ...nor where Windows lets app containers read",
                   _row["status"] == "installed" and not _row.get("detail"), f"-> {_row}")
+            for _acl, _args, _open in (
+                    ("open to them", [(_dist, "/grant", _every_app + ":(OI)(CI)RX")], True),
+                    # Windows passes over a deny entry for app containers.
+                    ("open to them, with a deny entry",
+                     [(_dist / "lib", "/deny", _every_app + ":(OI)(CI)R")], True),
+                    ("closed to app containers",
+                     [(_dist / "lib", "/remove", _every_app), (_dist, "/remove", _every_app)], False)):
+                for _target, *_change in _args:
+                    subprocess.run([str(_system / "icacls.exe"), str(_target), *_change],
+                                   capture_output=True, check=True)
+                _listed, _row, _ran = _three_answers(_dist / "bin", "kotlin", "x")
+                _runs = "from lib" in (_ran.get("stdout") or "")
+                check(f"{_label}: Kotlin is listed where it runs, its `lib` {_acl}",
+                      _listed == _runs == (_row["status"] == "installed")
+                      == (_open or "AppContainer" not in _label)
+                      and (_runs or "Program Files" in (_row.get("detail") or "")),
+                      f"-> {_listed} {_row} {_ran.get('stdout')!r} {_ran.get('stderr')!r}")
             _listed, _row, _ran = _three_answers(_dist / "bin", "lua", "x")
-            _runs = "from lib" in (_ran.get("stdout") or "")
-            check(f"{_label}: a batch file that needs the folder beside its own is listed where it runs",
-                  _listed == _runs == (_row["status"] == "installed") == ("AppContainer" not in _label)
-                  and (_runs or "Program Files" in (_row.get("detail") or "")),
+            check(f"{_label}: a batch file beside a `lib` that it does not need is listed and runs",
+                  _listed and _row["status"] == "installed"
+                  and "from its own folder" in (_ran.get("stdout") or ""),
                   f"-> {_listed} {_row} {_ran.get('stdout')!r} {_ran.get('stderr')!r}")
             _listed, _row, _ran = _three_answers(_script_only, "lua", "x")
             check(f"{_label}: files Windows cannot start are no runtime",

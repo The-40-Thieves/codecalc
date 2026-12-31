@@ -1335,6 +1335,35 @@ try:
 except ImportError:
     print("SKIP empty-grammar-cache (parsing extra not installed)")
 
+# In the AppContainer the binary is asked about batch files: once, and within the
+# budget of a deep report.
+_asked = []
+_real = {(o, n): getattr(o, n) for o, n in (
+    (doctor, "_runtime_status"), (doctor, "_probe_version"), (executor, "probe"),
+    (executor, "_rust"), (executor, "_strict_profile_requested"))}
+doctor._runtime_status = lambda cmd: ("installed", f"/nowhere/{cmd}.bat", None)
+doctor._probe_version = lambda *_a, **_k: (None, "a stand-in", True, False, 0.0)
+executor.probe = lambda timeout=15: _asked.append(timeout) or {"lua": False}
+executor._rust = "codecalc-exec"
+executor._strict_profile_requested = lambda: True
+try:
+    _rows = {}
+    for _how, _kw in (("plain", {}), ("deep", {"deep": True, "deep_budget_s": 5.0}),
+                      ("spent", {"deep": True, "deep_budget_s": 0.0})):
+        _asked.clear()
+        _lua = next(r for r in doctor.report(**_kw)["runtimes"] if r["name"] == "lua")
+        _rows[_how] = (list(_asked), _lua["status"], "cannot read" in (_lua.get("detail") or ""))
+finally:
+    for (_o, _n), _value in _real.items():
+        setattr(_o, _n, _value)
+check("one report asks the binary once about all batch files",
+      _rows["plain"] == ([15], "unhealthy", True), f"-> {_rows['plain']}")
+check("...within the budget of a deep report",
+      len(_rows["deep"][0]) == 1 and 0 < _rows["deep"][0][0] <= 5 and _rows["deep"][2],
+      f"-> {_rows['deep']}")
+check("...and not once it is spent", _rows["spent"][0] == [] and not _rows["spent"][2],
+      f"-> {_rows['spent']}")
+
 import shutil as _shutil
 
 _shutil.rmtree(_d, ignore_errors=True)

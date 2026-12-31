@@ -267,8 +267,8 @@ def _runtime_status(cmd: str) -> tuple[str, str | None, str | None]:
 
 
 #: For a batch file outside the folders that every app container can read. What it
-#: starts is not known here; the one layout that is (`bin` beside `lib`, measured
-#: with Kotlin 2.5.0) gets an answer of its own in `report`.
+#: starts is not known here; the one that is (Kotlin's compiler, measured with
+#: 2.5.0) gets an answer of its own in `report`.
 _BATCH_IN_APPCONTAINER = (
     "a batch file: the AppContainer can read its own folder. If the program it starts "
     "is in another one, a run works only if Windows lets app containers read that "
@@ -512,6 +512,7 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
     deep_start = time.monotonic()
     deadline = deep_start + budget_s if deep else None
     budget_skipped = 0
+    listed = None  # what the binary says is available, once it was asked
     runtimes = []
     for name in langs:
         cmd = primary_command(registry.LANGUAGES[name], name)
@@ -569,7 +570,11 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
         # file needs is a question about permissions, which it answers for the list.
         contained_batch = (status == "installed" and registry.is_batch_file(path or "")
                            and executor._strict_profile_requested() and executor._rust)
-        if contained_batch and not executor.probe().get(name, True):
+        if contained_batch and listed is None and not _budget_spent(deadline):
+            # Once for the whole report: one answer covers every language.
+            listed = executor.probe(timeout=15 if deadline is None else
+                                    min(15, max(0.1, deadline - time.monotonic())))
+        if contained_batch and not (listed or {}).get(name, True):
             status, path_detail = "unhealthy", (
                 f"{_NOT_A_FILE}: in the AppContainer {_shown(Path(path))} cannot read the "
                 "folders beside its own. Install it under Program Files, where Windows "
@@ -1004,8 +1009,8 @@ _PROBE_TIMEOUT_S: dict[str, float] = {
 }
 
 
-class _NoPlace(Exception):
-    """There is no folder for a version check to run in."""
+class _NotChecked(Exception):
+    """A version check could not be set up here, which says nothing about the runtime."""
 
 
 def _remove_folder(folder: str) -> None:
@@ -1035,7 +1040,7 @@ def _run_check(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
             out = cleanup.enter_context(tempfile.TemporaryFile())
             err = cleanup.enter_context(tempfile.TemporaryFile())
         except OSError as exc:
-            raise _NoPlace(str(exc)) from exc
+            raise _NotChecked(str(exc)) from exc
         windows = os.name == "nt"
         # Suspended, so that it is in the job before it can start anything.
         group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED}
@@ -1044,11 +1049,14 @@ def _run_check(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
         job = guarded._create_windows_job(0)
         child = None
         try:
+            if windows and not job:
+                raise _NotChecked("Windows gave no job object to end it with")
             child = subprocess.Popen(**how, **group, stdin=subprocess.DEVNULL,
                                      stdout=out, stderr=err)
             if windows:
                 import ctypes
-                guarded._assign_windows_job(job, child)
+                if not guarded._assign_windows_job(job, child):
+                    raise _NotChecked("Windows did not put it in a job object")
                 ctypes.windll.ntdll.NtResumeProcess(ctypes.c_void_p(int(child._handle)))
             child.wait(timeout)
         finally:
@@ -1163,7 +1171,7 @@ def _probe_version(command: str, path: str | None, deadline: float | None = None
         try:
             proc = _run_check([path, flag], attempt_timeout)
             break
-        except _NoPlace as exc:
+        except _NotChecked as exc:
             # Says nothing about the runtime, so like a timeout it is no evidence.
             return None, f"{command} {flag}: not probed, {exc}", False, True, None
         except subprocess.TimeoutExpired:
