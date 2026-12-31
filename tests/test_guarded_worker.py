@@ -163,8 +163,9 @@ def inherited_hard_limits() -> None:
               "memory_limit_clamped_to_hard_rlimit" in r.get("unenforced", []), f"-> {r.get('unenforced')}")
 
     r = under("CPU", 3600, "fallback()")
+    # Only the CPU limit: a machine's own process limit can be below what is asked.
     check("a hard limit above what is asked is not reported",
-          r.get("ok") is True and not [u for u in r["unenforced"] if "clamped" in u or "not_set" in u],
+          r.get("ok") is True and not [u for u in r["unenforced"] if u.startswith("cpu_limit")],
           f"-> {r}")
 
 
