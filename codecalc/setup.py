@@ -648,6 +648,13 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
     # A `--write` that did not write makes the verdict `not-ready`: a script
     # must not read exit 0 as "configured".
     unwritten: list[str] = []
+    # Before anything is written. The canaries run a fixed program outside the policy,
+    # so they cannot show this.
+    try:
+        capabilities.policy_from_env()
+    except ValueError as exc:
+        unwritten.append(f"the server does not start with this setting, so nothing was written: {exc}")
+        do_write = False
     # Auto-detection that could not see every candidate may have picked the
     # wrong client, so it reports and does not write.
     guessed = do_write and client is None and bool(detected["unreadable"])
@@ -728,12 +735,6 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
       f"{'passed' if ec['ok'] else 'FAILED — ' + str(ec['result'])}")
     p(f"{'✓' if ee['ok'] else '✗'} canary: evaluate_expression "
       f"{'passed' if ee['ok'] else 'FAILED — ' + str(ee['result'])}")
-
-    # The canaries run a fixed program outside the policy, so they cannot show this.
-    try:
-        capabilities.policy_from_env()
-    except ValueError as exc:
-        unwritten.append(f"the server does not start with this setting: {exc}")
 
     # 8. security level
     p(f"\n  security: default rlimit sandbox is ALWAYS on "
