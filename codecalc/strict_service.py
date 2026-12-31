@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from . import __version__
-from .providers import PROVIDER_INTERFACE_VERSION, _redact_secrets
+from .providers import PROVIDER_INTERFACE_VERSION, REASON_HEADER, _redact_secrets
 from .strict_runtime import (
     _RUN_ID,
     ENFORCEMENT_CONTROLS,
@@ -95,6 +95,7 @@ NO_SUCH_RUN = "no_such_run"
 
 #: The `reason` of a 503 for a cancel that Docker could not carry out. It tells a
 #: client that the service itself answered, and not a gateway in its place.
+#: It is also in a header, so that the client need not wait for the body.
 DOCKER_UNAVAILABLE = "docker_unavailable"
 
 #: The `reason` of the 409 for an execute whose run was declared over before it.
@@ -729,6 +730,8 @@ class _StrictRequestHandler(BaseHTTPRequestHandler):
         self.send_response(int(status))
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        if status == HTTPStatus.SERVICE_UNAVAILABLE and payload.get("reason") == DOCKER_UNAVAILABLE:
+            self.send_header(REASON_HEADER, DOCKER_UNAVAILABLE)
         self.end_headers()
         self.wfile.write(data)
 

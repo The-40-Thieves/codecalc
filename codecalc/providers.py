@@ -915,6 +915,9 @@ _EXECUTE_OVERHEAD_S = 65
 #: health and may have to connect before that.
 MANAGED_RUN_OVERHEAD_S = 120
 
+#: The strict service names the `reason` of a 503 in this header too.
+REASON_HEADER = "X-Codecalc-Reason"
+
 #: How much of a refusal's body is read; the service's own are far shorter.
 _MAX_REFUSAL_BYTES = 64 * 1024
 
@@ -933,19 +936,25 @@ def _no_reply(failure: Exception) -> bool:
     return isinstance(failure, OSError) and not _no_connection(failure)
 
 
-def _stated_reason(failure: Exception) -> str | None:
-    """The fixed `reason` in the strict service's own 404 or 503. The status alone
-    will not do: a wrong base URL answers 404 too, and a gateway 503."""
-    known = {404: "no_such_run", 503: "docker_unavailable"}
-    if not isinstance(failure, HTTPError) or failure.code not in known:
-        return None
+def _says_no_such_run(failure: Exception) -> bool:
+    """Whether the strict service answered that it has no such run. The status
+    alone will not do: a wrong base URL answers 404 too."""
+    if not isinstance(failure, HTTPError) or failure.code != 404:
+        return False
     try:
         with failure:
             body = failure.read(_MAX_REFUSAL_BYTES)
-        reason = json.loads(body).get("reason")
+        return json.loads(body).get("reason") == "no_such_run"
     except Exception:  # cut off, not JSON, nested too deeply: it does not say so
-        return None
-    return reason if reason == known[failure.code] else None
+        return False
+
+
+def _says_no_docker(failure: Exception) -> bool:
+    """Whether a 503 is the strict service's own, about Docker. By a header: a
+    gateway answers 503 too, and may take any time to send the body."""
+    return (isinstance(failure, HTTPError) and failure.code == 503
+            and failure.headers is not None
+            and failure.headers.get(REASON_HEADER) == "docker_unavailable")
 
 
 class RemoteStrictExecutionProvider:
@@ -1152,12 +1161,11 @@ class RemoteStrictExecutionProvider:
         try:
             self._transport(method, path, dict(self._headers), payload, timeout)
         except Exception as exc:
-            stated, no_connection = _stated_reason(exc), _no_connection(exc)
-            no_docker = stated == "docker_unavailable"
+            no_connection, no_docker = _no_connection(exc), _says_no_docker(exc)
             no_reply = _no_reply(exc) and not no_docker
             raise ProviderOperationFailure(
                 self.provider_id, operation, unreachable=no_connection,
-                no_reply=no_reply, no_such_run=stated == "no_such_run",
+                no_reply=no_reply, no_such_run=_says_no_such_run(exc),
                 reason=("the service cannot be reached" if no_connection
                         else "the service did not answer" if no_reply
                         else "the service answered that it could not use Docker" if no_docker

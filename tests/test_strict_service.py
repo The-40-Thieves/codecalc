@@ -1173,6 +1173,39 @@ def test_cancel_while_the_daemon_is_down_is_a_503() -> None:
           and answer.get("cancelled") is False and docker.containers["some-run"] == "running",
           f"-> {status} {answer}")
 
+    class GoneMeanwhile(FakeDocker):
+        def __call__(self, argv, **kwargs):
+            answer = super().__call__(argv, **kwargs)
+            if argv[1] == "kill":
+                del self.containers["some-run"]
+            return answer
+
+    docker = FakeDocker()
+    docker.down = True
+    server, url = serve(docker_runtime(docker))
+    try:
+        client(url).cancel("some-run")
+        why = ""
+    except providers.ProviderOperationFailure as exc:
+        why = str(exc)
+    finally:
+        server.shutdown()
+        server.server_close()
+    check("the client says that the service could not use Docker",
+          "could not use Docker" in why, f"-> {why!r}")
+
+    for state in ("created", "exited"):
+        docker = GoneMeanwhile()
+        docker.containers["some-run"] = state
+        server, url = serve(docker_runtime(docker))
+        try:
+            status, answer = _ask(url, "/v1/runs/some-run/cancel")
+        finally:
+            server.shutdown()
+            server.server_close()
+        check(f"cancel of a {state} container that is removed meanwhile: there is no such run",
+              status == 404 and answer.get("reason") == "no_such_run", f"-> {status} {answer}")
+
     docker = FakeDocker()
     docker.containers["some-run"] = "foreign"
     server, url = serve(docker_runtime(docker))
@@ -1301,8 +1334,8 @@ def test_a_slow_recovery_holds_up_no_request() -> None:
                 docker.go_on.set()
                 thread.join(20)
                 check("a stop does not wait for a slow Docker for long", took < 10, f"-> {took:.1f}s")
-                check("and nothing goes on to the next container", "old-2" in docker.containers,
-                      f"-> {docker.containers}")
+                check("and nothing is removed after it, not even the container it was asking about",
+                      set(docker.containers) == {"old-1", "old-2"}, f"-> {docker.containers}")
             thread.join(20)
             check(f"{ending}: no recovery thread is left", not thread.is_alive())
 

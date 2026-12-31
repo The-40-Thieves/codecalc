@@ -521,9 +521,11 @@ class DockerGVisorRuntime:
              self._name(run_id)],
             capture_output=True, text=True, timeout=10, check=False, shell=False,
         )
-        if state.returncode != 0 and not _says_absent(state.stderr):
+        if state.returncode != 0:
+            if _says_absent(state.stderr):  # removed since `kill`
+                raise StrictRunNotFound("no such strict container")
             raise StrictDockerUnavailable("Docker did not say whether the strict run was ended")
-        status = state.stdout.strip() if state.returncode == 0 else ""
+        status = state.stdout.strip()
         if status == "created":
             raise StrictRunNotStarted("the strict container has not been started")
         if status not in ("exited", "dead"):
@@ -598,16 +600,20 @@ class DockerGVisorRuntime:
         one is tried once more and then named like one that cannot be removed: a
         single bad container does not keep the service from working for ever.
 
-        `stopping` is asked before each container; once it is true, this raises.
+        `stopping` is asked before each Docker call but the first; once it is
+        true, this raises.
         """
+        def go_on() -> None:
+            if stopping():
+                raise StrictRuntimeUnavailable("the service is stopping")
+
         recovered: list[str] = []
         waiting = self._list_orphans()
         for last_try in (False, True):
             unanswered: dict[str, str] = {}
             for container in waiting:
-                if stopping():
-                    raise StrictRuntimeUnavailable("the service is stopping")
-                outcome, detail = self._recover_orphan(container)
+                go_on()
+                outcome, detail = self._recover_orphan(container, go_on)
                 if outcome is None:
                     unanswered[container] = detail
                 elif outcome:
@@ -616,6 +622,7 @@ class DockerGVisorRuntime:
                     self._say_left(container, detail)
             if not unanswered:
                 break
+            go_on()
             listed = self._list_orphans()  # raises if Docker is gone
             waiting = [c for c in unanswered if c in listed]
             if last_try:
@@ -641,14 +648,18 @@ class DockerGVisorRuntime:
         except OSError as exc:  # no such program, most often
             raise _docker_not_run(self.config.docker, exc) from None
         if proc is None or proc.returncode != 0:
+            said = ("Docker did not answer in time" if proc is None
+                    else " ".join((proc.stderr or "").split())[:300] or "Docker gave no reason")
             raise StrictRuntimeUnavailable(
-                "failed to enumerate owned strict containers for orphan recovery"
-            )
+                f"Docker could not enumerate the containers that belong to codecalc: {said}")
         return proc.stdout.split()
 
-    def _recover_orphan(self, container: str) -> tuple[bool | None, str]:
+    def _recover_orphan(
+        self, container: str, go_on: Callable[[], None]
+    ) -> tuple[bool | None, str]:
         """(True, run id) if it was removed; (False, why) if it stays, with no
-        reason where there is nothing to say; (None, why) if Docker did not say."""
+        reason where there is nothing to say; (None, why) if Docker did not say.
+        `go_on` raises if no further Docker call is to be made."""
         try:
             look = self._runner(
                 [self.config.docker, "inspect", "--format",
@@ -662,13 +673,17 @@ class DockerGVisorRuntime:
             labels = json.loads(look.stdout)
             if not isinstance(labels, dict) or labels.get(OWNER_LABEL) != OWNER_VALUE:
                 return False, ""  # lost our label since the filter matched — never touch it
+            go_on()
             removal = self._runner(
                 [self.config.docker, "rm", "--force", "--volumes", container],
                 capture_output=True, text=True, timeout=10, check=False, shell=False,
             )
             if removal.returncode == 0:
                 return True, str(labels.get(RUN_ID_LABEL) or container)
-            exists = not _says_absent(removal.stderr) and self._exists(container)
+            if _says_absent(removal.stderr):
+                return False, ""
+            go_on()
+            exists = self._exists(container)
             if exists is False:
                 return False, ""
             why = " ".join((removal.stderr or "").split()) or "docker rm failed"

@@ -904,12 +904,22 @@ def test_an_unreadable_refusal_is_a_failed_cancel() -> None:
 
 
 def test_a_service_without_docker_is_not_a_service_that_is_silent() -> None:
-    for label, body, silent in (
-            ("the service's own 503", b'{"reason": "docker_unavailable"}', False),
-            ("a gateway's 503", b"<html>no upstream</html>", True),
-            ("a 503 with another reason", b'{"reason": "maintenance"}', True)):
-        def transport(*_args, body=body):
-            raise urllib.error.HTTPError("http://x", 503, "no", {}, io.BytesIO(body))
+    """Told apart by a header: a gateway may never finish the body of its 503."""
+    class Body(io.BytesIO):
+        asked = False
+
+        def read(self, size=-1):
+            self.asked = True
+            return super().read(size)
+
+    for label, headers, silent in (
+            ("the service's own 503", {"X-Codecalc-Reason": "docker_unavailable"}, False),
+            ("a gateway's 503", {}, True),
+            ("a 503 with another reason", {"X-Codecalc-Reason": "maintenance"}, True)):
+        body = Body(b'{"reason": "docker_unavailable"}')
+
+        def transport(*_args, body=body, headers=headers):
+            raise urllib.error.HTTPError("http://x", 503, "no", headers, body)
 
         remote = providers.RemoteStrictExecutionProvider(
             client_platform="linux", base_url="http://127.0.0.1:1",
@@ -922,6 +932,7 @@ def test_a_service_without_docker_is_not_a_service_that_is_silent() -> None:
                    "could not use Docker" in str(exc))
         check(f"{label}: {'no answer' if silent else 'an answer, which names Docker'}",
               got == (False, silent, False, silent, not silent), got)
+        check(f"{label}: its body is not read", not body.asked)
 
 
 def test_a_refusal_is_read_up_to_a_limit() -> None:
