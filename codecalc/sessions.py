@@ -4247,7 +4247,8 @@ const limited = vm.createContext({ run: null });
 function textOf(thrown) {
   let text;
   limited.run = () => { text = String((thrown && thrown.stack) || thrown); };
-  try { vm.runInContext('run()', limited, { timeout: ERROR_TEXT_MS }); } catch { text = undefined; }
+  // Without `displayErrors`: Node reads `stack` of what `run` throws, after the time limit.
+  try { vm.runInContext('run()', limited, { timeout: ERROR_TEXT_MS, displayErrors: false }); } catch { text = undefined; }
   limited.run = null;
   return text === undefined ? 'an error that cannot be shown as text' : text;
 }
