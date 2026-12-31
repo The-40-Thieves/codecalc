@@ -89,7 +89,8 @@ check(
 )
 check(
     "the raw Windows spawn resolves the executable from the command PATH",
-    "resolve_command_program(cmd)" in creation_time_job_path
+    "to_wide(&launch.program" in creation_time_job_path
+    and "resolve_command_program(cmd)?" in WINDOWS_RS.split("fn launch(", 1)[1][:200]
     and "CreateProcessW(\n            program_w.as_ptr()" in creation_time_job_path,
     "-> a child environment block cannot control CreateProcessW executable lookup",
 )

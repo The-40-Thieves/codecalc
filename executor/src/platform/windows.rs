@@ -14,10 +14,10 @@
 //!   * `--no-net` — there is no LD_PRELOAD equivalent to hang a socket shim on.
 
 use std::io;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
@@ -32,8 +32,9 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, FreeSid, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce,
+    INHERIT_ONLY_ACE, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -49,13 +50,14 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetExitCodeProcess, InitializeProcThreadAttributeList, OpenThread,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, THREAD_SUSPEND_RESUME,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, THREAD_SUSPEND_RESUME, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
@@ -442,14 +444,7 @@ fn resolve_command_program(cmd: &Command) -> io::Result<PathBuf> {
         .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into())
         .to_string_lossy()
         .into_owned();
-    let mut names = vec![requested.clone()];
-    if requested.extension().is_none() {
-        for extension in pathext.split(';').filter(|extension| !extension.is_empty()) {
-            let mut name = requested.clone().into_os_string();
-            name.push(extension);
-            names.push(PathBuf::from(name));
-        }
-    }
+    let names = super::windows_names(&requested.to_string_lossy(), &pathext);
 
     // Each PATH directory crossed with each PATHEXT name, in order. The skip-
     // alias / prefer-real / fail-closed decision is `super::choose_runtime`,
@@ -459,7 +454,7 @@ fn resolve_command_program(cmd: &Command) -> io::Result<PathBuf> {
     let candidates = std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)));
-    match super::choose_runtime(candidates, |p| p.is_file(), is_app_execution_alias) {
+    match super::choose_runtime(candidates, is_startable_file, is_app_execution_alias) {
         super::RuntimeChoice::Found(program) => Ok(program),
         super::RuntimeChoice::OnlyAlias(alias) => Err(alias_refused_error(&alias)),
         super::RuntimeChoice::None => Err(io::Error::new(
@@ -470,6 +465,80 @@ fn resolve_command_program(cmd: &Command) -> io::Result<PathBuf> {
             ),
         )),
     }
+}
+
+/// Is `path` a file that a run can start? Not a batch file whose own path
+/// `cmd.exe` cannot take (`super::is_batch_path_usable`). The language list asks
+/// this too, so that both give the same answer.
+pub fn is_startable_file(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    path.is_file() && (!super::is_batch_file(&name) || super::is_batch_path_usable(&name))
+}
+
+/// The program to start for a `Command`, and the command line after its name.
+struct Launch {
+    program: PathBuf,
+    tail: String,
+}
+
+/// Programs are found on PATH, not in the current folder. Set on every run, not
+/// copied through the allowlist. Mirrored in codecalc/registry.py.
+const NO_CURRENT_FOLDER: &str = "NoDefaultCurrentDirectoryInExePath";
+
+/// Both launch routes take the program and its arguments from here, so neither
+/// can find another file than the language list did.
+///
+/// A batch file is started through `cmd.exe`, with a command line written for it.
+fn launch(cmd: &mut Command) -> io::Result<Launch> {
+    cmd.env(NO_CURRENT_FOLDER, "1");
+    let program = resolve_command_program(cmd)?;
+    let name = program.to_string_lossy();
+    if !super::is_batch_file(&name) {
+        let quoted: Vec<String> = cmd.get_args().map(super::quote_arg).collect();
+        let tail = quoted.join(" ");
+        return Ok(Launch { program, tail });
+    }
+    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
+    let cwd = cmd.get_current_dir().unwrap_or(Path::new(""));
+    let words = args.iter().map(|arg| arg.as_ref());
+    let tail = super::batch_command_tail(&name, words, &cwd.to_string_lossy())
+        .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
+    // Not COMSPEC: the environment does not choose which program this is.
+    let mut folder = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), folder.len() as u32) } as usize;
+    if len == 0 || len >= folder.len() {
+        return Err(io::Error::other("the Windows system folder has no name"));
+    }
+    let shell = PathBuf::from(String::from_utf16_lossy(&folder[..len])).join("cmd.exe");
+    // A batch file starts its own helpers through this one (`for /f`).
+    cmd.env("COMSPEC", &shell);
+    Ok(Launch {
+        program: shell,
+        tail,
+    })
+}
+
+/// `cmd` again for `Command::spawn`, with what `launch` decided. `Command` would
+/// look for a bare name itself: it adds only `.exe`, and goes on to this
+/// process's own PATH and the system folders.
+fn relaunch(cmd: &Command, launch: &Launch, stdio: super::RawStdio) -> io::Result<Command> {
+    // SAFETY: the caller keeps these handles open for the whole call.
+    let copy = |handle: isize| -> io::Result<Stdio> {
+        let handle = unsafe { BorrowedHandle::borrow_raw(handle as RawHandle) };
+        Ok(handle.try_clone_to_owned()?.into())
+    };
+    let mut again = Command::new(&launch.program);
+    again
+        .raw_arg(&launch.tail)
+        .env_clear()
+        .envs(cmd.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .stdin(copy(stdio.stdin)?)
+        .stdout(copy(stdio.stdout)?)
+        .stderr(copy(stdio.stderr)?);
+    if let Some(dir) = cmd.get_current_dir() {
+        again.current_dir(dir);
+    }
+    Ok(again)
 }
 
 // ── least-privilege AppContainer strict backend ──────────────────────────────
@@ -492,6 +561,9 @@ fn resolve_command_program(cmd: &Command) -> io::Result<PathBuf> {
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_EXECUTE: u32 = 0x2000_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
+/// FILE_GENERIC_READ and FILE_GENERIC_EXECUTE: what the first two become on a file.
+const FILE_READ: u32 = 0x0012_0089;
+const FILE_RUN: u32 = 0x0012_00A0;
 
 /// HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): the profile name is already
 /// registered, which is not an error — we derive its SID and reuse it.
@@ -775,6 +847,142 @@ fn grant_tree_explicit_read(sid: PSID, dir: &std::path::Path) -> io::Result<usiz
     Ok(failures)
 }
 
+/// Let a program that was created suspended run, or end it and say why not: it
+/// would otherwise be reported as a timeout, having never run. Closes `thread`,
+/// and `process` too where it fails.
+fn resume_or_end(process: HANDLE, thread: HANDLE) -> io::Result<()> {
+    let resumed = unsafe { ResumeThread(thread) };
+    let err = io::Error::last_os_error();
+    unsafe { CloseHandle(thread) };
+    if resumed != u32::MAX {
+        return Ok(());
+    }
+    unsafe {
+        TerminateProcess(process, 1);
+        WaitForSingleObject(process, 5000);
+        CloseHandle(process);
+    }
+    Err(err)
+}
+
+/// `(on this object, handed on to files and folders in it)`: the rights that `path`
+/// gives `sid`. Only entries that allow count: in the AppContainer Windows passes
+/// over one that denies `sid` (measured on Server 2025).
+fn rights_given(sid: PSID, path: &Path) -> io::Result<(u32, u32)> {
+    let path_w = to_wide(&path.to_string_lossy());
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    let _sd = SidBox(sd); // from LocalAlloc, like the SIDs that SidBox is for
+    let (mut here, mut handed_on) = (0, 0);
+    let Some(acl) = (unsafe { dacl.as_ref() }) else {
+        // No list at all lets every user in, but not an app container: it needs an
+        // entry that names it (measured on Server 2025).
+        return Ok((here, handed_on));
+    };
+    for index in 0..u32::from(acl.AceCount) {
+        let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+            continue;
+        }
+        let ace = ace as *const ACCESS_ALLOWED_ACE;
+        // Only ACCESS_ALLOWED_ACE_TYPE, which is 0, has this layout here.
+        let Some(entry) = (unsafe { ace.as_ref() }).filter(|ace| ace.Header.AceType == 0) else {
+            continue;
+        };
+        // From the pointer: the SID is longer than the struct says.
+        let sid_at = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        let ace_sid = ace.wrapping_byte_add(sid_at) as PSID;
+        if unsafe { EqualSid(ace_sid, sid) } == 0 {
+            continue;
+        }
+        let mut rights = entry.Mask;
+        for (generic, stands_for) in [
+            (GENERIC_READ, FILE_READ),
+            (GENERIC_EXECUTE, FILE_RUN),
+            (GENERIC_ALL, FILE_READ | FILE_RUN),
+        ] {
+            if rights & generic != 0 {
+                rights |= stands_for;
+            }
+        }
+        let flags = u32::from(entry.Header.AceFlags);
+        if flags & INHERIT_ONLY_ACE == 0 {
+            here |= rights;
+        }
+        if flags & SUB_CONTAINERS_AND_OBJECTS_INHERIT == SUB_CONTAINERS_AND_OBJECTS_INHERIT {
+            handed_on |= rights;
+        }
+    }
+    Ok((here, handed_on))
+}
+
+/// What Kotlin's compiler opens in its `lib` folder to compile a program: with any
+/// one of them closed it fails, and with the others closed it does not (measured
+/// with 2.5.0). The folder itself need not be open.
+const KOTLIN_OPENS: [&str; 7] = [
+    "kotlin-preloader.jar",
+    "kotlin-compiler.jar",
+    "kotlin-stdlib.jar",
+    "kotlin-reflect.jar",
+    "kotlin-script-runtime.jar",
+    "kotlinx-coroutines-core-jvm.jar",
+    "annotations-13.0.jar",
+];
+
+/// Is `program` a batch file that cannot do its work in the AppContainer?
+///
+/// Known for Kotlin alone, where it was measured: `kotlinc.bat` starts, and the
+/// compiler in the `lib` folder beside its own cannot be read there, unless Windows
+/// gives app containers that permission, as it does under Program Files. What
+/// another batch file needs is not known, so it stays listed and doctor says what to
+/// look for. The language list asks this; always false without the container.
+pub fn cut_off_in_container(program: &Path) -> bool {
+    if !appcontainer_requested()
+        || !super::is_batch_file(&program.to_string_lossy())
+        || !program
+            .file_stem()
+            .is_some_and(|name| name.eq_ignore_ascii_case("kotlinc"))
+    {
+        return false;
+    }
+    let bin = program.parent().unwrap_or(Path::new(""));
+    let lib = bin.parent().unwrap_or(Path::new("")).join("lib");
+    if !lib.join("kotlin-compiler.jar").is_file() {
+        return false; // another layout, of which nothing is known
+    }
+    let Ok(sid) = all_application_packages_sid() else {
+        return true;
+    };
+    KOTLIN_OPENS
+        .iter()
+        .map(|name| lib.join(name))
+        .filter(|file| file.is_file())
+        .any(|file| {
+            !rights_given(sid.0, &file).is_ok_and(|(here, _)| here & FILE_READ == FILE_READ)
+        })
+}
+
+fn appcontainer_requested() -> bool {
+    std::env::var("CODECALC_WIN_APPCONTAINER")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// Ensure the interpreter tree is readable by AppContainers, ONCE per interpreter.
 /// Grants AAP read across the tree (cached via `ac_grant_marker`) so the per-run
 /// AppContainer can load the interpreter and its libraries without a per-run tree
@@ -875,21 +1083,19 @@ fn prepare_appcontainer(cmd: &Command) -> io::Result<(AppContainer, Box<SECURITY
 #[allow(clippy::too_many_arguments)]
 fn spawn_with_job_at_creation(
     cmd: &Command,
+    launch: &Launch,
     stdio: super::RawStdio,
     job: HANDLE,
     breakaway: bool,
     sec_caps: Option<*const SECURITY_CAPABILITIES>,
 ) -> io::Result<(HANDLE, HANDLE)> {
     let inheritable_stdio = InheritableStdio::duplicate(stdio)?;
-    let program = resolve_command_program(cmd)?;
-    let program_w = to_wide(&program.to_string_lossy());
+    let program_w = to_wide(&launch.program.to_string_lossy());
 
-    // Command line: program then args, each quoted for the MSVC parser.
-    let mut line = super::quote_arg(program.as_os_str());
-    for a in cmd.get_args() {
-        line.push(' ');
-        line.push_str(&super::quote_arg(a));
-    }
+    // Command line: program then args, quoted for whoever reads them.
+    let mut line = super::quote_arg(launch.program.as_os_str());
+    line.push(' ');
+    line.push_str(&launch.tail);
     let mut line_w = to_wide(&line);
 
     // Environment block: KEY=VALUE\0 ... \0. `Command` already holds exactly
@@ -1051,6 +1257,7 @@ pub fn spawn_and_wait(
         unenforced.push("no_net_unavailable_on_windows");
     }
 
+    let launch = launch(&mut cmd)?;
     let job = create_job(limits)?;
 
     // THE CHILD IS CREATED SUSPENDED AND ASSIGNED BEFORE ITS FIRST INSTRUCTION.
@@ -1080,9 +1287,7 @@ pub fn spawn_and_wait(
     // the AppContainer strict backend, OFF by default and UNVERIFIED on
     // real Windows 11. It REQUIRES the creation-time path (it rides the same
     // STARTUPINFOEX attribute list), so requesting it forces `at_creation`.
-    let appcontainer = std::env::var("CODECALC_WIN_APPCONTAINER")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let appcontainer = appcontainer_requested();
     let at_creation = appcontainer
         || std::env::var("CODECALC_WIN_JOB_AT_CREATION")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1114,24 +1319,21 @@ pub fn spawn_and_wait(
         // Reported, never silently downgraded to the weaker path: a fallback
         // would put us back in the topology this exists to escape, while the
         // caller believed otherwise.
-        let (p, thread) = spawn_with_job_at_creation(&cmd, stdio, job.0, breakaway, sec_caps_ptr)
-            .map_err(|e| {
-            // Names the appcontainer flag so a FAIL-CLOSED launch is
-            // attributable to the strict path rather than a bare OS error.
-            io::Error::other(format!(
-                "creation-time strict launch failed (appcontainer={appcontainer}): {e}"
-            ))
-        })?;
-        unsafe { ResumeThread(thread) };
-        unsafe { CloseHandle(thread) };
+        let (p, thread) =
+            spawn_with_job_at_creation(&cmd, &launch, stdio, job.0, breakaway, sec_caps_ptr)
+                .map_err(|e| {
+                    // Names the appcontainer flag so a FAIL-CLOSED launch is
+                    // attributable to the strict path rather than a bare OS error.
+                    io::Error::other(format!(
+                        "creation-time strict launch failed (appcontainer={appcontainer}): {e}"
+                    ))
+                })?;
+        resume_or_end(p, thread)?;
         process = p;
     } else {
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        // `Command` goes on to this process's own PATH and the system folders
-        // when the sandbox PATH has no such program. What the language list
-        // calls absent must not start here either.
-        resolve_command_program(&cmd)?;
-        let spawned: Child = cmd.spawn()?;
+        let spawned: Child = relaunch(&cmd, &launch, stdio)?
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .spawn()?;
         process = spawned.as_raw_handle() as HANDLE;
         child = Some(spawned);
         unenforced.push("process_limit_enforcement_unverified_on_windows");
@@ -1331,4 +1533,25 @@ pub fn current_uid_tasks() -> Option<u64> {
 /// not even a best-effort one, let alone a kernel-enforced one. Always false.
 pub fn no_net_kernel_enforcement_available() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::{AsHandle, IntoRawHandle};
+
+    #[test]
+    fn a_program_that_cannot_be_resumed_is_ended_and_reported() {
+        let mut child = Command::new("cmd.exe")
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let process = child.as_handle().try_clone_to_owned().unwrap();
+        // No thread: what ResumeThread answers for one is an error.
+        let result = resume_or_end(process.into_raw_handle() as HANDLE, std::ptr::null_mut());
+        let ended = child.try_wait().unwrap();
+        let _ = child.kill();
+        assert!(result.is_err());
+        assert_eq!(ended.and_then(|status| status.code()), Some(1));
+    }
 }

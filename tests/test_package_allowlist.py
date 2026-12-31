@@ -79,16 +79,11 @@ class _env:
             os.environ[packages.ALLOWLIST_ENV] = self.old
 
 
-# `uv` must actually resolve on PATH for these to reach the allowlist gate
-# rather than failing earlier with "package manager not found" — probed, not
-# assumed, same reasoning test_python_sweep.py uses for worker capability.
-import shutil as _shutil
-
-if _shutil.which("uv") is None:
-    print("SKIP package allowlist suite (uv not on PATH)")
-    sys.exit(0)
-
 _orig_run = packages.subprocess.run
+# Which package managers this host has is not the question here, and none is ever
+# started: `subprocess.run` is a stub. So each of them is found. (On Windows npm is
+# `npm.cmd`, which an install does not start: tests/test_executor_sweep.py.)
+packages._manager = lambda bin_: str(REPO_ROOT / "never-started" / bin_)
 
 # ── 1. UNSET = today's behaviour: nothing new is refused ───────────────────
 with _env(None):
