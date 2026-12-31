@@ -124,6 +124,16 @@ class StrictRuntimeUnavailable(RuntimeError):
     """The host cannot prove the configured strict runtime boundary."""
 
 
+class StrictDockerUnavailable(StrictRuntimeUnavailable):
+    """Docker could not be asked: no program to run, or no answer in time."""
+
+
+def _docker_not_run(docker: str, exc: OSError) -> StrictDockerUnavailable:
+    return StrictDockerUnavailable(
+        f"could not run {docker!r} ({exc.strerror or type(exc).__name__}); "
+        "is Docker installed and on PATH?")
+
+
 class StrictRunNotFound(StrictRuntimeUnavailable):
     """Docker says there is no container for this run."""
 
@@ -134,6 +144,10 @@ class StrictRunNotStarted(StrictRuntimeUnavailable):
 
 class StrictCleanupFailed(StrictRuntimeUnavailable):
     """The run's container may still be there."""
+
+
+class StrictCleanupUnanswered(StrictCleanupFailed, StrictDockerUnavailable):
+    """It may still be there, because Docker did not say."""
 
 
 class StrictImageUnavailable(StrictRuntimeUnavailable):
@@ -431,7 +445,8 @@ class DockerGVisorRuntime:
 
         True   the container exists and carries codecalc's ownership labels
         False  the container EXISTS and is someone else's — never touch it
-        None   inspect could not find it — nothing to remove, not a refusal
+        None   Docker did not say whose it is: there is none, or its labels
+               cannot be read. `_exists` tells which; not a refusal
 
         Collapsing None into False is what made verified cleanup unusable
         from a finally: every failed probe (container never created) then
@@ -448,28 +463,48 @@ class DockerGVisorRuntime:
             return None
         try:
             labels = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
-            raise StrictRuntimeUnavailable("container ownership labels are invalid") from exc
+        except json.JSONDecodeError:
+            return None
         return (
             isinstance(labels, dict)
             and labels.get(OWNER_LABEL) == OWNER_VALUE
             and labels.get(RUN_ID_LABEL) == run_id
         )
 
-    def _absent(self, run_id: str) -> bool:
-        """Whether Docker SAYS there is no such container. `_owned`'s None also
-        covers a daemon that did not answer, which proves nothing."""
+    def _exists(self, container: str) -> bool | None:
+        """Whether Docker SAYS that there is such a container, or that there is
+        none. None if it says neither, as when its daemon is down: `_owned`'s
+        None covers that too, and proves nothing."""
         proc = self._runner(
-            [self.config.docker, "inspect", "--format", "{{.Id}}", self._name(run_id)],
+            [self.config.docker, "inspect", "--format", "{{.Id}}", container],
             capture_output=True, text=True, timeout=10, check=False, shell=False,
         )
-        return proc.returncode != 0 and _says_absent(proc.stderr)
+        if proc.returncode == 0:
+            return True
+        return False if _says_absent(proc.stderr) else None
 
     def cancel(self, run_id: str) -> None:
+        try:
+            self._cancel(run_id)
+        except subprocess.TimeoutExpired:
+            raise StrictDockerUnavailable(
+                "Docker did not answer in time; the strict run may still be going on"
+            ) from None
+        except OSError as exc:
+            raise _docker_not_run(self.config.docker, exc) from None
+
+    def _cancel(self, run_id: str) -> None:
         owned = self._owned(run_id)
-        if owned is None and self._absent(run_id):
-            raise StrictRunNotFound("no such strict container")
-        if owned is not True:
+        if owned is None:
+            exists = self._exists(self._name(run_id))
+            if exists is False:
+                raise StrictRunNotFound("no such strict container")
+            if exists:
+                raise StrictDockerUnavailable(
+                    "the strict container is there, but Docker could not read its labels; "
+                    "the strict run may still be going on")
+            raise StrictDockerUnavailable("Docker did not say whether there is such a container")
+        if owned is False:
             raise StrictRuntimeUnavailable("refusing to cancel container without matching ownership")
         proc = self._runner(
             [self.config.docker, "kill", self._name(run_id)],
@@ -487,7 +522,11 @@ class DockerGVisorRuntime:
              self._name(run_id)],
             capture_output=True, text=True, timeout=10, check=False, shell=False,
         )
-        status = state.stdout.strip() if state.returncode == 0 else ""
+        if state.returncode != 0:
+            if _says_absent(state.stderr):  # removed since `kill`
+                raise StrictRunNotFound("no such strict container")
+            raise StrictDockerUnavailable("Docker did not say whether the strict run was ended")
+        status = state.stdout.strip()
         if status == "created":
             raise StrictRunNotStarted("the strict container has not been started")
         if status not in ("exited", "dead"):
@@ -507,11 +546,11 @@ class DockerGVisorRuntime:
         try:
             return self._remove(run_id)
         except subprocess.TimeoutExpired:
-            raise StrictCleanupFailed(
+            raise StrictCleanupUnanswered(
                 "Docker did not answer in time; the strict container may still be there"
             ) from None
         except OSError as exc:
-            raise StrictCleanupFailed(
+            raise StrictCleanupUnanswered(
                 "Docker could not be run; the strict container may still be there "
                 f"({exc.strerror or type(exc).__name__})"
             ) from None
@@ -519,20 +558,26 @@ class DockerGVisorRuntime:
     def _remove(self, run_id: str) -> bool:
         owned = self._owned(run_id)
         if owned is None:
-            if self._absent(run_id):
+            if self._exists(self._name(run_id)) is False:
                 return False  # nothing exists under this name
-            raise StrictCleanupFailed("cannot tell whether the strict container is gone")
+            raise StrictCleanupUnanswered("cannot tell whether the strict container is gone")
         if owned is False:
             raise StrictRuntimeUnavailable("refusing to remove container without matching ownership")
         proc = self._runner(
             [self.config.docker, "rm", "--force", "--volumes", self._name(run_id)],
             capture_output=True, text=True, timeout=10, check=False, shell=False,
         )
-        if proc.returncode != 0 and not self._absent(run_id):
-            raise StrictCleanupFailed("failed to remove owned strict container")
+        if proc.returncode != 0:
+            exists = self._exists(self._name(run_id))
+            if exists is None:
+                raise StrictCleanupUnanswered("cannot tell whether the strict container is gone")
+            if exists:
+                raise StrictCleanupFailed("failed to remove owned strict container")
         return True
 
-    def recover_orphans(self) -> list[str]:
+    def recover_orphans(
+        self, *, stopping: Callable[[], bool] = lambda: False
+    ) -> list[str]:
         """Reconcile owned strict containers left behind by a crashed service.
 
         Mirrors `RunSupervisor.recover_orphans` (which recovers from on-disk
@@ -550,7 +595,49 @@ class DockerGVisorRuntime:
         prove there are no orphans, so we refuse rather than report a clean host.
         A container that could not be removed is named on stderr, not returned,
         and does not keep the others from being removed.
+
+        If Docker stops answering on the way, this raises, as nobody knows then
+        what is left. If it answers in general but not about one container, that
+        one is tried once more and then named like one that cannot be removed: a
+        single bad container does not keep the service from working for ever.
+
+        `stopping` is asked before each Docker call but the first; once it is
+        true, this raises.
         """
+        def go_on() -> None:
+            if stopping():
+                raise StrictRuntimeUnavailable("the service is stopping")
+
+        recovered: list[str] = []
+        waiting = self._list_orphans()
+        for last_try in (False, True):
+            unanswered: dict[str, str] = {}
+            for container in waiting:
+                go_on()
+                outcome, detail = self._recover_orphan(container, go_on)
+                if outcome is None:
+                    unanswered[container] = detail
+                elif outcome:
+                    recovered.append(detail)
+                elif detail:
+                    self._say_left(container, detail)
+            if not unanswered:
+                break
+            go_on()
+            listed = self._list_orphans()  # raises if Docker is gone
+            waiting = [c for c in unanswered if c in listed]
+            if last_try:
+                for container in waiting:
+                    self._say_left(container, unanswered[container])
+        return recovered
+
+    @staticmethod
+    def _say_left(container: str, why: str) -> None:
+        with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
+            print(f"codecalc serve-strict: could not remove orphaned strict "
+                  f"container {container}: {why}", file=sys.stderr)
+
+    def _list_orphans(self) -> list[str]:
         try:
             proc = self._runner(
                 [self.config.docker, "ps", "--all", "--quiet",
@@ -559,49 +646,55 @@ class DockerGVisorRuntime:
             )
         except subprocess.TimeoutExpired:
             proc = None
+        except OSError as exc:  # no such program, most often
+            raise _docker_not_run(self.config.docker, exc) from None
         if proc is None or proc.returncode != 0:
+            said = ("Docker did not answer in time" if proc is None
+                    else " ".join((proc.stderr or "").split())[:300] or "Docker gave no reason")
             raise StrictRuntimeUnavailable(
-                "failed to enumerate owned strict containers for orphan recovery"
-            )
-        recovered: list[str] = []
-        for container in proc.stdout.split():
-            try:
-                labels = self._container_labels(container)
-                if not isinstance(labels, dict) or labels.get(OWNER_LABEL) != OWNER_VALUE:
-                    continue  # lost our label since the filter matched — never touch it
-                removal = self._runner(
-                    [self.config.docker, "rm", "--force", "--volumes", container],
-                    capture_output=True, text=True, timeout=10, check=False, shell=False,
-                )
-            except subprocess.TimeoutExpired:
-                failure = "Docker did not answer in time"
-            else:
-                if removal.returncode == 0:
-                    recovered.append(str(labels.get(RUN_ID_LABEL) or container))
-                    continue
-                failure = " ".join((removal.stderr or "").split())
-                if _says_absent(failure):
-                    continue  # gone since we listed it
-            with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
-                print(f"codecalc serve-strict: could not remove orphaned strict "
-                      f"container {container}: {failure or 'docker rm failed'}",
-                      file=sys.stderr)
-        return recovered
+                f"Docker could not enumerate the containers that belong to codecalc: {said}")
+        return proc.stdout.split()
 
-    def _container_labels(self, container: str) -> dict | None:
-        """The container's labels by id/name, or None when it cannot be read."""
-        proc = self._runner(
-            [self.config.docker, "inspect", "--format",
-             "{{json .Config.Labels}}", container],
-            capture_output=True, text=True, timeout=10, check=False, shell=False,
-        )
-        if proc.returncode != 0:
-            return None
+    def _recover_orphan(
+        self, container: str, go_on: Callable[[], None]
+    ) -> tuple[bool | None, str]:
+        """(True, run id) if it was removed; (False, why) if it stays, with no
+        reason where there is nothing to say; (None, why) if Docker did not say.
+        `go_on` raises if no further Docker call is to be made."""
         try:
-            labels = json.loads(proc.stdout)
+            look = self._runner(
+                [self.config.docker, "inspect", "--format",
+                 "{{json .Config.Labels}}", container],
+                capture_output=True, text=True, timeout=10, check=False, shell=False,
+            )
+            if look.returncode != 0:
+                if _says_absent(look.stderr):
+                    return False, ""  # gone since we listed it
+                return None, " ".join((look.stderr or "").split()) or "docker inspect failed"
+            labels = json.loads(look.stdout)
+            if not isinstance(labels, dict) or labels.get(OWNER_LABEL) != OWNER_VALUE:
+                return False, ""  # lost our label since the filter matched — never touch it
+            go_on()
+            removal = self._runner(
+                [self.config.docker, "rm", "--force", "--volumes", container],
+                capture_output=True, text=True, timeout=10, check=False, shell=False,
+            )
+            if removal.returncode == 0:
+                return True, str(labels.get(RUN_ID_LABEL) or container)
+            if _says_absent(removal.stderr):
+                return False, ""
+            go_on()
+            exists = self._exists(container)
+            if exists is False:
+                return False, ""
+            why = " ".join((removal.stderr or "").split()) or "docker rm failed"
+            return (False if exists else None), why
         except json.JSONDecodeError:
-            return None
-        return labels if isinstance(labels, dict) else None
+            return None, "its labels cannot be read"
+        except subprocess.TimeoutExpired:
+            return None, "Docker did not answer in time"
+        except OSError as exc:
+            return None, f"Docker could not be run ({exc.strerror or type(exc).__name__})"
 
 
 def host_prerequisites(

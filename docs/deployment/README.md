@@ -220,6 +220,12 @@ reverse proxy terminating TLS — put it behind one before binding to a
 routable interface, and prefer keeping the bind on loopback and reaching it
 through the proxy rather than binding a routable interface directly.
 
+A run's answer comes only when the run is over and its container is removed. The
+service takes at most the run's `timeout` plus 55 seconds, and the client waits
+for the first byte of the answer 10 seconds longer than that. Set the proxy's
+read timeout to at least `timeout` plus 65 seconds, or the proxy ends the
+request first and the result is lost.
+
 At startup the service best-effort reconciles containers a crashed previous
 generation may have leaked (§5) before it starts accepting new runs.
 
@@ -398,9 +404,10 @@ startup, **before** any new run is admitted
 codecalc's `io.codecalc.owner` label, re-verifies ownership on each one
 individually (a container whose label changed between the list and the
 look — a squat, a race — is left untouched), and force-removes the rest.
-Enumeration failing is itself fail-closed: the service refuses to start
-serving rather than silently reporting a clean host it could not actually
-prove clean.
+If the containers cannot be listed, because Docker is down or there is no
+`docker` program, stderr says that the recovery was skipped and why. The service
+still starts, and looks again every 2 seconds until that succeeds. Until then
+`/v1/health` reports `ready: false` and an execute gets `503`, both at once.
 
 You do not need to run this by hand in the ordinary case — restarting the
 service is enough. If you want to check it worked, `serve-strict`'s stderr
@@ -411,6 +418,8 @@ could not remove. Those do not keep the service from starting.
 
 | Symptom | Cause | Where it's enforced |
 |---|---|---|
+| `ready: false`, "Docker Engine is unavailable" | Docker is down, or the service finds no `docker` program on its `PATH` (stderr says which at start) | `codecalc/strict_service.py::StrictService._health` |
+| `ready: false` or a `503` to an execute, "containers of an earlier service have to be removed first" | The look for left-over containers (§5) has not succeeded yet; the text ends with why the last try failed | `strict_service.py::StrictService._recovery_pending` |
 | `strict_provider_unavailable` | `CODECALC_STRICT_URL` not set on this client | `codecalc/providers.py::NativeStrictExecutionProvider.execute` |
 | `StrictImageUnavailable` | No digest committed in `docker/executor-image.lock` yet — the publish workflow has never run | `codecalc/strict_runtime.py::strict_execution_config` |
 | `401` from the service | Missing/wrong `Authorization: Bearer <token>` | `codecalc/strict_service.py::StrictService.authorized` |
