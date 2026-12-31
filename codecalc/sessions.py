@@ -4084,11 +4084,13 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
     # descriptor the dup trick relies on.
     pipe = _proto_pipe() if language != "python3" else None
     proto = None
+    proto_file: Path | None = None
     try:
+        # Before the protocol file is made: without a program there is no worker.
+        exe = registry.program(language, registry.which)
         limits = executor.session_worker_limits()
         if language == "python3":
             env = _worker_env(workdir)
-            proto_file: Path | None = None
             if os.name == "nt" or _FORCE_FILE_PROTOCOL:
                 # Same file-backed arrangement node uses on Windows (see the
                 # `else` branch below): a path executed code cannot reach by
@@ -4099,7 +4101,7 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
                 proto_file = Path(name)
                 env["CODECALC_PROTO_PATH"] = str(proto_file)
             proc = subprocess.Popen(
-                ["python3", "-u", str(bootstrap)],
+                [exe, "-u", str(bootstrap)],
                 cwd=str(workdir),
                 env=env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -4112,7 +4114,6 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
                 proto = _TailReader(proto_file, proc)
         else:  # node
             env = _worker_env(workdir)
-            proto_file: Path | None = None
             if pipe is not None:
                 read_fd, write_fd = pipe
                 env["CODECALC_PROTO_FD"] = str(write_fd)
@@ -4136,7 +4137,7 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
             if pre is not None:
                 extra["preexec_fn"] = pre
             proc = subprocess.Popen(
-                ["node", "-e", _WORKER_BOOTSTRAP_NODE],
+                [exe, "-e", _WORKER_BOOTSTRAP_NODE],
                 cwd=str(workdir),
                 env=env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -4192,6 +4193,10 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
         # closing elsewhere (#62, #66, #80). Name what actually went wrong.
         return None, f"{type(exc).__name__}: {exc}"
     finally:
+        if proto_file is not None and proto is None:
+            # Made for a worker that did not start, so nothing else removes it.
+            with contextlib.suppress(OSError):
+                proto_file.unlink()
         # If the pipe was created but never handed to a Worker, neither end has
         # an owner: leaking a read end here would eventually exhaust NOFILE.
         if pipe is not None:
