@@ -1,7 +1,7 @@
 # Tool-selection eval — BM25 vs. real models
 
 Two scripts answer two different questions about the same labeled corpus
-(`scripts/data/tool_select_prompts.jsonl`, 241 hand-labeled prompts, none
+(`scripts/data/tool_select_prompts.jsonl`, 245 hand-labeled prompts, none
 containing their own target tool's name):
 
 | | `scripts/tool_select_eval.py` | `scripts/tool_select_llm_eval.py` |
