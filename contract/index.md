@@ -1,8 +1,8 @@
 ---
 title: "The codecalc result contract"
 ---
-**Current version: `1.27.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/5a68f027e91f37d8e83405dfe104daac04767e12/docs/contract/result-v1.schema.json) ·
-Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/5a68f027e91f37d8e83405dfe104daac04767e12/codecalc/contract.py)
+**Current version: `1.27.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/4968c2ed4081bf4b4958930ac383ec90a59965e7/docs/contract/result-v1.schema.json) ·
+Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/4968c2ed4081bf4b4958930ac383ec90a59965e7/codecalc/contract.py)
 
 `1.27.0` is a MINOR bump over `1.26.0`: a fourteenth shape, `plan_order`, for the
 new tool of that name. No existing shape changes.
@@ -1161,7 +1161,8 @@ stream leaves unused goes to the other, so a stream that prints a lot cannot
 push a short stderr traceback out of the result. A cut stream ends in a marker
 that sits outside the cap, one per stream that was cut: `\n…[truncated]`
 (horizontal ellipsis) from the Python backends, the fallback and Piston, and
-`\n...[truncated]` (three dots) from the Rust executor. The two spellings are not
+`\n...[truncated]` (three dots) from the Rust executor, whose `streamed_partial`
+is cut and marked the same way, for stdout alone. The two spellings are not
 unified, so a client that matches on the marker must accept both.
 
 Without the counts, "printed 9 KiB" and "printed 4 MB" were the same answer, and
@@ -1702,8 +1703,8 @@ identity is a byte encoding plus a digest over it:
 
 | Artifact | Where |
 |---|---|
-| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/5a68f027e91f37d8e83405dfe104daac04767e12/docs/contract/computation-spec-v1.schema.json) |
-| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/5a68f027e91f37d8e83405dfe104daac04767e12/docs/contract/computation-spec-v1.vectors.json) |
+| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/4968c2ed4081bf4b4958930ac383ec90a59965e7/docs/contract/computation-spec-v1.schema.json) |
+| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/4968c2ed4081bf4b4958930ac383ec90a59965e7/docs/contract/computation-spec-v1.vectors.json) |
 | Implementation | `codecalc/spec_identity.py` |
 | Version | `COMPUTATION_SPEC_VERSION` — **1.0.0** |
 
