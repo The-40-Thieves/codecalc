@@ -275,6 +275,11 @@ _BATCH_IN_APPCONTAINER = (
     "is in another one, a run works only if Windows lets app containers read that "
     "folder too, as it does under Program Files")
 
+#: The same row when the binary was not asked, or gave no answer.
+_CONTAINER_NOT_CHECKED = (
+    "a batch file, and whether it can run in the AppContainer was not checked: the "
+    "executor gave no answer in time. Run doctor again")
+
 
 def _open_to_containers(path: str) -> bool:
     """Is `path` where Windows lets every app container read?"""
@@ -574,7 +579,8 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
         if contained_batch and listed is None and not _budget_spent(deadline):
             # Once for the whole report: one answer covers every language.
             listed = executor.probe(timeout=15 if deadline is None else
-                                    min(15, max(0.1, deadline - time.monotonic())))
+                                    min(15, max(0.1, deadline - time.monotonic())),
+                                    fallback=False)
         if contained_batch and not (listed or {}).get(name, True):
             status, path_detail = "unhealthy", (
                 f"{_NOT_A_FILE}: in the AppContainer {_shown(Path(path))} cannot read the "
@@ -588,7 +594,8 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
         if path_detail:
             row["detail"] = path_detail
         elif contained_batch and not _open_to_containers(path):
-            row["detail"] = _BATCH_IN_APPCONTAINER
+            row["detail"] = (_BATCH_IN_APPCONTAINER if name in (listed or {})
+                             else _CONTAINER_NOT_CHECKED)
         if probe_error and _BUDGET_TAG in probe_error:
             budget_skipped += 1
         if second_detail:
@@ -1057,7 +1064,8 @@ def _run_check(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
                 child = subprocess.Popen(**how, **group, stdin=subprocess.DEVNULL,
                                          stdout=out, stderr=err)
             except OSError as exc:
-                if exc.errno in _HOST_IS_FULL:
+                if (exc.errno in _HOST_IS_FULL
+                        or getattr(exc, "winerror", None) in _WINDOWS_IS_FULL):
                     raise _NotChecked(str(exc)) from exc
                 raise
             if windows:
@@ -1108,6 +1116,10 @@ _CREATE_SUSPENDED = 0x4
 
 #: Why no program at all can be started just now.
 _HOST_IS_FULL = {errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE}
+
+#: The same on Windows, for the errors that Python gives no `errno` of these:
+#: ERROR_NO_SYSTEM_RESOURCES, ERROR_COMMITMENT_LIMIT and ERROR_NOT_ENOUGH_QUOTA.
+_WINDOWS_IS_FULL = {1450, 1455, 1816}
 
 
 def _resume(child: subprocess.Popen) -> bool:
@@ -1319,7 +1331,8 @@ def _runtime_remedies(runtimes: list) -> list[str]:
     half_installed = [r for r in runtimes
                       if r["status"] == "supported" and "run step also needs" in (r.get("detail") or "")]
     batch = [r for r in runtimes
-             if r["status"] != "unhealthy" and r.get("detail") == _BATCH_IN_APPCONTAINER]
+             if r["status"] != "unhealthy" and r.get("detail") in (
+                 _BATCH_IN_APPCONTAINER, _CONTAINER_NOT_CHECKED)]
     for r in (*half_installed, *batch):
         out.append(f"{r['name']}: {r['detail']}")
     return out
