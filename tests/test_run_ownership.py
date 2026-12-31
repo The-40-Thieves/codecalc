@@ -19,6 +19,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -451,7 +452,7 @@ def test_an_unreachable_provider_is_asked_once_a_sweep() -> None:
             up = _put(root, "b_up", owner="dead")
             _put(root, "c_old", provider_id="broken")  # ownerless: swept after the owners
             supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root))
-            with contextlib.redirect_stderr(io.StringIO()):
+            with contextlib.redirect_stderr(io.StringIO()), _temp_dir(root):
                 supervisor.recover_orphans()
                 asked = list(broken.asked)
                 broken.asked.clear()
@@ -1250,7 +1251,8 @@ def test_pruning_keeps_records_that_still_name_a_folder() -> None:
         if kept[0].exists():
             record = json.loads(kept[0].read_text(encoding="utf-8"))
             kept[0].write_text(json.dumps({**record, "deadline": now - 3700}), encoding="utf-8")
-        _supervisor(root, max_completed=0).recover_orphans()
+        with _temp_dir(root):
+            _supervisor(root, max_completed=0).recover_orphans()
         check("past the grace period the folder is cleaned and its record pruned",
               not folder.exists() and not kept[0].exists())
 
@@ -1452,7 +1454,8 @@ def test_a_folder_that_could_not_be_deleted_is_tried_again() -> None:
               result.get("ok") is True and load(path).get("state") == "finished"
               and load(path).get("workdir_cleaned") is False, load(path))
         run_supervisor._close_lock(supervisor._owner_fd)
-        _supervisor(root, max_completed=0).recover_orphans()
+        with _temp_dir(root):
+            _supervisor(root, max_completed=0).recover_orphans()
         check("collect: the next recovery deletes the folder, then prunes the record",
               not Path(named["workdir"]).exists() and not path.exists())
 
@@ -1460,12 +1463,13 @@ def test_a_folder_that_could_not_be_deleted_is_tried_again() -> None:
         named = _folder(root)
         lock = _owned(root, "dead", "r1")
         path = _put(root, "r1", owner="dead", **named)
-        with _undeletable():
+        with _undeletable(), _temp_dir(root):
             first = _supervisor(root, max_completed=0).recover_orphans()
         check("recovery: the run is recovered, its folder still due, the lock file kept",
               first == ["r1"] and load(path).get("state") == "recovered"
               and not load(path).get("workdir_cleaned") and lock.exists(), load(path))
-        again = _supervisor(root).recover_orphans()
+        with _temp_dir(root):
+            again = _supervisor(root).recover_orphans()
         check("recovery: the next one deletes the folder and the lock file",
               again == [] and not Path(named["workdir"]).exists()
               and load(path).get("workdir_cleaned") is True and not lock.exists())
@@ -1487,9 +1491,179 @@ def test_a_folder_that_could_not_be_deleted_is_tried_again() -> None:
     with _tmp() as root:
         lock = _owned(root, "dead", "r1")
         path = _put(root, "r1", owner="dead", **{**_folder(root), "workdir_identity": None})
-        _supervisor(root).recover_orphans()
+        with _temp_dir(root):
+            _supervisor(root).recover_orphans()
         check("a folder without an identity is refused once, for good",
               load(path).get("workdir_cleaned") is True and not lock.exists())
+
+
+@contextlib.contextmanager
+def _temp_dir(folder: str | Path):
+    """Make `folder` this process's temporary directory."""
+    real, tempfile.tempdir = tempfile.tempdir, str(folder)
+    try:
+        yield
+    finally:
+        tempfile.tempdir = real
+
+
+def _recover_saying(root: str) -> tuple[list[str], str]:
+    said = io.StringIO()
+    with contextlib.redirect_stderr(said):
+        recovered = _supervisor(root).recover_orphans()
+    return recovered, said.getvalue()
+
+
+def _load(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def test_recovery_removes_only_folders_that_codecalc_makes() -> None:
+    def link(base: Path, temp: Path) -> Path | None:
+        try:
+            (temp / "link").symlink_to(base / "other", target_is_directory=True)
+        except OSError:
+            print("SKIP no symbolic links here")
+            return None
+        return temp / "link" / "codecalc-deps-far"
+
+    cases = {
+        # The folder, the path in the record, the temporary directory in it.
+        "another name, elsewhere": ("other/data", None, None),
+        "another name, elsewhere, with its parent as the temporary directory":
+            ("other/data", None, "other"),
+        "another name, in the temporary directory": ("temp/data", None, "temp"),
+        "a longer path": ("other/data", "temp/codecalc-deps-a/../../other/data", None),
+        "the right name one level too deep": ("temp/in/codecalc-deps-a", None, "temp"),
+        "the right name behind a link": ("other/codecalc-deps-far", link, "temp"),
+        "the temporary directory itself": ("temp", None, None),
+    }
+    for what, (folder, named, temp_field) in cases.items():
+        with _tmp() as root, _tmp() as parent:
+            base, temp = Path(parent), Path(parent) / "temp"
+            (temp / "codecalc-deps-a").mkdir(parents=True)
+            (base / "other").mkdir()
+            target = base / folder
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "kept.txt").write_text("kept", encoding="utf-8")
+            path = named(base, temp) if callable(named) else base / (named or folder)
+            if path is None:
+                continue
+            fields = {"workdir": str(path), "workdir_identity": executor._dir_identity(path),
+                      "workdir_cleaned": False}
+            if temp_field:
+                fields["workdir_temp"] = str(base / temp_field)
+            lock = _owned(root, "dead", "r1", "r2")
+            record = _put(root, "r1", owner="dead", **fields)
+            _put(root, "r2", owner="dead")
+            with _temp_dir(temp):
+                first, said = _recover_saying(root)
+                again, said_again = _recover_saying(root)
+            check(f"{what}: the folder stays", (target / "kept.txt").exists())
+            check(f"{what}: said once", len(said.splitlines()) == 1 and not said_again,
+                  (said, said_again))
+            check(f"{what}: settled, and both runs are recovered",
+                  first == ["r1", "r2"] and again == [] and not lock.exists()
+                  and _load(record).get("workdir_cleaned") is True, (first, again))
+
+
+def test_recovery_removes_a_left_over_dependency_folder() -> None:
+    spec = providers.ComputationSpec("python3", "pass")
+    for what in ("a new record", "a record without the temporary directory",
+                 "a record with another path to it"):
+        with _tmp() as root, _tmp() as temp, _tmp() as other:
+            with _temp_dir(temp):
+                folder = tempfile.mkdtemp(prefix="codecalc-deps-")
+                supervisor = _supervisor(root)
+                with _undeletable():
+                    handle = supervisor.start(
+                        spec, runner=lambda: {"ok": True}, workdir=folder,
+                        workdir_identity=executor._dir_identity(folder))
+                    supervisor.wait(handle.run_id, timeout=5)
+                path = Path(root) / f"{handle.run_id}.json"
+                record = _load(path)
+                if what == "a new record":
+                    check("a record names the temporary directory of its folder",
+                          record.get("workdir_temp") == temp, record)
+                elif what == "a record without the temporary directory":
+                    record.pop("workdir_temp", None)
+                else:
+                    link = Path(other) / "link"
+                    try:
+                        link.symlink_to(temp, target_is_directory=True)
+                    except OSError:
+                        print("SKIP no symbolic links here")
+                        continue
+                    record.update(workdir=str(link / Path(folder).name), workdir_temp=str(link))
+                path.write_text(json.dumps(record), encoding="utf-8")
+                run_supervisor._close_lock(supervisor._owner_fd)
+                said = _recover_saying(root)[1]
+            check(f"{what}: the folder goes",
+                  not Path(folder).exists() and _load(path).get("workdir_cleaned") is True, said)
+
+
+def test_a_folder_in_another_temporary_directory_waits() -> None:
+    for what in ("a new record", "a record without the temporary directory"):
+        with _tmp() as root, _tmp() as mine, _tmp() as theirs:
+            named = _folder(theirs)
+            if what == "a new record":
+                named["workdir_temp"] = theirs
+            lock = _owned(root, "dead", "r1", "r2")
+            path = _put(root, "r1", owner="dead", **named)
+            _put(root, "r2", owner="dead")
+            with _temp_dir(mine):
+                first, said = _recover_saying(root)
+                again, said_again = _recover_saying(root)
+            check(f"{what}, another temporary directory: the folder stays, said once",
+                  Path(named["workdir"]).exists() and len(said.splitlines()) == 1
+                  and not said_again, (said, said_again))
+            check(f"{what}, another temporary directory: every run is recovered",
+                  first == ["r1", "r2"] and again == [], (first, again))
+            with _temp_dir(theirs):
+                _recover_saying(root)
+            check(f"{what}: a codecalc with that temporary directory removes the folder",
+                  not Path(named["workdir"]).exists() and not lock.exists()
+                  and _load(path).get("workdir_cleaned") is True, _load(path))
+
+
+def test_only_a_real_folder_waits_for_its_temporary_directory() -> None:
+    for what in ("a file", "a symbolic link"):
+        with _tmp() as root, _tmp() as mine, _tmp() as theirs:
+            path = Path(theirs) / "codecalc-deps-a"
+            if what == "a file":
+                path.write_text("kept", encoding="utf-8")
+            else:
+                (Path(theirs) / "data").mkdir()
+                try:
+                    path.symlink_to(Path(theirs) / "data", target_is_directory=True)
+                except OSError:
+                    print("SKIP no symbolic links here")
+                    continue
+            lock = _owned(root, "dead", "r1")
+            record = _put(root, "r1", owner="dead", workdir=str(path),
+                          workdir_identity=[1, 1], workdir_cleaned=False)
+            with _temp_dir(mine):
+                said = _recover_saying(root)[1]
+            check(f"{what} with a dependency folder's name is left, and does not keep the record",
+                  os.path.lexists(path) and _load(record).get("workdir_cleaned") is True
+                  and not lock.exists() and len(said.splitlines()) == 1, said)
+
+
+def test_recovery_without_a_temporary_directory() -> None:
+    def none() -> str:
+        raise FileNotFoundError(2, "No usable temporary directory found")
+
+    with _tmp() as root, _tmp() as temp:
+        named = _folder(temp)
+        _owned(root, "dead", "r1")
+        _put(root, "r1", owner="dead", **named)
+        real, tempfile.gettempdir = tempfile.gettempdir, none
+        try:
+            recovered = _recover_saying(root)[0]
+        finally:
+            tempfile.gettempdir = real
+        check("no temporary directory: the run is recovered and the folder stays",
+              recovered == ["r1"] and Path(named["workdir"]).exists(), recovered)
 
 
 def test_one_reap_waits_once_however_many_runs_finished() -> None:
@@ -1854,6 +2028,11 @@ if __name__ == "__main__":
             test_a_result_whose_record_cannot_be_written,
             test_a_failed_first_write_leaves_nothing_behind,
             test_a_folder_that_could_not_be_deleted_is_tried_again,
+            test_recovery_removes_only_folders_that_codecalc_makes,
+            test_recovery_removes_a_left_over_dependency_folder,
+            test_a_folder_in_another_temporary_directory_waits,
+            test_only_a_real_folder_waits_for_its_temporary_directory,
+            test_recovery_without_a_temporary_directory,
             test_one_reap_waits_once_however_many_runs_finished,
             test_one_unwritable_record_does_not_hold_back_the_others,
             test_a_closed_stderr_does_not_cost_the_result,
