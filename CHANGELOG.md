@@ -159,6 +159,7 @@ behind it.
 
 ### Fixed
 
+- **The executor reads `--probe`, `--languages` and `--capabilities` only as arguments of their own (THE-2232):** after a flag that takes a value, such as `--stdin`, they are that flag's value. An argument that is not valid Unicode gets a JSON error where the executor used to crash.
 - **Bash and Python loops without a grammar (THE-2221):** where no tree-sitter grammar is installed, `analyze_complexity` now counts loops in these two languages by following the code instead of by patterns. A `#` inside a Bash word or expansion no longer hides the loops after it; loop words in arguments, here-documents, arrays and `case` patterns are not counted; loops one after another on a line are not nested. In Python, every clause of a comprehension nests whatever its line layout, and two comprehensions on one line do not. Recursion is no longer guessed for Bash.
 - **Line breaks on Windows (THE-2234):** a program run by the native executor now reads stdin with the line breaks the caller gave. Every LF used to arrive as CR LF, and CR LF as CR CR LF. This applies to `execute_code`, `execute_code_stream` and every tool that passes stdin. The Python fallback now also writes the program's source with the caller's line breaks.
 - **A run does not wait on its own input and output files (`executor/src/main.rs`, THE-2245):** when one of them is no longer the file that was made for the run, the run ends at once with an error that says so.
