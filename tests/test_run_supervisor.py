@@ -976,7 +976,92 @@ def test_recover_orphans_refuses_a_workdir_with_mismatched_identity() -> None:
           record_after.get("workdir_cleaned") is True)
 
 
+def test_a_record_stays_readable_at_any_umask() -> None:
+    if os.name == "nt":
+        print("SKIP run record at a strict umask: POSIX modes")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        record = Path(tmp) / "run.json"
+        lock = None
+        before = os.umask(0o777)
+        try:
+            try:
+                run_supervisor.RunSupervisor._write_record(record, {"a": 1})
+                lock = run_supervisor._lock_file(Path(tmp) / "owner", os.O_CREAT)
+            finally:
+                os.umask(before)
+            mode = record.stat().st_mode & 0o777
+            check("a run record is the user's to read whatever the umask", mode == 0o600)
+            mode = (Path(tmp) / "owner").stat().st_mode & 0o777
+            check("... and so is its owner's lock file", lock is not None and mode == 0o600)
+        finally:
+            if lock is not None:
+                run_supervisor._close_lock(lock)
+        supervisor = run_supervisor.RunSupervisor(
+            providers.ProviderRegistry(default_provider_id="blocking"), state_dir=Path(tmp))
+        os.umask(0o777)
+        try:
+            supervisor.recover_orphans()
+        finally:
+            os.umask(before)
+        mode = supervisor._owners.stat().st_mode & 0o777
+        check("... and the folder of owners that a recovery makes", mode == 0o700)
+        (Path(tmp) / "owner").chmod(0o660)
+        lock = run_supervisor._lock_file(Path(tmp) / "owner", os.O_CREAT)
+        try:
+            mode = (Path(tmp) / "owner").stat().st_mode & 0o777
+            check("a lock file that is there keeps its mode", lock is not None and mode == 0o660)
+        finally:
+            if lock is not None:
+                run_supervisor._close_lock(lock)
+
+
+def test_a_server_keeps_the_rights_of_its_own_user() -> None:
+    from codecalc import server
+    if os.name == "nt":
+        print("SKIP the server's umask: POSIX modes")
+        return
+    before, programs = os.umask(0o777), server.executor.program_umask
+    try:
+        server._keep_owner_rights()
+        strict = os.umask(0o022)
+        server._keep_owner_rights()
+        usual = os.umask(0o022)
+    finally:
+        os.umask(before)
+        server.executor.program_umask = programs
+    check("a server takes nothing from its own user", (strict, usual) == (0o077, 0o022))
+
+
+def test_records_and_their_folders_belong_to_the_user_alone() -> None:
+    if os.name == "nt":
+        print("SKIP private run records: POSIX modes")
+        return
+    before = os.umask(0)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "above" / "runs"
+            registry = providers.ProviderRegistry(default_provider_id="blocking")
+            provider = BlockingProvider()
+            provider.release.set()
+            registry.register(provider)
+            supervisor = run_supervisor.RunSupervisor(registry, state_dir=state)
+            handle = supervisor.start(providers.ComputationSpec("python3", "1"))
+            supervisor.wait(handle.run_id, timeout=5)
+            found = {str(p.relative_to(tmp)): p.stat().st_mode & 0o777
+                     for p in (state.parent, state, *state.rglob("*"))}
+            still_open = {name: oct(mode) for name, mode in found.items() if mode & 0o077}
+            print(f"     open to others: {still_open}")
+            check("a run's record exists", f"above/runs/{handle.run_id}.json" in found)
+            check("run records and their folders are private", not still_open)
+    finally:
+        os.umask(before)
+
+
 if __name__ == "__main__":
+    test_a_record_stays_readable_at_any_umask()
+    test_a_server_keeps_the_rights_of_its_own_user()
+    test_records_and_their_folders_belong_to_the_user_alone()
     test_lifecycle_is_provider_bound_and_cleanup_is_idempotent()
     test_journal_is_bounded_and_orphans_are_reconciled()
     test_cleanup_is_capability_gated_and_does_not_crash_on_a_provider_without_it()

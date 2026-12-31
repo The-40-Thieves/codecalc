@@ -119,6 +119,11 @@ def _lock_file(path: Path, flags: int) -> int | None:
         fd = os.open(path, os.O_RDWR | flags, 0o600)
         _lock_fds.add(fd)
     try:
+        # A umask can take the owner's rights away as well, and others open this
+        # file later. Only then is it changed: it can be an older one, or shared.
+        if os.name != "nt" and os.fstat(fd).st_mode & 0o600 != 0o600:
+            with contextlib.suppress(PermissionError):
+                os.fchmod(fd, 0o600)
         if _try_lock(fd) and os.path.samestat(os.fstat(fd), path.stat()):
             return fd
     except FileNotFoundError:
@@ -572,7 +577,7 @@ class RunSupervisor:
         """A sweep may lock or delete a new file in the instant before our own
         lock lands (no record names it yet, so it looks abandoned); then take
         another."""
-        self._owners.mkdir(parents=True, exist_ok=True)
+        executor.make_private_dir(self._owners)
         for _ in range(10):
             owner_id = uuid.uuid4().hex
             path = self._owners / f"{owner_id}.lock"
@@ -618,7 +623,11 @@ class RunSupervisor:
     def _write_record(destination: Path, payload: dict, *, wait: bool = True) -> None:
         temporary = destination.with_suffix(f".{uuid.uuid4().hex}.tmp")
         try:
-            temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as record:
+                if os.name != "nt":
+                    os.fchmod(fd, 0o600)  # whatever the umask took away
+                record.write(json.dumps(payload, sort_keys=True))
             _retry_denied(lambda: temporary.replace(destination), wait)
         except BaseException:
             with contextlib.suppress(OSError):
@@ -1160,7 +1169,7 @@ class RunSupervisor:
         unowned: int | None = None
         remotes = _Remotes()
         try:
-            self._owners.mkdir(exist_ok=True)
+            executor.make_private_dir(self._owners)
             unowned = _lock_file(self._owners / "unowned", os.O_CREAT)
         except OSError:
             pass  # cannot exclude another server: leave those records
