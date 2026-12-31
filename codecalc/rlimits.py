@@ -34,7 +34,9 @@ class ChildLimits:
     """Made in the parent, called in the child between fork and exec (a
     `preexec_fn`) or right after fork, and asked by the parent afterwards."""
 
-    def __init__(self, **wanted: int) -> None:
+    def __init__(self, *, keep_owner_rights: bool = False, **wanted: int) -> None:
+        """`keep_owner_rights` takes out of the child's umask what it takes from the owner."""
+        self._keep_owner_rights = keep_owner_rights
         self._limits: list[tuple[int, int, str]] = []
         self._lowered: list[str] = []
         self._skipped: list[str] = []
@@ -55,6 +57,8 @@ class ChildLimits:
         self._failed = mmap.mmap(-1, len(_KINDS))
 
     def __call__(self) -> None:
+        if self._keep_owner_rights:
+            os.umask(os.umask(0o077) & ~0o700)
         for i, (kind, value, _) in enumerate(self._limits):
             try:
                 resource.setrlimit(kind, (value, value))
