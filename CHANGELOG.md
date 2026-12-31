@@ -149,6 +149,7 @@ behind it.
 
 ### Fixed
 
+- **Recovery removes only the dependency folders that codecalc makes (`codecalc/run_supervisor.py`, THE-2224):** a run record that names any other folder is reported once and the folder is left. Left-over folders of older versions are still removed.
 - **`verify_optimization` shows the run that differed (THE-2222):** where the original does not repeat its own output at a timed size, the case shows its first run and the one that differed, with that run's own status. It showed the candidate's run, which can look the same. Both sides show the part around the first difference, and the reason says where that is and how the run ended. Verdicts do not change. `min_inputs` is described as counting different inputs.
 - **`verify_translation` with Go:** a Go program that ends its stderr with `exit status` and thousands of digits no longer makes the call fail.
 - **Shared projects on macOS, access lists on key files (THE-2220):** a key file, or its folder, that a list (`chmod +a`) opens to another account is refused, and the error names the command that takes the list away. No key is written to a new file that got such a list from its folder.
