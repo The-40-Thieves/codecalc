@@ -32,9 +32,9 @@ can remove it. codecalc asks the database whose key it was given, and refuses a 
 The process that has the key starts no program. Another one does, which was split off before the key was asked for. It
 runs one program at a time, `judge` one case at a time. Each program has Linux namespaces of its own: it sees only its own
 processes, shares no memory with others, writes only in a folder in memory, and everything else that it can read is
-read-only. When it ends, its
-processes and its folder are gone; what it was given is never in a file on a disk. It gets no network and no sockets. codecalc
-tries all of this out before it asks for the key, and refuses if it does not hold. Both commands are refused
+read-only. When it ends, its processes and its folder are gone; what it was given is never in a file system on a disk. It
+gets no network and no sockets. codecalc tries all of this out before it asks for the key, and refuses if it does not
+hold. Both commands are refused
 
 - on another system than Linux, on a kernel before 6.2 or one without Landlock, and without codecalc's native executor;
 - where the system does not let an ordinary user make user, PID, mount and IPC namespaces. Ubuntu restricts this since
@@ -44,8 +44,13 @@ tries all of this out before it asks for the key, and refuses if it does not hol
 
 `judge` reads everything at the start and saves all verdicts together at the end, at a full minute after it began. So it
 takes a minute at least, and if you stop it, nothing is saved. Guests can still see roughly how long a check takes. It
-ends with a list of the ports that it could not judge, and why. A port that calls another one can only be judged once
-that one is matched, so with such ports give the command again.
+ends with a list of the ports that it could not judge, and why, and with exit code 1 if any port still waits. `--only` and
+`--language` choose ports. **A port of a function that calls another recorded one is not judged yet:** codecalc runs one
+file by itself, and cannot show that the port ran with the recorded port of what it calls. Such a port goes on waiting.
+
+`record` on a function that is recorded already shows the cases that would be removed, and removes them only with
+`--replace`. If somebody else recorded it meanwhile, nothing is saved. What it calls, its position and how exactly floats
+have to match stay as they are, unless an option says otherwise.
 
 **On macOS** a file or folder can have an access list beside its mode (`chmod +a`). codecalc refuses a key file, the
 folder of the keys, and a folder for an invitation, if such a list lets another account or a group use the key file.
@@ -63,6 +68,8 @@ path shows them first.
   commands on an account that no agent uses.
 - **A program that codecalc runs later on the same computer may still find traces of what a judged port read.** So give
   `judge` on a computer that runs no ports with a guest key, or restart that computer before it runs any.
+- On a computer with swap, the system can move a program's memory, its folder included, to the swap space on the disk.
+  Use a computer without swap, or with encrypted swap, if that matters.
 - Whoever copies a guest key can change its password. The machine it came from is then refused, until an owner removes
   that guest and invites it again. It can have the same name, and keeps what it did.
 - A guest can find out how many hidden cases there are, from the database's own statistics. It cannot see what is in

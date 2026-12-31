@@ -14,7 +14,9 @@ WHAT IS CLOSED for a program, and refused if this system cannot do it:
     runner starts the next program only when none is left;
   - files: a mount namespace, in which everything is read-only. The one folder
     that a program writes in is its home and its temporary folder too, is in
-    memory, and is gone with the namespace. What it is given is never in a file on a disk.
+    memory, and is gone with the namespace. What it is given is in no file system
+    on a disk. A computer with swap can still move memory there: only the system's
+    administrator could keep this folder out of it (tmpfs's `noswap`);
     Landlock says what it may read;
   - shared memory, message queues and semaphores: an IPC namespace, so that it has
     none that others made or will use;
@@ -50,6 +52,7 @@ import struct
 import sys
 import tempfile
 import time
+import weakref
 from collections.abc import Callable, Iterable, Iterator
 from functools import partial
 from pathlib import Path
@@ -306,14 +309,33 @@ class Runner:
         return self._ask({"language": language, "code": code, "timeout": timeout})["raw"]
 
     def close(self) -> None:
-        """The runner ends by itself when nobody is at this end any more."""
-        if self._link is not None:
-            os.close(self._link.read)
-            os.close(self._link.write)
-            self._link = None
-        # Not once the key was asked for: that goes on in another process.
+        """The runner ends by itself when nobody is at this end any more. Returns when
+        it has: no program and no folder of it is left then."""
+        link, self._link = self._link, None
+        if link is None:
+            return
+        os.close(link.write)
+        ended = False
+        try:
+            # It has the other end alone, and lets go of that last of all. waitpid would
+            # not do: once the key was asked for, this is not its parent any more.
+            until = time.monotonic() + 2 * _END_S + 5
+            while (left := until - time.monotonic()) > 0 and select.select([link.read], [], [], left)[0]:
+                if not os.read(link.read, 1 << 16):
+                    ended = True
+                    break
+        finally:
+            os.close(link.read)
         with contextlib.suppress(ChildProcessError):
-            os.waitpid(self.pid, 0)
+            os.waitpid(self.pid, 0 if ended else os.WNOHANG)
+
+    def _handed_on(self) -> None:
+        """This process has forked, which a command does only to go on in the new one,
+        before it asks for the key. Had both an end, the runner would not notice that one is gone."""
+        link, self._link = self._link, None
+        if link is not None:
+            os.close(link.read)
+            os.close(link.write)
 
     def __enter__(self) -> Runner:
         return self
@@ -337,7 +359,10 @@ def start() -> Runner:
         _serve(_Link(theirs_in, theirs_out), readable)
     os.close(theirs_in)
     os.close(theirs_out)
-    return Runner(_Link(ours_in, ours_out), pid)
+    runner = Runner(_Link(ours_in, ours_out), pid)
+    known = weakref.ref(runner)     # The hook stays for good.
+    os.register_at_fork(after_in_parent=lambda: (one := known()) and one._handed_on())
+    return runner
 
 
 # ---- messages ---------------------------------------------------------------
@@ -455,7 +480,10 @@ class _Runs:
             if raw is not None:
                 unable[language] = raw
                 continue
-            languages[language] = (doctor._probe_version(commands[0], place)[0] or "unknown")[:200]
+            # Closed in as well: rustup's `rustc --version` can load a compiler from the
+            # network, as the folder it is called in may say.
+            said = self._confined(_version, 60, commands[0], place)
+            languages[language] = said[0] if said else "unknown"
         return {"languages": languages, "unable": unable}
 
     def _try_the_rules(self) -> None:
@@ -502,7 +530,7 @@ class _Runs:
     def program(self, language: str, code: str, timeout: int) -> dict[str, Any]:
         raw = self._confined(_execute, timeout + _GRACE_S, language, code, timeout, go=language == "go")
         if not isinstance(raw, dict):
-            return {"ok": False, "error": "the run ended without an answer"}
+            return {"ok": False, "error": "the run ended without an answer", "was_running": True}
         if not raw.get("ok") and "backend" not in raw:
             return raw      # The executor itself failed, and says why.
         if raw.get("backend") != "rust" or any(str(u).startswith("no_net") for u in raw.get("unenforced") or ()):
@@ -785,6 +813,10 @@ def _own_mounts(folder: str, cache: _Cache | None) -> None:
 
 def _execute(language: str, code: str, timeout: int) -> dict[str, Any]:
     return executor.execute(language, code, timeout=timeout, no_net=True)
+
+
+def _version(command: str, place: str) -> list[str]:
+    return [doctor._probe_version(command, place)[0] or "unknown"]
 
 
 def _try_to_get_out(outside: str, runner: int, files: list[str], shared: dict[str, int]) -> list[str]:

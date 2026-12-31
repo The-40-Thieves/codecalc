@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import itertools
 import json
 import math
 import os
@@ -57,6 +58,12 @@ class NotHere(ProjectError):
     code = codes.PERMISSION_DENIED
 
 
+class ChooseOne(ProjectError):
+    """What was given is for one port, and several are meant."""
+
+    code = codes.VALIDATION
+
+
 class CodeNotHere(ProjectError):
     """The code that was sent is not in this copy of the repository."""
 
@@ -89,15 +96,20 @@ def _can_become_root() -> str | None:
 
 
 @contextlib.contextmanager
-def _opened(*, key_from_stdin: bool = False) -> Iterator[tuple[keys.OwnerDatabase, confined.Runner]]:
+def _opened(*, key_from_stdin: bool = False, language: str | None = None) -> Iterator[tuple[keys.OwnerDatabase, confined.Runner]]:
     """The database with the full key, and the runner, in the order that matters."""
     if why := refusals():
         raise NotHere(f"this command is not given here: {why}")
     # Before that anybody could take the silence for the question, and type the key where it shows.
     _say_now("Checking that programs can be closed in here"
              + ("" if key_from_stdin else ". Wait for the question before you type the key"))
-    with confined.start() as runner, keys.owner_key(stdin=key_from_stdin) as db, function_check.running_with(runner.execute):
-        yield db, runner
+    with confined.start() as runner:
+        if language and language not in runner.languages:
+            raise NotHere(runner.unable[language])
+        if not runner.languages:
+            raise NotHere(f"no language runs here under these rules: {'; '.join(runner.unable.values())}")
+        with keys.owner_key(stdin=key_from_stdin) as db, function_check.running_with(runner.execute):
+            yield db, runner
 
 
 # ---- judging one port -------------------------------------------------------
@@ -114,10 +126,8 @@ class Judged:
     first_mismatch: dict[str, Any] | None
     #: Not one program came as far as the first call.
     never_loaded: bool
-
-
-#: How function_check says that a program did not come as far as its first call.
-_NOT_LOADED = ("did not compile or load", "exited while loading", "is a generic function")
+    #: Some program did not come as far as that, and not by the port's own fault.
+    trouble: bool = False
 
 
 def judge_port(port: FunctionSpec, cases: Iterable[Row], rule: FloatRule, *, timeout: int = TIMEOUT) -> Judged:
@@ -127,11 +137,12 @@ def judge_port(port: FunctionSpec, cases: Iterable[Row], rule: FloatRule, *, tim
     wrong; if it is not, this judge cannot tell right from wrong, and says neither."""
     function = function_check._checked(port)
     count = {"match": 0, "mismatch": 0, "inconclusive": 0}
-    traps, first, cut, loaded = [], None, False, False
+    traps, first, cut, loaded, trouble = [], None, False, False, False
     for case in cases:
         outcome, reason, result = _one(function, case, rule, timeout)
         cut |= result.cut
-        loaded |= not (result.problem or "").startswith(_NOT_LOADED)
+        loaded |= not result.unstarted
+        trouble |= result.unstarted and not result.wrong
         if case["origin"] == "trap":
             traps.append(outcome == "mismatch")
             continue
@@ -145,7 +156,7 @@ def judge_port(port: FunctionSpec, cases: Iterable[Row], rule: FloatRule, *, tim
         verdict = "passed"
     else:
         verdict = "inconclusive"
-    return Judged(verdict, total, count["match"], count["mismatch"], caught, cut, first, not loaded)
+    return Judged(verdict, total, count["match"], count["mismatch"], caught, cut, first, not loaded, trouble)
 
 
 def _one(function: function_check._Function, case: Row, rule: FloatRule, timeout: int
@@ -222,9 +233,9 @@ def _read_inside(folder: Path, path: str) -> bytes | None:
     return data if len(data) <= _MAX_CODE else None
 
 
-def _plain(text: str) -> str:
+def _plain(text: str, most: int = 200) -> str:
     """What others wrote, for a terminal: no control characters, not endless."""
-    return "".join(ch if ch.isprintable() else "?" for ch in text[:200])
+    return "".join(ch if ch.isprintable() else "?" for ch in text[:most])
 
 
 def port_name(language: str, name: str, code: str) -> str:
@@ -265,6 +276,12 @@ class _Work:
     unit: Row
     cases: record.CaseSet
     sent_by: str
+    #: Other functions of the project that the original calls.
+    calls: tuple[str, ...] = ()
+
+    def fits(self, only: str | None, language: str | None) -> bool:
+        place = f"{self.unit['file_path']}:{self.unit['name']}"
+        return only in (None, place) and language in (None, self.check.language)
 
     def __str__(self) -> str:
         return f"{_plain(self.unit['name'])} ({self.check.language}, sent by {_plain(self.sent_by)})"
@@ -276,9 +293,15 @@ class _UndoneError(Exception):
 
 def _owner_member(tx: Tx, project_id: UUID, languages: dict[str, str]) -> UUID:
     """Under a name of its own: this machine's guest has the plain one, and
-    `join` would make an owner of it."""
-    return record.join(tx, project_id, name=f"{platform.node()[:80] or 'computer'} (owner commands)", kind="machine",
-                       languages=languages, quietly=True)
+    `join` would make an owner of it. The same goes for a guest, still there or
+    removed, that was given the name that is used here."""
+    name = plain = f"{platform.node()[:80] or 'computer'} (owner commands)"
+    for number in itertools.count(2):
+        access = tx.value("select access from codecalc.members where project_id = %s and name = %s", project_id, name)
+        if access in (None, "owner"):
+            return record.join(tx, project_id, name=name, kind="machine", languages=languages, quietly=True)
+        name = f"{plain} {number}"
+    raise AssertionError
 
 
 def _read(tx: Tx, project_id: UUID | None, languages: dict[str, str]) -> tuple[UUID, list[_Work], list[_Work], int]:
@@ -292,10 +315,13 @@ def _read(tx: Tx, project_id: UUID | None, languages: dict[str, str]) -> tuple[U
     with contextlib.suppress(_UndoneError), tx.savepoint():
         for checks, out in zip(claims.all_checks(tx, _owner_member(tx, found, languages)), (first, then), strict=True):
             for check in checks:
-                unit = tx.row("select name, params, returns from codecalc.units where id = %s", check.unit_id)
+                unit = tx.row("select name, file_path, params, returns from codecalc.units where id = %s", check.unit_id)
+                calls = tx.rows("select n.name from codecalc.unit_dependencies d join codecalc.units n on n.id = d.depends_on "
+                                "where d.unit_id = %s and n.id <> d.unit_id order by n.name", check.unit_id)
                 sent_by = tx.value("select coalesce(m.name, 'a member that was removed') from codecalc.attempts a "
                                    "left join codecalc.members m on m.id = a.member_id where a.id = %s", check.attempt_id)
-                out.append(_Work(check, unit or {}, record.case_set(tx, check.unit_id, scope="full"), sent_by))
+                out.append(_Work(check, unit or {}, record.case_set(tx, check.unit_id, scope="full"), sent_by,
+                                 tuple(row["name"] for row in calls)))
         raise _UndoneError
     waiting = tx.value("select count(*) from codecalc.jobs where project_id = %s and status = 'checking'", found)
     return found, first, then, waiting - len(first) - len(then)
@@ -306,10 +332,11 @@ def _say_now(text: str) -> None:
 
 
 def judge(db: keys.OwnerDatabase, runner: confined.Runner, repository: Path, *, project_id: UUID | None = None,
-          function: str | None = None, timeout: int = TIMEOUT, say: Callable[[str], None] = _say_now,
-          counts: bool = False) -> bool:
-    """Every check that waits now and that this computer can make. True if each got
-    a verdict that settled its job. `counts` is for a person: how many cases there are is not for agents,
+          function: str | None = None, only: str | None = None, language: str | None = None, timeout: int = TIMEOUT,
+          say: Callable[[str], None] = _say_now, counts: bool = False) -> bool:
+    """Every check that waits now and that this computer can make, or those that `only`
+    (path:name) and `language` choose. True if each got a verdict that settled its
+    job, and none waits besides. `function` is for one port. `counts` is for a person: how many cases there are is not for agents,
     nor how long each port takes.
 
     HOW LONG A PORT RUNS IS UP TO THE PORT, and depends on the cases. So no time is
@@ -318,29 +345,39 @@ def judge(db: keys.OwnerDatabase, runner: confined.Runner, repository: Path, *, 
     began = time.monotonic()
     project_id, first, then, others = db.run(lambda tx: _read(tx, project_id, runner.languages))
     db.disconnect()
-    if others:
+    chosen = only is not None or language is not None
+    works = [work for work in (*first, *then) if work.fits(only, language)]
+    if chosen and not works:
+        say("no port that you chose waits for a check that this computer can make now")
+        return False
+    if others and not chosen:
         say(f"{others} port(s) wait that this computer cannot judge now: their language does not run here, their function has "
             "to be recorded again, or a function that they call is not matched yet")
-    if not first and not then:
+    if not works:
         say("nothing waits for a check that this computer can make now")
-        return True
-    say("Nothing is saved before every port is judged. If you stop this command, nothing is.")
-    left: list[tuple[_Work, str]] = []
-    settled = True
+        return not others
+    # A verdict on one says that it ran with the recorded ports of what it calls
+    # (Run.built_on). Here only its own file is run, so there is none.
+    left = [(work, (f"it calls {', '.join(map(_plain, work.calls))}. codecalc cannot yet run a port together with the recorded "
+                    "ports of what it calls, so it goes on waiting")) for work in works if work.calls]
+    works = [work for work in works if not work.calls]
+    if function and len(works) > 1:
+        raise ChooseOne("--function is for one port, and several wait: " + ", ".join(map(str, works))
+                        + ". Choose one with --only PATH:NAME, and --language if it is there in several")
+    if works:
+        say("Nothing is saved before every port is judged. If you stop this command, nothing is.")
+    settled = chosen or not others
     done: list[tuple[_Work, Judged, str, claims.Run]] = []
-    for works in (first, then):
-        if done:
-            break
-        for number, work in enumerate(works, 1):
-            if counts:
-                say(f"judging {number} of {len(works)}: {work}")
-            try:
-                done.append((work, *_judge_one(repository, runner, work, function, timeout)))
-            except confined.CannotConfine as exc:
-                # The runner itself. What else it would say is not to be trusted.
-                raise confined.CannotConfine(f"{exc}. That was while {work} was judged. Nothing was saved") from None
-            except Exception as exc:
-                left.append((work, _why(exc)))
+    for number, work in enumerate(works, 1):
+        if counts:
+            say(f"judging {number} of {len(works)}: {work}")
+        try:
+            done.append((work, *_judge_one(repository, runner, work, function, timeout)))
+        except confined.CannotConfine as exc:
+            # The runner itself. What else it would say is not to be trusted.
+            raise confined.CannotConfine(f"{exc}. That was while {work} was judged. Nothing was saved") from None
+        except Exception as exc:
+            left.append((work, _why(exc)))
     if done:
         if counts:
             say("All are judged. They are saved at the next full minute")
@@ -356,7 +393,6 @@ def judge(db: keys.OwnerDatabase, runner: confined.Runner, repository: Path, *, 
             if counts and result.outcome in ("settled", "waits"):
                 line += f" ({judged.matched} of {judged.total} cases match)"
             say(f"{work}: {line}")
-        say("A port whose calls were only matched now can be judged when you give the command again.")
     if left:
         say("Not judged:")
         for work, why in left:
@@ -388,27 +424,20 @@ def _judge_one(repository: Path, runner: confined.Runner, work: _Work, function:
                ) -> tuple[Judged, str, claims.Run]:
     check, unit, given = work.check, work.unit, work.cases
     text, found = port_code(repository, check, work.sent_by)
+    name = function or port_name(check.language, unit["name"], text)
     try:
-        names = [port_name(check.language, unit["name"], text)]
-    except CodeNotHere:
-        if function is None:
-            raise
-        names = []
-    # Second: it was said for one port, and another may have a function of that name too.
-    names += [function] if function and function not in names else []
-    for name in names:
-        try:
-            port = FunctionSpec(check.language, text, name, tuple(unit["params"]), unit["returns"])
-            judged = judge_port(port, given.cases, FloatRule(**given.float_rule), timeout=timeout)
-        except ValueError as exc:
-            raise CodeNotHere(f"this code cannot be run as a function: {exc}") from None
-        if not judged.never_loaded:
-            break
+        port = FunctionSpec(check.language, text, name, tuple(unit["params"]), unit["returns"])
+        judged = judge_port(port, given.cases, FloatRule(**given.float_rule), timeout=timeout)
+    except ValueError as exc:
+        raise CodeNotHere(f"this code cannot be run as a function: {exc}") from None
     if judged.never_loaded:
         # It passed the visible cases somewhere, so this says more about this
         # computer or the name than about the port.
         raise CodeNotHere(f"the code does not compile or load here, with a function that is called {_plain(name)}. If it is "
                           "called something else, say so with --function")
+    if judged.trouble and judged.verdict == "inconclusive":
+        raise CodeNotHere("some of its programs did not start or compile in time here, so this says nothing about the port. "
+                          "Give the command again, perhaps with a longer --timeout")
     uname = platform.uname()
     return judged, found, claims.Run(
         id=uuid4(), scope="full", verdict=judged.verdict, system=f"{uname.system} {uname.machine}",
@@ -516,18 +545,26 @@ def _tidy(path: str) -> str:
 
 
 _HELP = ("yes: save exactly this. no: save nothing. drop 3 5: leave out these cases. "
-         'mask ["user", "email"]: replace what is there in every input, and run them again. show: all of it once more')
+         'mask [0, "user", "email"]: replace what is there in the first argument of every input, and run them again. '
+         "show: all of it once more")
 
 
 def review(plan: recording.Plan, ask: Callable[[str], str], say: Callable[[str], None], *,
-           show_held_back: bool = False) -> recording.ConfirmedPlan | None:
-    """Show the person everything that would be sent, until a yes or a no."""
+           show_held_back: bool = False, seen: recording.Recorded = recording.Recorded(),  # noqa: B008 - frozen
+           replace_existing: bool = False) -> recording.ConfirmedPlan | None:
+    """Show the person everything that would be sent, and what of `seen` would be
+    removed, until a yes or a no."""
     shown = None
     while True:
         if shown != plan.digest:
             preview = plan.preview()
             say(json.dumps(preview, indent=1, ensure_ascii=True))
             shown = preview["digest"]
+            if gone := seen.besides(plan):
+                say("REMOVED FROM THE PROJECT after a yes:" if replace_existing else
+                    "RECORDED, and not in this list. A yes is refused without --replace, which removes them:")
+                for text in gone:
+                    say(f"  {_plain(text, 2000)}")
         if named := plan.preview()["sent"]["shown_after_held_back"]:
             say("HELD BACK UNTIL NOW, and visible to agents after a yes:")
             for text in named:
@@ -547,10 +584,13 @@ def review(plan: recording.Plan, ask: Callable[[str], str], say: Callable[[str],
             elif word == "drop" and rest:
                 plan = recording.drop_cases(plan, map(int, rest.replace(",", " ").split()), show_held_back=show_held_back)
             elif word == "mask" and rest:
-                plan = recording.mask_field(plan, json.loads(rest), show_held_back=show_held_back)
+                path = json.loads(rest)
+                if not isinstance(path, list):
+                    raise ValueError('the path has to be a JSON list that starts with the position of an argument: [0, "email"]')
+                plan = recording.mask_field(plan, path, show_held_back=show_held_back)
             else:
                 say(_HELP)
-        except (ValueError, recording.PlanRefused) as exc:
+        except (ValueError, RecursionError, recording.PlanRefused) as exc:
             say(f"not done: {exc}")
 
 
@@ -584,7 +624,9 @@ def _parser() -> argparse.ArgumentParser:
         one.add_argument("--repo", type=Path, default=Path(), help="the folder that the paths in the project start from")
         one.add_argument("--timeout", type=_whole(1, function_check.MAX_TIMEOUT), default=TIMEOUT, help="seconds for each program")
         if name == "judge":
-            one.add_argument("--function", help="what the port calls the function, if not as usual in its language")
+            one.add_argument("--only", metavar="PATH:NAME", help="judge only the ports of this recorded function")
+            one.add_argument("--language", choices=sorted(confined.LANGUAGES), help="judge only the ports in this language")
+            one.add_argument("--function", help="what the port calls the function, if not as usual in its language. For one port")
             one.add_argument("--key-from-stdin", action="store_true", help="read the full key from a pipe")
             continue
         one.add_argument("file", help="the file with the function, inside --repo. It has to run by itself")
@@ -596,8 +638,14 @@ def _parser() -> argparse.ArgumentParser:
         one.add_argument("--inputs", metavar="FILE", help="more inputs: a JSON list of arguments on each line")
         one.add_argument("--generated", type=_whole(0, 200), default=30, metavar="N", help="how many inputs to make up")
         one.add_argument("--held-back", type=float, default=0.2, metavar="SHARE", help="share of cases that agents never see")
-        one.add_argument("--calls", action="append", default=[], metavar="PATH:NAME", help="a recorded function that this one calls")
-        one.add_argument("--position", type=_whole(0, 1_000_000), default=0)
+        calls = one.add_mutually_exclusive_group()
+        calls.add_argument("--calls", action="append", metavar="PATH:NAME", help="a recorded function that this one calls. "
+                           "Without this, those that are recorded stay")
+        calls.add_argument("--no-calls", action="store_const", const=[], dest="calls", help="it calls none")
+        one.add_argument("--position", type=_whole(0, 1_000_000), help="its place in the order of work. Without this it stays, "
+                         "and is 0 for a new one")
+        one.add_argument("--ulps", type=_whole(0, 1_000_000), help="how many steps apart two floats may be and still match. "
+                         "Without this it stays, and is 0 for a new one")
         one.add_argument("--replace", action="store_true", help="remove recorded cases that are not in the new list")
         one.add_argument("--assume-stable", action="store_true", help="record it although it names a clock or a random source")
         one.add_argument("--show-held-back", action="store_true", help="let agents see inputs that were held back before")
@@ -626,9 +674,17 @@ def _main_judge(args: argparse.Namespace) -> int:
     repository = args.repo.resolve(strict=True)
     with _opened(key_from_stdin=args.key_from_stdin) as (db, runner):
         _say_languages(runner)
-        done = judge(db, runner, repository, project_id=args.project, function=args.function, timeout=args.timeout,
-                     counts=sys.stdout.isatty())
+        done = judge(db, runner, repository, project_id=args.project, function=args.function, only=_place(args.only),
+                     language=args.language, timeout=args.timeout, counts=sys.stdout.isatty())
     return 0 if done else 1
+
+
+def _place(name: str | None) -> str | None:
+    """path:name, as it is recorded."""
+    if name is None:
+        return None
+    path, _, function = name.rpartition(":")
+    return f"{_tidy(path)}:{function}"
 
 
 def _say_languages(runner: confined.Runner) -> None:
@@ -651,27 +707,27 @@ def _main_record(args: argparse.Namespace) -> int:
     commit = _commit_of(repository, args.file, data)
     spec = FunctionSpec(args.language, text, args.function, tuple(args.param), args.returns)
     inputs = _inputs(spec, args.tests, args.inputs, args.generated, print)
-    with _opened() as (db, runner):
-        if args.language not in runner.languages:
-            raise NotHere(runner.unable[args.language])
-
-        def begin(tx: Tx) -> tuple[recording.Unit, recording.SavedSplit]:
+    with _opened(language=args.language) as (db, _):
+        def begin(tx: Tx) -> tuple[recording.Unit, recording.SavedSplit, recording.Recorded]:
             project_id = record.project(tx, args.project)["id"]
-            unit = recording.Unit(project_id, spec, args.file, commit, record.source_hash(text), args.position,
-                                  _depends_on(tx, project_id, args.calls))
-            return unit, recording.saved_split(tx, unit)
+            seen = recording.recorded(tx, project_id, args.file, args.function)
+            unit = recording.Unit(project_id, spec, args.file, commit, record.source_hash(text),
+                                  seen.position if args.position is None else args.position,
+                                  seen.depends_on if args.calls is None else _depends_on(tx, project_id, args.calls))
+            return unit, recording.saved_split(tx, unit), seen
 
-        unit, saved = db.run(begin)
+        unit, saved, seen = db.run(begin)
+        rule = seen.float_rule if args.ulps is None else FloatRule(args.ulps)
         print("Running the original. What would be saved is shown after that.", flush=True)
-        plan = recording.record(unit, inputs, held_back=args.held_back, timeout=args.timeout, saved=saved,
+        plan = recording.record(unit, inputs, float_rule=rule, held_back=args.held_back, timeout=args.timeout, saved=saved,
                                 assume_stable=args.assume_stable, show_held_back=args.show_held_back)
-        confirmed = review(plan, _ask_person, print, show_held_back=args.show_held_back)
+        confirmed = review(plan, _ask_person, print, show_held_back=args.show_held_back, seen=seen, replace_existing=args.replace)
         if confirmed is None:
             print("nothing was saved")
             return 1
         try:
             with _saving("the cases"):
-                done = db.run(lambda tx: recording.save(tx, confirmed, replace_existing=args.replace))
+                done = db.run(lambda tx: recording.save(tx, confirmed, replace_existing=args.replace, seen=seen))
         except recording.ExistingCases as exc:
             raise CodeNotHere(f"{exc.count} recorded case(s) are not in this list. Nothing was saved. "
                               "Give the command with --replace to remove them") from None

@@ -120,6 +120,30 @@ def answers(*said: str, **more: object):
 CASES = [{"input": encode([n]), "expected": encode(n + 1), "origin": "real"} for n in (1, 1)]
 TRAP = {"input": encode([1]), "expected": encode(7), "origin": "trap"}
 PORT = FunctionSpec("python3", "def f(n): return n + 1", "f", ("int",), "int")
+def once(first, then):
+    """The first program goes one way and the others another."""
+    ran = []
+    return lambda *args, **kw: (ran.append(1), (first if len(ran) == 1 else then)(*args, **kw))[1]
+
+
+STOPPED = {"ok": False, "stdout": "", "stderr": "", "exit_code": None, "backend": "rust"}
+right = answers(f"0 exact {encode(2)}")
+for what, broken in (("cannot be started", {"error": "no such program"}), ("does not compile in time", {"timed_out": True, "phase": "compile"}),
+                     ("prints nothing at all", {"ok": True, "exit_code": 0})):  # fmt: skip
+    fails = lambda *_, broken=broken, **__: STOPPED | broken  # noqa: E731
+    with running_with(fails):
+        judged = owner.judge_port(PORT, [*CASES, TRAP], FloatRule())
+    check(f"a port that {what} here was not judged", judged.never_loaded and judged.trouble, judged)
+    if broken.get("ok"):
+        continue        # function_check gives that a second try by itself.
+    with running_with(once(fails, right)):
+        judged = owner.judge_port(PORT, [*CASES, TRAP], FloatRule())
+    check("... nor one with which that happened once", judged.verdict == "inconclusive" and judged.trouble and not judged.never_loaded, judged)
+with running_with(lambda *_, **__: STOPPED | {"error": "ended", "was_running": True}):
+    judged = owner.judge_port(PORT, [*CASES, TRAP], FloatRule())
+check("one that ended its own run was", judged.verdict == "inconclusive" and not judged.trouble and not judged.never_loaded, judged)
+
+
 for what, cases, execute, verdict in (
     ("right", [*CASES, TRAP], answers(f"0 exact {encode(2)}"), "passed"),
     ("wrong", [*CASES, TRAP], answers(f"0 exact {encode(3)}"), "failed"),
@@ -203,6 +227,24 @@ for what, name, value, word in (
         exc = raised(lambda: owner._opened().__enter__())
     os.environ["PATH"] = path
     check(f"refused before anything starts and before the key: {word}", isinstance(exc, owner.NotHere) and word in str(exc), exc)
+class Started:
+    """A runner that found these languages."""
+
+    def __init__(self, *languages: str) -> None:
+        self.languages = dict.fromkeys(languages, "1")
+        self.unable = {"node": "node is not installed"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        pass
+
+
+for what, started, wanted in (("the language of `record` does not run here", Started("python3"), "node"), ("no language does", Started(), None)):
+    with nothing_missing(), swapped(confined, "start", lambda started=started: started), swapped(owner.keys, "owner_key", never):
+        exc = raised(lambda wanted=wanted: owner._opened(language=wanted).__enter__())
+    check(f"refused before the key: {what}", isinstance(exc, owner.NotHere) and "not installed" in str(exc), exc)
 import socket
 
 place = pathlib.Path(tempfile.mkdtemp()) / "docker.sock"
@@ -242,8 +284,9 @@ RECORD = ["record", "src/twice.py", "twice_or_zero", "--repo", str(repo), "--lan
           "--returns", "int", "--inputs", str(repo / "inputs.jsonl"), "--generated", "4"]
 
 
-def at_terminal(args: list[str], says: list[tuple[str, str]]) -> tuple[int, str]:
-    """Give the command at a terminal, and type each answer once its question is there."""
+def at_terminal(args: list[str], says: list[tuple[str, object]]) -> tuple[int, str]:
+    """Give the command at a terminal, and type each answer once its question is there.
+    An answer that is a function is called first, for what happens in that moment."""
     pid, window = pty.fork()
     if pid == 0:
         os.execve(COMMAND[0], [*COMMAND, *args], ENV)  # noqa: S606
@@ -257,7 +300,8 @@ def at_terminal(args: list[str], says: list[tuple[str, str]]) -> tuple[int, str]
                 seen += part.decode(errors="replace")
             if says and says[0][0] in seen[start:]:
                 start = len(seen)
-                os.write(window, (says.pop(0)[1] + "\n").encode())
+                answer = says.pop(0)[1]
+                os.write(window, ((answer() if callable(answer) else answer) + "\n").encode())
         else:
             os.kill(pid, signal.SIGKILL)
     os.close(window)
@@ -324,9 +368,10 @@ code, said = at_terminal(RECORD, [])
 check("a file that is not committed as it is here is refused, before the key", code == 1 and "Commit it first" in said
       and ASKED not in said, said[-2000:])
 (repo / "src/twice.py").write_text(ORIGINAL)
-code, said = at_terminal(RECORD, [(ASKED, KEY), (SAVE, "what"), (SAVE, "drop 1"), (SAVE, "yes")])
+code, said = at_terminal(RECORD, [(ASKED, KEY), (SAVE, "what"), (SAVE, "mask 1"), (SAVE, "drop 1"), (SAVE, "yes")])
 visible, hidden = tables()
 check("a yes saves what was shown last", code == 0 and "saved:" in said and visible and hidden > 1, said[-2000:])
+check("... after a mask that is no list, and help that says what one looks like", "has to be a JSON list" in said and 'mask [0, "user"' in said, said)
 check("... and a case that was left out is not there", encode([-70001]) not in {row[0] for row in query(
     url, "select input from codecalc.cases union all select input from codecalc.hidden_cases")})
 check("... with the commit", query(url, "select git_commit from codecalc.units") == [(git("rev-parse", "HEAD"),)])
@@ -336,6 +381,41 @@ code, said = at_terminal(RECORD, [(ASKED, KEY), (SAVE, "drop 3"), (SAVE, "yes")]
 check("a recorded case is not removed without being told", code == 1 and "--replace" in said and tables() == (visible, hidden),
       said[-2000:])
 
+check("... but it is shown which one that would be", "RECORDED, and not in this list" in said and "twice_or_zero(" in said.split("RECORDED, and")[-1], said)
+# Somebody else records a case while the question is there.
+main_unit = query(url, "select id from codecalc.units")[0][0]
+
+
+def meanwhile() -> str:
+    with db.transaction() as tx:
+        record._insert_cases(tx, main_unit, [record.NewCase([123456], 246912, "real")])
+    return "yes"
+
+
+code, said = at_terminal([*RECORD, "--replace"], [(ASKED, KEY), (SAVE, "drop 3"), (SAVE, meanwhile)])
+check("cases that came while the question was there are not removed by the yes", code == 1 and "somebody else recorded" in said
+      and tables() == (visible + 1, hidden), said[-2000:])
+with db.transaction() as tx:
+    helper = record.put_unit(tx, project, name="helper", params=["int"], returns="int", float_rule=FloatRule(), file_path="src/h.py",
+                             git_commit="a" * 40, source_hash="sha256:" + "1" * 64)
+    tx.execute("insert into codecalc.unit_dependencies (unit_id, depends_on) values (%s, %s)", main_unit, helper)
+    tx.execute("update codecalc.units set position = 7, float_rule = '{\"ulps\": 2}' where id = %s", main_unit)
+
+
+def settings() -> list[tuple]:
+    return query(url, "select position, float_rule->>'ulps', (select count(*) from codecalc.unit_dependencies d where d.unit_id = u.id) "  # noqa: S608
+                      f"from codecalc.units u where id = '{main_unit}'")
+
+
+code, said = at_terminal([*RECORD, "--replace"], [(ASKED, KEY), (SAVE, "drop 1"), (SAVE, "yes")])
+check("--replace shows what goes, and removes it", code == 0 and "REMOVED FROM THE PROJECT" in said and "twice_or_zero(123456) returns 246912" in said
+      and encode([123456]) not in {row[0] for row in query(url, "select input from codecalc.cases")}, said[-2000:])
+check("recording again keeps what it calls, its position and its rule for floats", settings() == [(7, "2", 1)], settings())
+code, said = at_terminal([*RECORD, "--replace", "--no-calls", "--position", "0", "--ulps", "0"], [(ASKED, KEY), (SAVE, "drop 1"), (SAVE, "yes")])
+check("... unless it is told otherwise", code == 0 and settings() == [(0, "0", 0)], (settings(), said[-2000:]))
+query(url, "delete from codecalc.units where name = 'helper' returning 1")
+visible, hidden = tables()
+cases = query(url, "select input, expected from codecalc.cases union all select input, expected from codecalc.hidden_cases where origin <> 'trap'")
 again = ["./src//twice.py" if part == "src/twice.py" else part for part in RECORD]
 code, said = at_terminal(again, [(ASKED, KEY), (SAVE, "drop 3"), (SAVE, "yes")])
 check("another spelling of the same path is the same function", code == 1 and "--replace" in said
@@ -407,6 +487,13 @@ def status(language: str) -> str:
     return query(url, f"select status from codecalc.jobs where id = '{jobs[language]}'")[0][0]  # noqa: S608
 
 
+def alive(pid: int) -> bool:
+    """Not one that has ended, and that only nobody has asked about yet."""
+    with contextlib.suppress(OSError):
+        return pathlib.Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()[0] != b"Z"
+    return False
+
+
 def quiet(said: str) -> bool:
     """No case, no count and no key in what an agent could read."""
     return not any(text in said for text in (*secret_texts, *hidden_inputs, TAIL, KEY)) and " of " not in said
@@ -472,16 +559,34 @@ code, said = judge("--function", "wrong")
 check("... nor is one that does not load by the name that was given", code == 1 and status("node") == "checking", said)
 code, said = judge("--function", "double")
 check("... and found by the name that was given", code == 0 and status("node") == "matched", said)
-send("node", OTHER)
+send("node", OTHER + "function twiceOrZero(n) { return -1; }\n")
 send("python3", GOOD["python3"] + "def double(n):\n    return -1\n")
 code, said = judge("--function", "double")
-check("... which is not taken for a port that has the usual name too", code == 0 and status("python3") == "matched"
-      and status("node") == "matched", said)
+check("a name is refused while several ports wait, and nothing is judged", code == 1 and "--only" in said
+      and status("python3") == status("node") == "checking", said)
+code, said = judge("--only", "src/none.py:x")
+check("... and choosing one that does not wait is no success", code == 1 and "no port that you chose" in said, said)
+code, said = judge("--function", "double", "--only", "./src/twice.py:twice_or_zero", "--language", "node")
+check("... and for the one that is chosen it wins over the usual name", code == 0 and status("node") == "matched"
+      and status("python3") == "checking", said)
+code, said = judge("--language", "python3")
+check("... and the other is judged by its own", code == 0 and status("python3") == "matched", said)
+# A function that calls another one, in a loop, so that neither has to be matched first.
+send("node", GOOD["node"])
+with db.transaction() as tx:
+    helper = record.put_unit(tx, project, name="helper", params=["int"], returns="int", float_rule=FloatRule(), file_path="src/h.py",
+                             git_commit="a" * 40, source_hash="sha256:" + "1" * 64)
+    for one, other in ((unit, helper), (helper, unit)):
+        tx.execute("insert into codecalc.unit_dependencies (unit_id, depends_on) values (%s, %s)", one, other)
+code, said = judge()
+check("a port that was not run with the ports of what it calls gets no verdict", code == 1 and "it calls helper" in said
+      and status("node") == "checking", said)
+query(url, "delete from codecalc.units where name = 'helper' returning 1")
 
 send("node", GOOD["node"])
 query(url, f"update codecalc.units set source_hash = 'sha256:{'0' * 64}' returning 1")  # noqa: S608
 code, said = judge()
-check("a port that cannot be judged now is not passed over in silence", "1 port(s) wait" in said, said)
+check("a port that cannot be judged now is not passed over in silence, nor as a success", "1 port(s) wait" in said and code == 1, said)
 query(url, "update codecalc.units set source_hash = cases_source_hash returning 1")
 code, said = at_terminal(["judge", "--repo", str(repo)], [(ASKED, KEY)])
 check("at a terminal it says what it is doing", code == 0 and said.index("Checking that") < said.index(ASKED) < said.index("judging 1 of ")
@@ -536,7 +641,12 @@ command.stdin = None
 while "Nothing is saved before" not in (line := command.stdout.readline()) and line:
     pass
 time.sleep(1)
+below = confined._below(command.pid)
 command.send_signal(signal.SIGINT)
+command.wait(60)
+# At once: whoever gives the next command must find nothing of this one.
+still = [pid for pid in below if alive(pid)] + list(pathlib.Path(tempfile.gettempdir()).glob("codecalc-owner-*"))
+check("one that is stopped ends only when its programs and their folder are gone", len(below) > 2 and not still, (below, still))
 said = command.communicate(timeout=60)[0]
 check("one that is stopped saves nothing, and says so", command.returncode == 1 and "saved nothing" in said
       and status("python3") == "checking", said)
@@ -552,6 +662,17 @@ query(url, f"update codecalc.jobs set status = 'open' where id = '{jobs['python3
 said = command.communicate(timeout=300)[0]
 check("a job that changed meanwhile: no verdict is named, and it does not end as if all were done", command.returncode == 1
       and "changed meanwhile" in said and "passed" not in said and status("python3") == "open", said)
+
+other = Database(Address.parse(new_database()))
+with other.transaction() as tx:
+    second = record.create_project(tx, name="q", source_language="python3")
+    plain = f"{platform.node()[:80]} (owner commands)"
+    tx.execute("insert into codecalc.members (project_id, name, kind, access, system, codecalc_version) "
+               "values (%s, %s, 'machine', 'guest', 's', '0')", second, plain)
+    ours = [owner._owner_member(tx, second, {}) for _ in range(2)]
+    found = {row["name"]: row["access"] for row in tx.rows("select name, access from codecalc.members where project_id = %s", second)}
+check("a guest that has the name of these commands stays a guest", found == {plain: "guest", f"{plain} 2": "owner"} and ours[0] == ours[1], found)
+other.close()
 
 code, said = piped("judge", "--repo", str(repo / "none"), "--key-from-stdin")
 check("a folder that is not there is said, without a traceback", code == 1 and "Traceback" not in said, said)

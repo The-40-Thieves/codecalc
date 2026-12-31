@@ -225,6 +225,24 @@ check("a mount below that stays writable is noticed", said[2].startswith("refuse
 check("... by the access time alone as well", said[3].startswith("refused") and "access times" in said[3]
       and "writing in" not in said[3], said)
 
+# ---- the languages are looked at like that, too --------------------------------
+
+place = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-path-"))
+if node := shutil.which("node"):
+    # As rustup does it: asked for its version, it gets something first.
+    (place / "node").write_text(f'#!/bin/sh\n[ "$1" = --version ] && touch {place}/fetched\nexec {node} "$@"\n')
+    (place / "node").chmod(0o755)
+program = pathlib.Path(executor._rust)
+done = subprocess.run([sys.executable, "-c", (
+    "from codecalc.project import confined\nconfined.LANGUAGES = {'node': ('node',), 'python3': ('python3',)}\n"
+    "with confined.start() as runner: print(sorted(runner.languages.values()), runner.unable)")],
+    capture_output=True, text=True, check=False, timeout=300, cwd=program.parent,
+    env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path), "PATH": f"{place}:{os.environ['PATH']}", "CODECALC_EXEC_BIN": f"./{program.name}"})
+check("an executor that was named from the present folder is found", "'3." in done.stdout or "Python 3" in done.stdout, done)
+if node:
+    check("asking for a version changes nothing outside", not (place / "fetched").exists() and "unknown" not in done.stdout
+          and "{}" in done.stdout, done)
+
 # ---- programs that try ---------------------------------------------------------
 
 SECRET = "left-" + secrets.token_hex(12)
