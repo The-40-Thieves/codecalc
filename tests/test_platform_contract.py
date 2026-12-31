@@ -35,7 +35,7 @@ import tempfile
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from codecalc import executor
+from codecalc import executor, rlimits
 
 FAILS: list[str] = []
 SKIPS: list[str] = []
@@ -233,6 +233,9 @@ KNOWN_FALLBACK_UNENFORCED = {
     "memory_limit_not_enforced_on_macos",
     "strict_profile_not_requested",
 }
+# A host whose own hard limit is lower, or that refuses to set one, says so in every run.
+KNOWN_FALLBACK_UNENFORCED |= {f"{label}_{what}" for _, label in rlimits._KINDS.values()
+                              for what in ("not_set", "clamped_to_hard_rlimit")}
 
 if not executor._rust:
     # NOT a skip. This whole file used to be `if _rust: <everything>`, so on a
