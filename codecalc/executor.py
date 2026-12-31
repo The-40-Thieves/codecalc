@@ -21,6 +21,7 @@ enforced.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import math
@@ -282,13 +283,16 @@ def nproc_limit() -> int:
     return tasks + headroom if tasks is not None else FALLBACK_NPROC_LIMIT
 
 
-def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0):
+def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0, *,
+            builds: bool = False):
     """preexec_fn applying rlimits, or None where there are no rlimits to apply.
 
     Windows has no setrlimit and no fork, so there is nothing to hook: the
     fallback executor there gets a wall-clock timeout and a process-tree kill
     and nothing else. The Rust executor is the one that carries real limits on
     Windows (a Job Object), which is why `backend()` matters more there.
+
+    `builds` also takes out of the child's umask what it takes from the owner.
     """
     if IS_WINDOWS:
         return None
@@ -304,6 +308,8 @@ def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0):
     mem = max_memory_mb * 1024 * 1024 if max_memory_mb > 0 else AS_LIMIT_BYTES
 
     def _apply():
+        if builds:
+            os.umask(os.umask(0o077) & ~0o700)
         try:
             resource.setrlimit(resource.RLIMIT_CPU, (cpu,) * 2)
             resource.setrlimit(resource.RLIMIT_AS, (mem,) * 2)
@@ -352,6 +358,12 @@ def session_worker_limits():
     return _apply
 
 
+#: The umask the programs we run start with. A server that changes its own sets
+#: this to the one it was started with (`server._keep_owner_rights`); -1 leaves
+#: a program the one of this process.
+program_umask = -1
+
+
 def _popen_group(argv: list[str]) -> subprocess.Popen:
     """Spawn with the child at the head of its own process group/job.
 
@@ -364,7 +376,7 @@ def _popen_group(argv: list[str]) -> subprocess.Popen:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    return subprocess.Popen(argv, **kwargs)
+    return subprocess.Popen(argv, umask=program_umask, **kwargs)
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -702,7 +714,10 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
               max_memory_mb: int = 0, max_cpu: int = 0,
               max_output_bytes: int = MAX_OUTPUT_BYTES,
               pythonpath: str | None = None,
-              extra_env: dict[str, str] | None = None) -> tuple[int, bytes, bytes, bool, int]:
+              extra_env: dict[str, str] | None = None,
+              builds: bool = False) -> tuple[int, bytes, bytes, bool, int]:
+    # `builds`: this is the compiler. The program it makes is started next, so
+    # its files keep the owner's rights whatever the umask.
     # NOTE: preexec_fn is unsafe under threads (PLW1509) — this is the PYTHON
     # FALLBACK path only, used when the Rust binary is absent. It serializes
     # spawns with a lock to avoid concurrent fork+preexec races; the production
@@ -727,13 +742,13 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
-            "preexec_fn": _limits(timeout, max_memory_mb, max_cpu),
+            "preexec_fn": _limits(timeout, max_memory_mb, max_cpu, builds=builds),
         }
         if IS_WINDOWS:
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             popen_kwargs["start_new_session"] = True
-        proc = subprocess.Popen(argv, **popen_kwargs)
+        proc = subprocess.Popen(argv, umask=program_umask, **popen_kwargs)
         out_reader = _BoundedDrain(proc.stdout, max_output_bytes)
         err_reader = _BoundedDrain(proc.stderr, max_output_bytes)
         # The two drain threads are held separately as well as in `threads`.
@@ -1266,6 +1281,8 @@ def _write_scratch_nofollow(target: Path, content: str) -> None:
     fd = os.open(target, _SCRATCH_WRITE_FLAGS, 0o600)
     # newline="": the code as it was given, also on Windows.
     with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+        if not IS_WINDOWS:
+            os.fchmod(fd, 0o600)  # whatever the umask took away
         fh.write(content)
 
 
@@ -1325,6 +1342,34 @@ Module._resolveFilename = function (request, parent, isMain, options) {
 _NODE_SIBLING_SHIM_NAME = "_codecalc_node_sibling_shim.js"
 
 
+#: For the folders that hold a run's or a session's files: the user's own, whatever
+#: the umask. Windows folders keep the rights they inherit, as before.
+PRIVATE_DIR_MODE = 0o777 if IS_WINDOWS else 0o700
+
+
+def _mkdir_private(d: Path) -> None:
+    """Make one folder. FileExistsError if the name is taken."""
+    d.mkdir(mode=PRIVATE_DIR_MODE)
+    # A umask can take the owner's rights away as well; only then is it changed.
+    if not IS_WINDOWS and d.lstat().st_mode & 0o700 != 0o700:
+        d.chmod(PRIVATE_DIR_MODE)
+
+
+def make_private_dir(d: Path, *, exist_ok: bool = True) -> None:
+    """Create a folder, and each missing one above it, for the current user only.
+    `parents=True` would give the ones above the default mode. A folder that
+    exists keeps its mode."""
+    for parent in reversed(d.parents):
+        if not parent.is_dir():
+            with contextlib.suppress(FileExistsError):
+                _mkdir_private(parent)
+    try:
+        _mkdir_private(d)
+    except FileExistsError:
+        if not (exist_ok and d.is_dir()):
+            raise
+
+
 def _reset_run_scratch_dir(workdir: str) -> Path:
     """`workdir`/`registry.RUN_SCRATCH_DIRNAME`, WIPED AND RECREATED FRESH on
     every call — never reused across executions. Mirrors main.rs's own reset
@@ -1373,7 +1418,7 @@ def _reset_run_scratch_dir(workdir: str) -> Path:
     try:
         st = d.lstat()
     except FileNotFoundError:
-        d.mkdir()
+        _mkdir_private(d)
         return d
     if not stat.S_ISDIR(st.st_mode):
         raise OSError(
@@ -1392,7 +1437,7 @@ def _reset_run_scratch_dir(workdir: str) -> Path:
         raise OSError(
             f"refusing to reset the runner scratch directory {d}: its "
             "identity changed between being scanned and being removed")
-    d.mkdir()
+    _mkdir_private(d)
     return d
 
 
@@ -1542,7 +1587,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                 # the workdir root.
                 rc, out, err, to, _, compile_drain_error, compile_seen = _run_step(
                     argv, run_dir_s, timeout, "", max_memory_mb, max_cpu, cap,
-                    pythonpath=workdir, extra_env=node_extra_env)
+                    pythonpath=workdir, extra_env=node_extra_env, builds=True)
             except OSError as exc:
                 # The compiler binary itself is missing or not executable.
                 # Unhandled, this escaped as a raised exception instead of the
@@ -2121,10 +2166,118 @@ def execute(language: str, code: str, stdin: str = "", timeout: int = 10,
         max_cpu=max_cpu, no_net=no_net))
 
 
+def _open_to_read(path: Path) -> int:
+    """Open a file that a program can replace: only to read, without waiting for
+    anything, and not through a link."""
+    if not IS_WINDOWS:
+        return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    # `os.open` would keep the program from removing or renaming the file.
+    import ctypes
+    import msvcrt
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CreateFileW.argtypes = (ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                     ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                                     ctypes.c_void_p)
+    # GENERIC_READ; share read, write and delete; OPEN_EXISTING;
+    # FILE_FLAG_OPEN_REPARSE_POINT, which opens a link itself.
+    handle = kernel32.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+
+
+def open_plain_file(path: Path) -> int | None:
+    """A descriptor for reading `path`, or None if it is not a plain file.
+    OSError if it is missing or cannot be opened."""
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        return None
+    fd = _open_to_read(path)
+    st = os.fstat(fd)
+    link = getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    if stat.S_ISREG(st.st_mode) and not link:
+        return fd
+    os.close(fd)
+    return None
+
+
+#: Ends a cut stream of the native executor (`bounds.rs`, TRUNCATION_MARKER).
+_NATIVE_TRUNCATION_MARKER = "\n...[truncated]"
+
+
+class _StreamedOutput:
+    """What a running program has printed so far, read from its output file.
+
+    The file is opened once and every later look goes through that one
+    descriptor, so the text and the size always describe the same file. Only a
+    plain file is read; anything else in its place gives no partial output, and
+    the result's own `stdout` is unaffected. It keeps at most `cap` bytes (and
+    one more, which shows that there was more), while `size` goes on counting.
+    Made before the program starts: a file that is there by then belongs to an
+    earlier run in the same folder and is passed over.
+    """
+
+    def __init__(self, path: Path, cap: int):
+        self._path = path
+        self._cap = cap
+        self._fd: int | None = None
+        self._refused = False
+        self._kept = bytearray()
+        self.size = 0
+        self._earlier: tuple[int, int, int] | None = None
+        with contextlib.suppress(OSError):
+            fd = open_plain_file(path)
+            if fd is not None:
+                self._earlier = self._identity(fd)
+                os.close(fd)
+
+    @staticmethod
+    def _identity(fd: int) -> tuple[int, int, int]:
+        # The time as well: a new file can get the number of a deleted one.
+        st = os.fstat(fd)
+        return st.st_dev, st.st_ino, st.st_ctime_ns
+
+    def _open(self) -> None:
+        try:
+            self._fd = open_plain_file(self._path)
+        except OSError:
+            return  # not there yet; the next look tries again
+        self._refused = self._fd is None
+        if self._fd is not None and self._identity(self._fd) == self._earlier:
+            self.close()
+
+    def grew(self) -> bool:
+        """Read what is new. Whether there was anything."""
+        if self._fd is None and not self._refused:
+            self._open()
+        if self._fd is None:
+            return False
+        while (room := self._cap + 1 - len(self._kept)) > 0:
+            chunk = os.read(self._fd, room)
+            if not chunk:
+                break
+            self._kept += chunk
+        size = os.fstat(self._fd).st_size
+        if size <= self.size:
+            return False
+        self.size = size
+        return True
+
+    def text(self) -> str:
+        """What was kept, cut and marked the way the executor does `stdout`."""
+        kept = bytes(self._kept)
+        text = kept[:_cut_utf8(kept, self._cap)].decode(errors="replace")
+        return text + _NATIVE_TRUNCATION_MARKER if len(kept) > self._cap else text
+
+    def close(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+
 async def execute_stream(spec, on_progress=None) -> dict:
     """Execute a canonical request and report protocol-neutral progress."""
     import asyncio
-    import contextlib
 
     if _rust is None:
         result = execute(
@@ -2180,9 +2333,16 @@ async def execute_stream(spec, on_progress=None) -> dict:
                 return contract.stamp(_ensure_strict_profile_disclosure(unstored))
             args += ["--stdin-file", stdin_path]
 
+        # The Rust backend now writes `run.out` inside its own scratch
+        # subdirectory, not directly under `workdir` — see
+        # registry.RUN_SCRATCH_DIRNAME's docstring.
+        output = _StreamedOutput(
+            workdir / registry.RUN_SCRATCH_DIRNAME / "run.out",
+            spec.max_output_kb * 1024 if spec.max_output_kb > 0 else MAX_OUTPUT_BYTES)
         proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            umask=program_umask,
         )
         if proc.stdin is None:
             raise RuntimeError("streaming executor stdin pipe was not created")
@@ -2209,32 +2369,27 @@ async def execute_stream(spec, on_progress=None) -> dict:
         # large the result is.
         communicate_task = asyncio.create_task(proc.communicate())
 
-        # The Rust backend now writes `run.out` inside its own scratch
-        # subdirectory, not directly under `workdir` — see
-        # registry.RUN_SCRATCH_DIRNAME's docstring.
-        out_path = workdir / registry.RUN_SCRATCH_DIRNAME / "run.out"
-        last_len = 0
-        partial = ""
-        while not communicate_task.done():
-            # `asyncio.wait`, not `wait_for` — `wait_for` cancels the awaited
-            # future on its own timeout, which would tear down the very
-            # drain this loop depends on after the first 0.25s tick.
-            await asyncio.wait({communicate_task}, timeout=0.25)
-            if out_path.exists():
-                data = out_path.read_bytes()
-                if len(data) > last_len:
-                    chunk = data[last_len:].decode(errors="replace")
-                    partial += chunk
-                    last_len = len(data)
-                    if on_progress is not None:
-                        await on_progress(last_len, f"stdout so far: {last_len} bytes")
+        try:
+            done = False
+            while not done:
+                # `asyncio.wait`, not `wait_for` — `wait_for` cancels the awaited
+                # future on its own timeout, which would tear down the very
+                # drain this loop depends on after the first 0.25s tick.
+                await asyncio.wait({communicate_task}, timeout=0.25)
+                # Asked before the look, so that one look follows the end.
+                done = communicate_task.done()
+                if output.grew() and on_progress is not None:
+                    await on_progress(output.size, f"stdout so far: {output.size} bytes")
+        finally:
+            # Before the clean-up below: Windows cannot delete an open file.
+            output.close()
 
         stdout_bytes, stderr_bytes = communicate_task.result()
         result = json.loads(stdout_bytes.decode(errors="replace"))
         if not isinstance(result, dict) or "ok" not in result:
             return {"ok": False,
                     "error": f"executor invalid output: {stderr_bytes[:200]!r}"}
-        result["streamed_partial"] = partial
+        result["streamed_partial"] = output.text()
         result["streamed"] = True
         result["backend"] = "rust"
         _name_the_failure(result)
@@ -2260,22 +2415,37 @@ async def execute_stream(spec, on_progress=None) -> dict:
         # CancelledError itself is never caught anywhere above, so it keeps
         # propagating to the caller once this block finishes — cancellation
         # must never come back as a `stream failed:` result.
-        if communicate_task is not None and not communicate_task.done():
-            communicate_task.cancel()
-        if proc is not None and proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            # Confirms the kill actually took effect before the workdir it
-            # was writing into is removed, rather than trusting that a sent
-            # SIGKILL and an about-to-run rmtree can never race. Bounded and
-            # best-effort: a process that somehow survives this long is not
-            # worth blocking cleanup on any further.
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=5)
-        if stdin_path:
-            Path(stdin_path).unlink(missing_ok=True)
-        if owned:
-            _rmtree_checked(workdir, created_identity)
+        try:
+            if proc is not None and proc.returncode is None:
+                # SIGTERM first: the executor ends the program's whole process
+                # group on it, which nobody can do for it after a SIGKILL. On
+                # Windows this is a kill, and its job object ends the rest.
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                # Confirms that it is gone before the workdir it was writing
+                # into is removed. Its pipes are read meanwhile: asyncio reports
+                # a process as ended only after both are at their end, which a
+                # large result nobody reads would prevent. Bounded and
+                # best-effort. Shielded, because an anyio cancel scope, which is
+                # how a client's cancel arrives, ends every further await at once.
+                if communicate_task is None or communicate_task.done():
+                    communicate_task = asyncio.create_task(proc.communicate())
+                import anyio
+                with anyio.CancelScope(shield=True):
+                    ended, _ = await asyncio.wait({communicate_task}, timeout=3)
+                    if not ended:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        await asyncio.wait({communicate_task}, timeout=5)
+        finally:
+            if communicate_task is not None and not communicate_task.cancel():
+                # Done: take its error, if any, or asyncio logs it as unseen.
+                with contextlib.suppress(asyncio.CancelledError):
+                    communicate_task.exception()
+            if stdin_path:
+                Path(stdin_path).unlink(missing_ok=True)
+            if owned:
+                _rmtree_checked(workdir, created_identity)
 
 
 def catalog() -> list[dict]:
