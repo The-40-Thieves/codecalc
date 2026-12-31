@@ -266,7 +266,8 @@ check("the note names both, and says of both only what holds for both", r["note"
     "sin has no exact rational form, and pi is irrational; the values used are binary64 approximations, "
     "so this result is NOT exact"), f"-> {r['note']}")
 r = server.compare_threshold("1/25", ">", "0.05")
-check("an exact comparison looks as it did", set(r) - {"contract_version"} == {
+# `unenforced`: macOS names the limit that it does not have.
+check("an exact comparison looks as it did", set(r) - {"contract_version", "unenforced"} == {
     "ok", "a", "b", "op", "holds", "difference", "shortfall"}, f"-> {r}")
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else "\n=== ALL WHOLE FLOOR TESTS PASS ===")
