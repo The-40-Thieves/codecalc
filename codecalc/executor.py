@@ -2391,9 +2391,10 @@ def catalog() -> list[dict]:
     return langs
 
 
-def probe(timeout: float = 15) -> dict:
+def probe(timeout: float = 15, *, fallback: bool = True) -> dict:
     """Runtime availability per language (uses the Rust --probe when present, and
-    waits `timeout` seconds for it)."""
+    waits `timeout` seconds for it). Without `fallback` the answer is empty when the
+    binary gives none: PATH alone does not show what the AppContainer can read."""
     if _rust:
         try:
             proc = subprocess.run([_rust, "--probe"], capture_output=True, timeout=timeout)
@@ -2403,6 +2404,8 @@ def probe(timeout: float = 15) -> dict:
         except Exception:
             # Native probe failed or unavailable; fall through to Python runtime probe.
             pass
+    if not fallback:
+        return {}
     # Python fallback: check the primary command of each language, on the SANDBOX
     # PATH — the one doctor and every real run use. This server's own PATH can
     # hold tools the sandbox cannot reach, and miss the ones it can.
