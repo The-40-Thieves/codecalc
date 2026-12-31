@@ -1,5 +1,7 @@
 # Changelog
 
+- **`codecalc[projects]` extra (THE-2144):** the Postgres driver for shared projects. Opt-in and not part of `codecalc[full]`. `codecalc doctor` lists it under `extras`; when it is absent, it is not reported as something to fix.
+- **Two commands for the owner of a shared project, on Linux:** `codecalc project record` runs an original function, shows every case that would be saved and saves them after a typed yes. `codecalc project judge` runs the ports that wait for a full check against every case, hidden ones too, and saves the verdict without printing a case. The process that has the full key starts no program: another one runs them one at a time, each in Linux namespaces of its own, without a network, and with no process or file of it left afterwards. Both refuse where this does not hold, such as on a system that restricts namespaces. A port of a function that calls another recorded one is not judged yet and goes on waiting. `docs/project-keys.md` says when and how.
 All notable changes to this project are documented here, in
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
@@ -35,8 +37,6 @@ behind it.
 
 ### Added
 
-- **`codecalc[projects]` extra (THE-2144):** the Postgres driver for shared projects. Opt-in and not part of `codecalc[full]`. `codecalc doctor` lists it under `extras`; when it is absent, it is not reported as something to fix.
-- **Two commands for the owner of a shared project, on Linux:** `codecalc project record` runs an original function, shows every case that would be saved and saves them after a typed yes. `codecalc project judge` runs the ports that wait for a full check against every case, hidden ones too, and saves the verdict without printing a case. The process that has the full key starts no program: another one runs them one at a time, each in Linux namespaces of its own, without a network, and with no process or file of it left afterwards. Both refuse where this does not hold, such as on a system that restricts namespaces. A port of a function that calls another recorded one is not judged yet and goes on waiting. `docs/project-keys.md` says when and how.
 - **`plan_order`, a new tool (THE-1100):** puts steps that depend on each other in one valid order with the fewest parallel waves, or names the exact dependency cycle. Steps can exclude each other (`exclusive_with`), `max_parallel` limits a wave, and with a cost on every step the result has the critical path and each step's slack. `wave_count_proven_minimal` and `proven_by` say what was proven and how. If the solver runs out of time, the outcome is `unknown` and no schedule is given. At most 1,000 steps, or 100 with exclusions or a limit. The idea comes from #344. Result contract `1.27.0`: the new shape `plan_order`; no existing shape changes.
 - **`THIRD_PARTY_NOTICES.md` (THE-2042):** names the third-party code in what codecalc distributes, with its copyright lines and licence texts. The wheel carries it in `.dist-info/licenses`, the source distribution at its root, the `codecalc-exec` archives beside the binary, and the executor image under `/usr/share/doc/codecalc-exec`.
 - **`verify_translation` and `verify_optimization` say how much they showed (THE-1429):** `proof` is `PROVEN`, `PARTLY` or `NOT`, with `proof_reasons`. `PROVEN` takes ten different inputs that match, with at least two different outputs, and one of the caller's own `test_inputs` among them; without those the best is `PARTLY`. It is about standard output on the inputs that were run, not about other inputs, files, stderr or later runs, so a wrong threshold between two tested numbers is not seen.
@@ -52,11 +52,12 @@ behind it.
 
 ### Changed
 
-- **The network rule (THE-2144):** codecalc works fully offline, connects only when you ask it to, and never sends anything you didn't turn on. This replaces "codecalc makes no network calls". See `docs/design/2026-12-28-network-rule.md`.
 - **Results of `%`, `//`, `floor` and similar on decimals say when they are not exact (`codecalc/decimal_digits.py`, THE-2225):** a decimal keeps about 15 digits, so `(10.0**30) % 7` is 5 where whole numbers give 1. The value is unchanged; `note` now names the operation and says to write whole numbers without a decimal point. Applies to `%`, `//`, `Mod`, `floor`, `ceiling`, `frac`, `Integer`, `gcd`, `lcm`, `nextprime` and `prevprime` in `evaluate_expression`, `symbolic`, `algebraic_equiv` and `matrix`. Results that agree with the exact ones, such as `5.5 % 2`, have no note. Digits lost where a symbol cancels first are not noticed.
+
 - **What codecalc connects to is written down (`SECURITY.md`):** it works offline and connects only when asked, and each part that can connect is named with what turns it on.
 
 - **Rust code is now compiled as edition 2021 (`codecalc/registry.py`, `executor/src/main.rs`, THE-2163):** codecalc called `rustc` without an edition, which means 2015, so ordinary current Rust such as `async fn`, `n.try_into()` or `["a".to_string()].into_iter()` by value did not compile. Both the native executor and the Python fallback now pass `--edition=2021`. Code that is valid only in edition 2015 no longer compiles: for example a trait method with an unnamed parameter, `async` or `dyn` used as a name, or a `use` path that relies on 2015 rules.
+- **The network rule (THE-2144):** codecalc works fully offline, connects only when you ask it to, and never sends anything you didn't turn on. This replaces "codecalc makes no network calls". See `docs/design/2026-12-28-network-rule.md`.
 
 - **The Claude Desktop bundle now installs on Windows on ARM64 (`mcpb/`, THE-2201):** it used to refuse that platform because `cryptography` had no wheel for it. Every dependency of `codecalc[full]` now has one.
 
@@ -161,6 +162,7 @@ behind it.
 
 ### Fixed
 
+- **The executor reads `--probe`, `--languages` and `--capabilities` only as arguments of their own (THE-2232):** after a flag that takes a value, such as `--stdin`, they are that flag's value. An argument that is not valid Unicode gets a JSON error where the executor used to crash.
 - **Bash and Python loops without a grammar (THE-2221):** where no tree-sitter grammar is installed, `analyze_complexity` now counts loops in these two languages by following the code instead of by patterns. A `#` inside a Bash word or expansion no longer hides the loops after it; loop words in arguments, here-documents, arrays and `case` patterns are not counted; loops one after another on a line are not nested. In Python, every clause of a comprehension nests whatever its line layout, and two comprehensions on one line do not. Recursion is no longer guessed for Bash.
 - **Line breaks on Windows (THE-2234):** a program run by the native executor now reads stdin with the line breaks the caller gave. Every LF used to arrive as CR LF, and CR LF as CR CR LF. This applies to `execute_code`, `execute_code_stream` and every tool that passes stdin. The Python fallback now also writes the program's source with the caller's line breaks.
 - **A run does not wait on its own input and output files (`executor/src/main.rs`, THE-2245):** when one of them is no longer the file that was made for the run, the run ends at once with an error that says so.

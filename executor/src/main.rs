@@ -21,7 +21,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use codecalc_exec::args::{Args, Limits, parse_args};
+use codecalc_exec::args::{Args, Limits, parse_with_others, unicode_args};
 use codecalc_exec::bounds::{keep_stream, remaining_run_timeout_secs, split_output_budget};
 use serde_json::json;
 
@@ -2003,14 +2003,26 @@ fn execute(
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args = match unicode_args(env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(error) => {
+            // The answer first: a caller may wait for it with stdin still open.
+            // Then what it sends is read, so that it is not cut off as it writes.
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "{}", json!({"ok": false, "error": error}));
+            let _ = out.flush();
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            return;
+        }
+    };
+    let (parsed, others) = parse_with_others(&args);
 
     // --probe: report runtime availability, no execution
-    if args.iter().any(|a| a == "--probe") {
+    if others.contains(&"--probe") {
         println!("{}", probe());
         return;
     }
-    if args.iter().any(|a| a == "--languages") {
+    if others.contains(&"--languages") {
         let names: Vec<&str> = LANGS.iter().map(|l| l.name).collect();
         println!("{}", json!(names));
         return;
@@ -2023,7 +2035,7 @@ fn main() {
     // every rust-backend host enforces it (a Linux kernel without seccomp, or
     // macOS, only has the bypassable symbol shim; Windows has no `no_net`
     // mechanism at all).
-    if args.iter().any(|a| a == "--capabilities") {
+    if others.contains(&"--capabilities") {
         println!(
             "{}",
             json!({
@@ -2039,7 +2051,7 @@ fn main() {
         stdin_file,
         workdir,
         limits,
-    } = parse_args(&args);
+    } = parsed;
 
     let stdin = match stdin_file {
         Some(path) => {
