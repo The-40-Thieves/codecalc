@@ -1234,6 +1234,20 @@ for _label, _rust_path in (("rust", executor._rust), ("python fallback", None)):
         check(f"{_label}: {_how} passes stdin with the caller's own line breaks",
               _stdin_bytes(_r) == _BREAKS.encode(), f"-> {_stdin_bytes(_r)} {_r.get('error')}")
 
+# The same for the program's own text, which the program reads back.
+_SOURCE_PROG = "import sys\nprint(open(sys.argv[0], 'rb').read().count(b'\\r'))\n"
+for _label, _rust_path in (("rust", executor._rust), ("python fallback", None)):
+    if _label == "rust" and not _rust_path:
+        continue
+    _saved_rust = executor._rust
+    executor._rust = _rust_path
+    try:
+        _r = executor.execute("python3", _SOURCE_PROG)
+    finally:
+        executor._rust = _saved_rust
+    check(f"{_label}: the source file has the caller's own line breaks",
+          _r.get("ok") and _r["stdout"].strip() == "0", f"-> {_r.get('stdout')!r} {_r.get('error')}")
+
 
 # ═══ run times must not move in polling steps ═════════════════════════════
 # Both backends used to look at the child on a fixed tick (10 ms in Rust, 20 ms
