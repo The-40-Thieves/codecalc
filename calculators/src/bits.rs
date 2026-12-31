@@ -265,8 +265,8 @@ fn widths(n: &BigInt) -> Object {
     out
 }
 
-/// The widest `repr`. Python has no limit and builds `2**width` whatever the
-/// width is. Past about 14,280 bits it cannot print the numbers it made.
+/// The widest `repr`, `_MAX_REPR_WIDTH` in Python. Past about 14,280 bits Python
+/// cannot print the numbers.
 const MAX_REPR_WIDTH: u32 = 14_000;
 
 fn representation(n: &BigInt, width: Option<&BigInt>) -> Object {

@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from . import contract, errors, registry
+from . import contract, errors, registry, rlimits
 
 #: POSIX-only stdlib. `resource` does not exist on Windows at all, so importing
 #: it unconditionally made `import codecalc` fail there before any code ran.
@@ -284,6 +284,7 @@ def nproc_limit() -> int:
 
 def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0):
     """preexec_fn applying rlimits, or None where there are no rlimits to apply.
+    Its `unenforced()` says afterwards what the program did not get.
 
     Windows has no setrlimit and no fork, so there is nothing to hook: the
     fallback executor there gets a wall-clock timeout and a process-tree kill
@@ -303,19 +304,9 @@ def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0):
     cpu = max_cpu if max_cpu > 0 else math.ceil(timeout) + CPU_GRACE_SECONDS
     mem = max_memory_mb * 1024 * 1024 if max_memory_mb > 0 else AS_LIMIT_BYTES
 
-    def _apply():
-        try:
-            resource.setrlimit(resource.RLIMIT_CPU, (cpu,) * 2)
-            resource.setrlimit(resource.RLIMIT_AS, (mem,) * 2)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (FSIZE_LIMIT_BYTES,) * 2)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (NFILE_LIMIT, NFILE_LIMIT))
-            resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        except (ValueError, OSError):
-            # Best-effort sandbox hardening; platform/parent rlimits may disallow setting caps.
-            pass
-
-    return _apply
+    return rlimits.ChildLimits(
+        cpu_seconds=cpu, memory_bytes=mem, file_bytes=FSIZE_LIMIT_BYTES,
+        open_files=NFILE_LIMIT, processes=nproc, core_bytes=0)
 
 
 def session_worker_limits():
@@ -336,20 +327,9 @@ def session_worker_limits():
     if IS_WINDOWS:
         return None
 
-    nproc = nproc_limit()
-
-    def _apply():
-        try:
-            resource.setrlimit(resource.RLIMIT_AS, (AS_LIMIT_BYTES,) * 2)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (FSIZE_LIMIT_BYTES,) * 2)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (NFILE_LIMIT, NFILE_LIMIT))
-            resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        except (ValueError, OSError):
-            # Best-effort session worker hardening; outer sandbox limits still apply.
-            pass
-
-    return _apply
+    return rlimits.ChildLimits(
+        memory_bytes=AS_LIMIT_BYTES, file_bytes=FSIZE_LIMIT_BYTES,
+        open_files=NFILE_LIMIT, processes=nproc_limit(), core_bytes=0)
 
 
 def _popen_group(argv: list[str]) -> subprocess.Popen:
@@ -702,7 +682,9 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
               max_memory_mb: int = 0, max_cpu: int = 0,
               max_output_bytes: int = MAX_OUTPUT_BYTES,
               pythonpath: str | None = None,
-              extra_env: dict[str, str] | None = None) -> tuple[int, bytes, bytes, bool, int]:
+              extra_env: dict[str, str] | None = None,
+              limit_notes: list[str] | None = None) -> tuple[int, bytes, bytes, bool, int]:
+    """`limit_notes` gets what the limits of this step add to `unenforced`."""
     # NOTE: preexec_fn is unsafe under threads (PLW1509) — this is the PYTHON
     # FALLBACK path only, used when the Rust binary is absent. It serializes
     # spawns with a lock to avoid concurrent fork+preexec races; the production
@@ -721,19 +703,22 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         # Windows (CPython's Windows _execute_child never reads it), so
         # without CREATE_NEW_PROCESS_GROUP here the payload was never
         # actually made the root of its own process tree there at all.
+        limits = _limits(timeout, max_memory_mb, max_cpu)
         popen_kwargs: dict = {
             "cwd": cwd,
             "env": _env(pythonpath, extra_env),
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
-            "preexec_fn": _limits(timeout, max_memory_mb, max_cpu),
+            "preexec_fn": limits,
         }
         if IS_WINDOWS:
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             popen_kwargs["start_new_session"] = True
         proc = subprocess.Popen(argv, **popen_kwargs)
+        if limits is not None and limit_notes is not None:
+            limit_notes += [n for n in limits.unenforced() if n not in limit_notes]
         out_reader = _BoundedDrain(proc.stdout, max_output_bytes)
         err_reader = _BoundedDrain(proc.stderr, max_output_bytes)
         # The two drain threads are held separately as well as in `threads`.
@@ -1052,7 +1037,7 @@ def _fallback_compile_failure(name: str, *, stdout: str, stderr: str,
                               truncated: bool, elapsed_ms: int, workdir: str,
                               output_error: str | None, no_net: bool,
                               max_memory_mb: int, max_cpu: int,
-                              seen: _Seen) -> dict:
+                              limit_notes: list[str], seen: _Seen) -> dict:
     """A failed compile, in the SAME shape as every other result.
 
     The run path already carries the note explaining why this matters — it once
@@ -1089,7 +1074,7 @@ def _fallback_compile_failure(name: str, *, stdout: str, stderr: str,
             "peak_memory_kb": None,
             "platform": sys.platform,
             "unenforced": ([_NO_NET_NATIVE_MISSING] if no_net else []) +
-                          _unmeasured(max_memory_mb, max_cpu),
+                          _unmeasured(max_memory_mb, max_cpu) + limit_notes,
             "output_error": output_error,
             "stdout_bytes": seen[0],
             "stderr_bytes": seen[1],
@@ -1098,7 +1083,8 @@ def _fallback_compile_failure(name: str, *, stdout: str, stderr: str,
 
 def _fallback_budget_exhausted(name: str, *, compile_ms: int, total_ms: int,
                                workdir: str, no_net: bool,
-                               max_memory_mb: int, max_cpu: int) -> dict:
+                               max_memory_mb: int, max_cpu: int,
+                               limit_notes: list[str]) -> dict:
     """Compile finished with no wall-clock budget left, so run never started.
 
     The same shape as the Rust executor's own return for this case (main.rs
@@ -1113,7 +1099,7 @@ def _fallback_budget_exhausted(name: str, *, compile_ms: int, total_ms: int,
             "verdict": "TLE", "cpu_ms": 0, "peak_memory_kb": None,
             "platform": sys.platform,
             "unenforced": ([_NO_NET_NATIVE_MISSING] if no_net else []) +
-                          _unmeasured(max_memory_mb, max_cpu),
+                          _unmeasured(max_memory_mb, max_cpu) + limit_notes,
             "output_error": None,
             "stdout_bytes": None, "stderr_bytes": None,
             "backend": "python"}
@@ -1518,6 +1504,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                "exe": str(run_dir / exe_name), "work": run_dir_s}
 
         compile_ms = 0
+        limit_notes: list[str] = []
         if entry["compile"]:
             argv = [a.format(**fmt) for a in entry["compile"]]
             resolved = _resolve_argv0(argv[0])
@@ -1542,7 +1529,8 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                 # the workdir root.
                 rc, out, err, to, _, compile_drain_error, compile_seen = _run_step(
                     argv, run_dir_s, timeout, "", max_memory_mb, max_cpu, cap,
-                    pythonpath=workdir, extra_env=node_extra_env)
+                    pythonpath=workdir, extra_env=node_extra_env,
+                    limit_notes=limit_notes)
             except OSError as exc:
                 # The compiler binary itself is missing or not executable.
                 # Unhandled, this escaped as a raised exception instead of the
@@ -1558,7 +1546,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                     elapsed_ms=int((time.monotonic() - started) * 1000),
                     workdir=workdir, output_error=compile_drain_error,
                     no_net=no_net, max_memory_mb=max_memory_mb, max_cpu=max_cpu,
-                    seen=compile_seen)
+                    limit_notes=limit_notes, seen=compile_seen)
             compile_ms = int((time.monotonic() - started) * 1000)
             if rc != 0:
                 compile_out, compile_err, compile_cut = _capped_streams(cap, out, err)
@@ -1571,7 +1559,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                     # the caller reading a truncated reason.
                     output_error=compile_drain_error,
                     no_net=no_net, max_memory_mb=max_memory_mb, max_cpu=max_cpu,
-                    seen=compile_seen)
+                    limit_notes=limit_notes, seen=compile_seen)
 
         argv = [a.format(**fmt) for a in entry["run"]]
         # Mirrors the Rust executor: a run that has no budget left is reported
@@ -1582,7 +1570,8 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                 name, compile_ms=compile_ms,
                 total_ms=int((time.monotonic() - started) * 1000),
                 workdir=workdir, no_net=no_net,
-                max_memory_mb=max_memory_mb, max_cpu=max_cpu)
+                max_memory_mb=max_memory_mb, max_cpu=max_cpu,
+                limit_notes=limit_notes)
         run_started = time.monotonic()
         resolved = _resolve_argv0(argv[0])
         if resolved is None:
@@ -1600,7 +1589,8 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
             # caller can see it (registry.RUN_SCRATCH_DIRNAME's docstring).
             rc, out, err, to, cpu_ms, drain_error, run_seen = _run_step(
                 argv, workdir, run_budget, stdin, max_memory_mb, max_cpu, cap,
-                pythonpath=workdir, extra_env=node_extra_env)
+                pythonpath=workdir, extra_env=node_extra_env,
+                limit_notes=limit_notes)
         except OSError as exc:
             # The interpreter/runtime binary itself is missing or not
             # executable — same shape gap as the compile phase above.
@@ -1642,7 +1632,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                 "peak_memory_kb": None,
                 "platform": sys.platform,
                 "unenforced": ([_NO_NET_NATIVE_MISSING] if no_net else []) +
-                              _unmeasured(max_memory_mb, max_cpu),
+                              _unmeasured(max_memory_mb, max_cpu) + limit_notes,
                 "output_error": drain_error,
                 # What each stream actually produced, before the response cap.
                 # Taken from the drain's own running total, which it already

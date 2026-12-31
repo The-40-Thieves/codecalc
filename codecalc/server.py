@@ -2936,7 +2936,7 @@ def bits(mode: Annotated[str, Field(description="Which fact/operation to compute
          a: Annotated[int | None, Field(description="First operand for mode='op'; required by that mode")] = None,
          op: Annotated[str | None, Field(description="Bit operation for mode='op': and/or/xor/nand/nor/xnor/not/shl/shr/sar/rol/ror")] = None,
          b: Annotated[int | None, Field(description="Second operand for mode='op'; required unless op='not'")] = None,
-         width: Annotated[int | None, Field(description="Bit width for mode='op' (8/16/32/64, default 64) or mode='repr' (omit to skip width analysis)")] = None) -> dict[str, Any]:
+         width: Annotated[int | None, Field(description="Bit width for mode='op' (8/16/32/64, default 64) or mode='repr' (up to 14000; omit to skip width analysis)")] = None) -> dict[str, Any]:
     """Programmer-mode integer facts and operations, selected by `mode` —
     replaces the four former standalone tools bit_analysis, bitop,
     int_widths and base_repr, retired in 0.12.0 (CHANGELOG.md). Every mode
@@ -2983,7 +2983,7 @@ def bits(mode: Annotated[str, Field(description="Which fact/operation to compute
 
 
 @mcp.tool(group="calculator")
-def radix_convert(value: Annotated[str, Field(description="Digit string to convert (fractions with '.' accepted), in `from_base`")],
+def radix_convert(value: Annotated[str, Field(description="Digit string to convert (fractions with '.' accepted; at most 10000 characters), in `from_base`")],
                   from_base: Annotated[int, Field(description="Base `value` is written in; valid range 2..36, default 10")] = 10,
                   to_base: Annotated[int, Field(description="Base to convert `value` into; valid range 2..36, default 10")] = 10) -> dict[str, Any]:
     """Convert a value between ANY bases 2..36, fractions included; bases that
