@@ -561,6 +561,7 @@ jobs:
             tests/test_branch_reachability.py \
             tests/test_branch_reachability_differential.py \
             tests/test_confirmation_gate.py \
+            tests/test_decimal_digits.py \
             tests/test_dependencies.py \
             tests/test_matrix.py \
             tests/test_mcpb_manifest.py \

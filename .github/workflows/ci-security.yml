@@ -216,19 +216,35 @@ jobs:
   gitleaks:
     # GATES. A committed credential must block the PR, and pattern matching needs no network, so
     # this is the fail-CLOSED half of the secret-scanning pair (trufflehog below is fail-open by
-    # construction). Scans the working tree rather than history: the question on a PR is what
-    # SHIPS, and this repo has one commit anyway.
+    # construction). Two scans. The tree is what SHIPS. The history is what anyone can still read:
+    # a credential added in one commit and removed in the next is in no tree, and has to be revoked
+    # all the same. It covers the commits HEAD is made of, on a PR main's and its own, so that
+    # another branch cannot fail this one, and what a merge commit changed itself: `git log -p`
+    # shows nothing for a merge unless it is told what to compare it with.
     name: gitleaks (committed secrets)
     runs-on: ubuntu-latest
+    env:
+      GITLEAKS: ghcr.io/gitleaks/gitleaks@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: gitleaks
+        id: checkout
+        with:
+          fetch-depth: 0
+      - name: gitleaks, the tree
         # Image pinned to an immutable digest, not :latest. Refresh with
         # `docker manifest inspect ghcr.io/gitleaks/gitleaks:latest | grep -m1 digest`.
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/repo" \
-            ghcr.io/gitleaks/gitleaks@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb \
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo" "$GITLEAKS" \
             detect --no-git --source /repo --no-banner --redact --exit-code 1
+      - name: gitleaks, the history
+        # Also when the tree has a finding, which still fails the job: one run then names both.
+        if: always() && steps.checkout.outcome == 'success'
+        # A shallow clone has one commit and would pass without a word, so ask first.
+        run: |
+          [ "$(git rev-parse --is-shallow-repository)" = false ] \
+            || { echo "::error::shallow clone: there is no history to scan"; exit 1; }
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo" "$GITLEAKS" \
+            detect --source /repo --log-opts="--diff-merges=first-parent HEAD" --no-banner --redact --exit-code 1
 
   trufflehog:
     # Complements gitleaks rather than duplicating it: gitleaks asks "does this look like a
