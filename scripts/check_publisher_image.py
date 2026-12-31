@@ -58,18 +58,26 @@ ATTEMPTS = 3
 JOBS = {
     "publish-pypi": {
         "name": "publish to PyPI (trusted publishing)",
-        "input": "publish_to_pypi",
+        "condition": "inputs.publish_to_pypi && startsWith(github.ref, 'refs/tags/v')",
         "environment": "pypi",
         "stage": "stage wheels only (PyPI does not accept the standalone archives)",
         "repository_url": "https://upload.pypi.org/legacy/",
+        "before": """\
+      - uses: actions/checkout@<sha>
+        with:
+          persist-credentials: false
+      - name: the tag names the version in the tree
+        run: python3 scripts/check_version.py
+""",
         "after": "",
     },
     "publish-testpypi": {
         "name": "rehearse the upload on TestPyPI",
-        "input": "publish_to_testpypi",
+        "condition": "inputs.publish_to_testpypi",
         "environment": "testpypi",
         "stage": "stage wheels only (an index does not accept the standalone archives)",
         "repository_url": "https://test.pypi.org/legacy/",
+        "before": "",
         "after": """\
       - name: what to look at now
         shell: bash
@@ -114,13 +122,13 @@ def expected_job(record: dict, job: str) -> str:
     return f"""\
     name: {want['name']}
     needs: [build, verify]
-    if: github.event_name == 'workflow_dispatch' && inputs.{want['input']}
+    if: github.event_name == 'workflow_dispatch' && {want['condition']}
     runs-on: ubuntu-latest
     environment: {want['environment']}
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@<sha>
+{want['before']}      - uses: actions/download-artifact@<sha>
         with:
           pattern: release-*
           path: dl
