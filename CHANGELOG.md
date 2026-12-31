@@ -157,6 +157,7 @@ behind it.
 
 ### Fixed
 
+- **A tool's response deadline holds with every version of `anyio` (`codecalc/mcp_middleware.py`, THE-2275):** with `anyio` 4.17, which a new install gets, a call past its deadline was answered only once its work had ended. It is now answered at the deadline, and the process of a `z3_check` or `branch_reachability` call ends then too.
 - **Bash and Python loops without a grammar (THE-2221):** where no tree-sitter grammar is installed, `analyze_complexity` now counts loops in these two languages by following the code instead of by patterns. A `#` inside a Bash word or expansion no longer hides the loops after it; loop words in arguments, here-documents, arrays and `case` patterns are not counted; loops one after another on a line are not nested. In Python, every clause of a comprehension nests whatever its line layout, and two comprehensions on one line do not. Recursion is no longer guessed for Bash.
 - **Line breaks on Windows (THE-2234):** a program run by the native executor now reads stdin with the line breaks the caller gave. Every LF used to arrive as CR LF, and CR LF as CR CR LF. This applies to `execute_code`, `execute_code_stream` and every tool that passes stdin. The Python fallback now also writes the program's source with the caller's line breaks.
 - **Recovery removes only the dependency folders that codecalc makes (`codecalc/run_supervisor.py`, THE-2224):** a run record that names any other folder is reported once and the folder is left. Left-over folders of older versions are still removed.
