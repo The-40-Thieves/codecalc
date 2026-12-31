@@ -515,21 +515,23 @@ def compare_threshold(a: str, op: str, b: str) -> dict:
         return {"ok": False, "error": f"bad operator {op!r}; use ==, !=, >, >=, <, <="}
     ra = eval_exact(a)
     rb = eval_exact(b)
+    notes = list(dict.fromkeys(ra.get("unenforced", []) + rb.get("unenforced", [])))
+    limits = {"unenforced": notes} if notes else {}
     if not (ra.get("ok") and rb.get("ok")):
-        return {"ok": False, "error": f"left: {ra.get('error')}; right: {rb.get('error')}"}
+        return {"ok": False, "error": f"left: {ra.get('error')}; right: {rb.get('error')}", **limits}
     try:
         fa = Fraction(ra["value"] if ra["type"] == "rational" else str(ra["value"]))
         fb = Fraction(rb["value"] if rb["type"] == "rational" else str(rb["value"]))
     except (ValueError, ZeroDivisionError):
-        return {"ok": False, "error": "operands must be numeric"}
+        return {"ok": False, "error": "operands must be numeric", **limits}
     holds = _CMP_SYMS[op](fa, fb)
     diff = fa - fb
     try:
         return {"ok": True, "a": str(fa), "b": str(fb), "op": op,
                 "holds": bool(holds), "difference": str(diff),
-                "shortfall": None if holds else str(-diff)}
+                "shortfall": None if holds else str(-diff), **limits}
     except ValueError:  # each side can be printed, their difference cannot
-        return _too_long_to_print(diff)
+        return {**_too_long_to_print(diff), **limits}
 
 
 #: GH #213(c): a `round()`ed float presented alongside an exact value
@@ -567,11 +569,13 @@ def _read_number(text: str) -> Fraction | None:
         # The same text times 10**0: checks the spelling and reads the digits.
         head = text[:found.start()]
         mantissa = Fraction(head + "e0")
+        # `int`, which reads digits exactly as `Fraction` does, in any script, and
+        # refuses more than 4300 of them.
+        power = int(found[1])
         if mantissa == 0:
             return mantissa  # whatever power of ten it is times
         places = sum(c.isdigit() for c in head.partition(".")[2])
-        # `int`, which reads digits exactly as `Fraction` does, in any script.
-        if abs(int(found[1]) - places) > _MAX_PARSE_EXPONENT:
+        if abs(power - places) > _MAX_PARSE_EXPONENT:
             raise _CeilingExceeded(f"an exponent over the limit of {_MAX_PARSE_EXPONENT} "
                                    "is too large to write out")
         return Fraction(text)
