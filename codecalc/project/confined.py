@@ -49,6 +49,7 @@ import select
 import shutil
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -263,7 +264,7 @@ def _readable() -> list[str]:
 def _rustup() -> dict[str, str]:
     """Where rustup's `rustc` looks up the real one, for a program that has another
     home folder. Nothing if it is not there: a system's own `rustc` may know better."""
-    place = os.environ.get("RUSTUP_HOME") or str(Path.home() / ".rustup")
+    place = os.path.abspath(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")  # noqa: PTH100 - resolves no link
     return {"RUSTUP_HOME": place} if _folder_is_there(place) else {}
 
 
@@ -465,6 +466,8 @@ class _Runs:
         self.link, self.folder, self.readable = link, folder, readable
         #: Go would build its own library again for each program.
         self.go_cache = folder / "go-cache"
+        #: Folders that come first in the PATH of a language.
+        self.first: dict[str, str] = {}
         #: Always empty here. Each program has another one in its place.
         (folder / "run").mkdir(mode=0o700)
 
@@ -476,15 +479,36 @@ class _Runs:
             if place is None:
                 unable[language] = f"{commands[0]} is not installed"
                 continue
+            if language == "rust":
+                place, why = self._real_rustc(place)
+                if why:
+                    unable[language] = why
+                    continue
             raw = self._try(language)
             if raw is not None:
                 unable[language] = raw
                 continue
             # Closed in as well: rustup's `rustc --version` can load a compiler from the
             # network, as the folder it is called in may say.
-            said = self._confined(_version, 60, commands[0], place)
+            said = self._confined(_version, 60, commands[0], place, language=language)
             languages[language] = said[0] if said else "unknown"
         return {"languages": languages, "unable": unable}
+
+    def _real_rustc(self, place: str) -> tuple[str, str | None]:
+        """rustup's `rustc` chooses the real one anew each time. Here it is chosen once,
+        closed in and so without a download, and then used for everything. Else why not.
+
+        By RUSTUP_TOOLCHAIN or the default, and NOT by a toolchain file of the folder
+        that the command is given in: whoever may write to that repository would choose
+        the compiler, which can be any program."""
+        said = self._confined(_rust_folder, 60, place)
+        if said and len(said) == 1:
+            real = Path(said[0]) / "bin"
+            if (real / "rustc").is_file():
+                self.first["rust"] = str(real)
+                return str(real / "rustc"), None
+        return place, (f"rustc does not start here ({' '.join(said[1:]) if said else 'no answer'}). With rustup, a default "
+                       "toolchain has to be installed: `rustup default stable`. One that only a project's folder names is not used")
 
     def _try_the_rules(self) -> None:
         with _shared_objects() as shared:
@@ -528,7 +552,7 @@ class _Runs:
         return None
 
     def program(self, language: str, code: str, timeout: int) -> dict[str, Any]:
-        raw = self._confined(_execute, timeout + _GRACE_S, language, code, timeout, go=language == "go")
+        raw = self._confined(_execute, timeout + _GRACE_S, language, code, timeout, language=language)
         if not isinstance(raw, dict):
             return {"ok": False, "error": "the run ended without an answer", "was_running": True}
         if not raw.get("ok") and "backend" not in raw:
@@ -537,16 +561,17 @@ class _Runs:
             raise CannotConfine("a program ran without the network being closed")
         return raw
 
-    def _confined(self, work: Callable[..., Any], limit: float, *args: Any, go: bool = False, also: str | None = None) -> Any:
+    def _confined(self, work: Callable[..., Any], limit: float, *args: Any, language: str = "",
+                  also: str | None = None) -> Any:
         """`work(*args)` in a process that is closed in. None if it gave no answer.
         Afterwards no process of it is left, nor its folder. It may read `also`."""
-        cache = _Cache(str(self.go_cache), self.go_cache.exists()) if go else None
+        cache = _Cache(str(self.go_cache), self.go_cache.exists()) if work is _execute and language == "go" else None
         if cache and not cache.filled:
             # The first one is codecalc's own (_SAMPLES), so nothing in it is anybody's.
             self.go_cache.mkdir(mode=0o700)
         read, write = os.pipe()
         if os.fork() == 0:
-            _closed_in(write, str(self.folder / "run"), [*self.readable, *([also] if also else [])], cache, work, args)
+            _closed_in(write, str(self.folder / "run"), [*self.readable, *([also] if also else [])], cache, self.first.get(language), work, args)
         os.close(write)
         try:
             answer, gone = self._listen(read, limit)
@@ -721,8 +746,8 @@ def _read_at(path: str) -> int | None:
 
 # ---- in the child -----------------------------------------------------------
 
-def _closed_in(write: int, folder: str, readable: list[str], cache: _Cache | None, work: Callable[..., Any],
-               args: tuple) -> NoReturn:
+def _closed_in(write: int, folder: str, readable: list[str], cache: _Cache | None, first: str | None,
+               work: Callable[..., Any], args: tuple) -> NoReturn:
     try:
         # PR_SET_PDEATHSIG, and closed to what it is about to start.
         if _prctl(1, signal.SIGKILL) or _prctl(4, 0):
@@ -731,8 +756,8 @@ def _closed_in(write: int, folder: str, readable: list[str], cache: _Cache | Non
         os.closerange(3, write)
         os.closerange(write + 1, os.sysconf("SC_OPEN_MAX"))
         os.umask(0o077)
-        kept = _rustup() | {name: value for name, value in os.environ.items() if name in ("LANG", "LC_ALL")}
-        path = registry.search_path()
+        kept = _rustup() | {name: value for name, value in os.environ.items() if name in ("LANG", "LC_ALL", "RUSTUP_TOOLCHAIN")}
+        path = os.pathsep.join(filter(None, (first, registry.search_path())))
         try:
             _into_namespaces()
             _own_mounts(folder, cache)
@@ -817,6 +842,14 @@ def _execute(language: str, code: str, timeout: int) -> dict[str, Any]:
 
 def _version(command: str, place: str) -> list[str]:
     return [doctor._probe_version(command, place)[0] or "unknown"]
+
+
+def _rust_folder(place: str) -> list[str]:
+    """[the folder of the toolchain], or ["", why not]."""
+    done = subprocess.run([place, "--print", "sysroot"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          errors="replace", timeout=30, check=False)
+    lines = [line.strip() for line in (done.stderr or "").splitlines() if line.strip()]
+    return [done.stdout.strip()] if done.returncode == 0 else ["", (lines or ["it gives no reason"])[0][:150]]
 
 
 def _try_to_get_out(outside: str, runner: int, files: list[str], shared: dict[str, int]) -> list[str]:

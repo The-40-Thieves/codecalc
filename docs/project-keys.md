@@ -40,7 +40,9 @@ hold. Both commands are refused
 - where the system does not let an ordinary user make user, PID, mount and IPC namespaces. Ubuntu restricts this since
   24.04. Give the commands on a computer that allows it;
 - as root, and for a user who can become root without a password, through `sudo` or by starting containers;
-- for a language that does not run under these rules. The ports in other languages are still judged.
+- for a language that does not run under these rules. The ports in other languages are still judged. Rust from rustup
+  needs an installed default toolchain (`rustup default stable`): one that only the repository's folder names is not
+  used, since whoever can change the repository would choose the compiler.
 
 `judge` reads everything at the start and saves all verdicts together at the end, at a full minute after it began. So it
 takes a minute at least, and if you stop it, nothing is saved. Guests can still see roughly how long a check takes. It

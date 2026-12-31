@@ -279,7 +279,9 @@ git("commit", "-qm", "original")
 # Nothing else is changed.
 COMMAND = [sys.executable, "-c", ("import sys; from codecalc.project import owner; owner._can_become_root = lambda: None; owner._FULL = 2; "
            "sys.exit(owner.main(sys.argv[1:]))")]
-ENV = os.environ | {"PYTHONPATH": os.pathsep.join(sys.path), "HOME": str(home), "CODECALC_TEST_MARK": "mark-" + secrets.token_hex(8)}
+# This user's toolchain stays the same, though the home folder is another one.
+RUSTUP = {"RUSTUP_HOME": str(pathlib.Path.home() / ".rustup")} if (pathlib.Path.home() / ".rustup").is_dir() else {}
+ENV = RUSTUP | os.environ | {"PYTHONPATH": os.pathsep.join(sys.path), "HOME": str(home), "CODECALC_TEST_MARK": "mark-" + secrets.token_hex(8)}
 RECORD = ["record", "src/twice.py", "twice_or_zero", "--repo", str(repo), "--language", "python3", "--param", "int",
           "--returns", "int", "--inputs", str(repo / "inputs.jsonl"), "--generated", "4"]
 
@@ -586,7 +588,7 @@ query(url, "delete from codecalc.units where name = 'helper' returning 1")
 send("node", GOOD["node"])
 query(url, f"update codecalc.units set source_hash = 'sha256:{'0' * 64}' returning 1")  # noqa: S608
 code, said = judge()
-check("a port that cannot be judged now is not passed over in silence, nor as a success", "1 port(s) wait" in said and code == 1, said)
+check("a port that cannot be judged now is not passed over in silence, nor as a success", "port(s) wait that this computer cannot judge now" in said and code == 1, said)
 query(url, "update codecalc.units set source_hash = cases_source_hash returning 1")
 code, said = at_terminal(["judge", "--repo", str(repo)], [(ASKED, KEY)])
 check("at a terminal it says what it is doing", code == 0 and said.index("Checking that") < said.index(ASKED) < said.index("judging 1 of ")

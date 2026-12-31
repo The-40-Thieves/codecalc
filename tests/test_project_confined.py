@@ -243,9 +243,46 @@ if node:
     check("asking for a version changes nothing outside", not (place / "fetched").exists() and "unknown" not in done.stdout
           and "{}" in done.stdout, done)
 
+# A made-up rustup: its `rustc` finds the real one by a default, if there is one, and
+# would rather have what the present folder names.
+if rustc := shutil.which("rustc"):
+    made, folder = (pathlib.Path(tempfile.mkdtemp(prefix=f"codecalc-{name}-")) for name in ("rustup", "folder"))
+    (made / "bin").mkdir()
+    (made / "bin/rustc").write_text("""#!/bin/sh
+if [ -f rust-toolchain.toml ]; then echo "error: the folder chooses" >&2; exit 1; fi
+if [ -z "$RUSTUP_TOOLCHAIN" ] && [ ! -f "$RUSTUP_HOME/default" ]; then
+  echo "error: rustup could not choose a version" >&2; exit 1; fi
+exec "$RUSTUP_HOME/toolchains/${RUSTUP_TOOLCHAIN:-made}/bin/rustc" "$@"
+""")
+    (made / "toolchains/made/bin").mkdir(parents=True)
+    (made / "toolchains/made/bin/rustc").write_text(f"""#!/bin/sh
+case "$*" in "--print sysroot") echo {made}/toolchains/made;; --version) echo "rustc 9.8.7";; *) exec {rustc} "$@";; esac
+""")
+    for script in made.glob("**/rustc"):
+        script.chmod(0o755)
+    (folder / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "9.9.9"\n')
+    # What the real one behind it needs is not in the made-up home.
+    real = subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True, check=False, cwd="/").stdout.strip()
+    (made / "toolchains/made/bin/rustc").write_text((made / "toolchains/made/bin/rustc").read_text().replace(f"exec {rustc} ", f"exec {real}/bin/rustc "))
+    TRY = ("from codecalc.project import confined\nconfined.LANGUAGES = {'rust': ('rustc', 'cc', 'ld'), 'python3': ('python3',)}\n"
+           f"readable = confined._readable\nconfined._readable = lambda: [*readable(), {real!r}]\n"
+           "with confined.start() as runner: print(runner.languages.get('rust'), runner.unable)")
+    clean = {name: value for name, value in os.environ.items() if not name.startswith("RUSTUP_")}
+    for what, more, default, wanted in (("the default", {}, True, "9.8.7"), ("the one that the user names", {"RUSTUP_TOOLCHAIN": "made"}, False, "9.8.7"),
+                                        ("none, and says what to do", {}, False, "rustup default stable")):  # fmt: skip
+        (made / "default").unlink(missing_ok=True)
+        if default:
+            (made / "default").touch()
+        done = subprocess.run([sys.executable, "-c", TRY], capture_output=True, text=True, check=False, timeout=300, cwd=folder,
+                              env=clean | more | {"PYTHONPATH": os.pathsep.join(sys.path), "RUSTUP_HOME": str(made), "PATH": f"{made}/bin:{os.environ['PATH']}"})
+        check(f"of rustup's toolchains it takes {what}, and not the folder's", wanted in done.stdout and "folder chooses" not in done.stdout, done)
+
 # ---- programs that try ---------------------------------------------------------
 
 SECRET = "left-" + secrets.token_hex(12)
+# This user's toolchain stays the same when the home folder is another one.
+if (rustup := pathlib.Path.home() / ".rustup").is_dir():
+    os.environ.setdefault("RUSTUP_HOME", str(rustup))
 home = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-user-"))
 os.environ["HOME"] = str(home)
 (home / "own").write_text("x")
