@@ -890,6 +890,8 @@ fn rights_given(sid: PSID, path: &Path) -> io::Result<(u32, u32)> {
     let _sd = SidBox(sd); // from LocalAlloc, like the SIDs that SidBox is for
     let (mut here, mut handed_on) = (0, 0);
     let Some(acl) = (unsafe { dacl.as_ref() }) else {
+        // No list at all lets every user in, but not an app container: it needs an
+        // entry that names it (measured on Server 2025).
         return Ok((here, handed_on));
     };
     for index in 0..u32::from(acl.AceCount) {
