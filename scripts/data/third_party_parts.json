@@ -74,8 +74,9 @@
     }
   },
   "Rust standard library 1.100.1": {
-    "entry": "b35816784f64fd5c368dae9042f59572899d1152d7da57d7a4e7cab98e8576de",
+    "entry": "1008ac912ea381379424bf8d8165aa9d9787588221030649de0de68aeead73e3",
     "texts": {
+      "licenses/MIT.txt": "c3b1b78bc8bd3ea13aa4bc9778442d16560270afa235006d816e5e88cef24db4",
       "library/stdarch/LICENSE-MIT": "6f4fc6c739e683196ac04b32f941dece82729fbeb63903ffb481319e41e02c3e",
       "library/portable-simd/LICENSE-MIT": "d1b0363f0c348f306e21af9172632fa326fb892ba59f89f90a85386c5e51a97b",
       "library/backtrace/LICENSE-MIT": "84e1bbfebd74e4196cfa0ea5cf58e677aa24b47c6661adbb19fb07920d089d1d",
@@ -83,7 +84,7 @@
     }
   },
   "addr2line 0.27.1": {
-    "entry": "865a8263d8db063dadb83ed5d416d631a3f6af3996bac2a9c3715bb5bf186bd0",
+    "entry": "f9ed370f5a0f30ab099e9f7d4ca9485b79084aa303d48a5a7072c8f854fa3aa9",
     "texts": {
       "LICENSE-MIT": "288ceccbec5dbd280bf2c3e04de026101f8834dfd9ac5323c698c14ff4ffeccb"
     }
@@ -95,32 +96,32 @@
     }
   },
   "cfg-if 1.0.4": {
-    "entry": "080a534f88fbbfd641ad4835f79bd1559d3b787c5daeeef2ba27dc52f1728958",
+    "entry": "b25db5f98c46e8f9da998f4c3d263d2cd8b3095337ff08fb1fd356c982dfd004",
     "texts": {
       "LICENSE-MIT": "84e1bbfebd74e4196cfa0ea5cf58e677aa24b47c6661adbb19fb07920d089d1d"
     }
   },
   "compiler_builtins 0.1.160": {
-    "entry": "179f537677f120747cb026f74ccd71fff6f0cecc2bfed2472ca7e9f31ccb459e",
+    "entry": "9c2640f8c704a0a1d8f7e43ab3db536a285d14d37c7192f9b4b33ff3eae7d8ae",
     "texts": {
       "LICENSE.txt": "4c89f8220e46567d3798b93a4bbf1aa80e784b7e5778f66c62187d8c28214d0c",
       "libm/LICENSE.txt": "5f5535fee8ec2ca694194338af28838569d643911d535632f8fcdfa748851a0c"
     }
   },
   "dlmalloc 0.2.14": {
-    "entry": "5ba720f0daa878a91dba2b7ad73b3868ae8eb23a5fde7e80d0e65c033cbe1596",
+    "entry": "5fcc75d316315d0e20039ca64c318b85d93e5b82e67850ee493d972d91c9841e",
     "texts": {
       "LICENSE-MIT": "84e1bbfebd74e4196cfa0ea5cf58e677aa24b47c6661adbb19fb07920d089d1d"
     }
   },
   "gimli 0.34.0": {
-    "entry": "1dd41fd42807d7439cd39a8c86af3630b3dd601539b83a09a2eca33ce7eecbf2",
+    "entry": "cba7788db69b4e3fceaee9a665a4c2f25e2dcdd6ac51f32b07b421361ab5a236",
     "texts": {
       "LICENSE-MIT": "033a9383ff21d1e4811d98dd2e0081b0ba0d9c9a31d6c7ba9e63e3488479bf29"
     }
   },
   "hashbrown 0.17.1": {
-    "entry": "1d61de2854ce35982159fb156eb44cfe9a9f0fc7cfd1abba142ed18949ddfad0",
+    "entry": "d0db53668aaf59596f3c6747341edddf6c73d7fdee894128fa05a398df039ed4",
     "texts": {
       "LICENSE-MIT": "ae9791f02f2bbe0ce17b434753af97be6e5284b6f8e9f22db3c1f0f11b2e015a"
     }
@@ -139,51 +140,51 @@
     }
   },
   "miniz_oxide 0.9.1": {
-    "entry": "c3174a2f6d5ea270f11c06d8df71a606c710c3da25f7ce459539f0d001636db2",
+    "entry": "2288d2efc2b491bad4c7589cc03442127ca0def90854e69ebdedf8ba5af846a0",
     "texts": {
       "LICENSE": "7427abc630365f6335b3ced8b620b6c8a87b3793edea701d15cdde01ec7a6cde",
       "LICENSE-MIT.md": "ac9859ce4e9a80a4846ee0b453981427f4fc2ba9ac7d0e568de61ab80a53d86d"
     }
   },
   "object 0.39.1": {
-    "entry": "924bee7355818e83a3cd4a1f8b7e1a1ede7d86fb08baf0a8b91c8ce7b49f7143",
+    "entry": "6b2cf41bf884c9d12a526deaaee9909982bb56156ec2f7cd0de4be59c0689a65",
     "texts": {
       "LICENSE-MIT": "3526044d67fd6cfbecc3b48b02cef71b8cc7fb80343b71b92cc1ba152f7bdca9"
     }
   },
   "rustc-demangle 0.1.28": {
-    "entry": "ca1e711c0cde8f98170af493444840bb0e344a8d1c35d1ca85d732286c824aea",
+    "entry": "14117c475218937322eb6da6008e22a690180bee72ef415faf402381531e7a76",
     "texts": {
       "LICENSE-MIT": "84e1bbfebd74e4196cfa0ea5cf58e677aa24b47c6661adbb19fb07920d089d1d"
     }
   },
   "Zig compiler runtime 0.13.0": {
-    "entry": "c6dc054c7e930f00bd2cda4797bf285b130317a9cd7a09b0068b7572fe994c4a",
+    "entry": "0f0ffadd84097b40705a3d367bf844407fa8bd27af79168e874e35b16e3f7f62",
     "texts": {
       "LICENSE": "60def9c8f3489bc744b68633521ba6072e37523b99b53969313e4a6ba2f0465f"
     }
   },
   "musl C library from Zig 0.13.0": {
-    "entry": "3b5807f23a69d845b62df0f5e026542db30ef9e2ee98346a6224b909b3d35f1a",
+    "entry": "1d40e9ed269407c3bff8cdab4b8285923f77752d2cb6b6a5c8163de26cc142f0",
     "texts": {
       "COPYRIGHT": "50a343c1ce9e27cd6c58023f13b91d2cd679861fe7fb6bbbbfbec3dcafc3583f"
     }
   },
   "LLVM libunwind from Zig 0.13.0": {
-    "entry": "6e0f429de2a48069e2222144004039175e6fd5e841a081b0d11c110500ab5877",
+    "entry": "12efaa916333f351d41ea783c1d5f817374d0412d78613d27afff5bac1f4baef",
     "texts": {
       "LICENSE.TXT": "d26712ae3358c01f8b81c266b1b42b0fe21ba2514016ca573a44acb418609322"
     }
   },
   "OpenAI Codex CLI commit e13c1d569d95": {
-    "entry": "654ade8b82b2ed4346046ec91a13a02bb45fcce48ce946a23a4d8d105363eb1b",
+    "entry": "7bef4a20b7617026c4e1fee2619db255d53f8a9b81d1021a6c61304b9766d15a",
     "texts": {
       "LICENSE": "6fef6293093d20293deb89ad51ba959038127f74ba779d874d0c7218798da3d3",
       "NOTICE": "e2d5d057962615451a12ada125584421e745ba8183b8514fa1ddfe989e684aa3"
     }
   },
   "rigor commit 762c3db850ee": {
-    "entry": "934d64f7fc273001fa408234212180a9d37b55decb624a573768db87aafac35a",
+    "entry": "1c61a576d004203c38fef0889bd20333a72e6a5c3303e3635d7be1b40793dbdd",
     "texts": {
       "LICENSE": "a9771f750dce6e0a2d03a0ad3d76718fc3a28dd369140a5269a1405e73d78074"
     }
