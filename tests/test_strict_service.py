@@ -1180,6 +1180,30 @@ def test_cancel_while_the_daemon_is_down_is_a_503() -> None:
                 del self.containers["some-run"]
             return answer
 
+    class BadLabels(FakeDocker):
+        def __call__(self, argv, **kwargs):
+            answer = super().__call__(argv, **kwargs)
+            if "{{json .Config.Labels}}" in argv and answer.returncode == 0:
+                return subprocess.CompletedProcess(argv, 0, "{cut off", "")
+            return answer
+
+    docker = BadLabels()
+    docker.containers["some-run"] = "running"
+    server, url = serve(docker_runtime(docker))
+    try:
+        status, answer = _ask(url, "/v1/runs/some-run/cancel")
+        ran, result = _ask(url, "/v1/runs/another/execute",
+                           body={"language": "python3", "code": "x"})
+    finally:
+        server.shutdown()
+        server.server_close()
+    check("cancel when the container's labels are not JSON: 503, and it is left alone",
+          status == 503 and answer.get("reason") == "docker_unavailable"
+          and docker.containers["some-run"] == "running", f"-> {status} {answer}")
+    check("a run that went well keeps its result when the labels are not JSON afterwards",
+          ran == 200 and result.get("verdict") == "OK" and bool(result.get("cleanup_error")),
+          f"-> {ran} {result}")
+
     docker = FakeDocker()
     docker.down = True
     server, url = serve(docker_runtime(docker))

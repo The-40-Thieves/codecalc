@@ -445,7 +445,8 @@ class DockerGVisorRuntime:
 
         True   the container exists and carries codecalc's ownership labels
         False  the container EXISTS and is someone else's — never touch it
-        None   inspect could not find it — nothing to remove, not a refusal
+        None   Docker did not say whose it is: there is none, or its labels
+               cannot be read. `_exists` tells which; not a refusal
 
         Collapsing None into False is what made verified cleanup unusable
         from a finally: every failed probe (container never created) then
@@ -462,8 +463,8 @@ class DockerGVisorRuntime:
             return None
         try:
             labels = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
-            raise StrictRuntimeUnavailable("container ownership labels are invalid") from exc
+        except json.JSONDecodeError:
+            return None
         return (
             isinstance(labels, dict)
             and labels.get(OWNER_LABEL) == OWNER_VALUE
