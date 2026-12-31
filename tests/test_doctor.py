@@ -20,6 +20,7 @@ report rather than assumed to agree.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pathlib
@@ -1334,6 +1335,82 @@ try:
           f"-> {_cold['detail']}")
 except ImportError:
     print("SKIP empty-grammar-cache (parsing extra not installed)")
+
+# In the AppContainer the binary is asked about batch files: once, and within the
+# budget of a deep report.
+_asked = []
+_real = {(o, n): getattr(o, n) for o, n in (
+    (doctor, "_runtime_status"), (doctor, "_probe_version"), (executor, "probe"),
+    (executor, "_rust"), (executor, "_strict_profile_requested"))}
+doctor._runtime_status = lambda cmd: ("installed", f"/nowhere/{cmd}.bat", None)
+doctor._probe_version = lambda *_a, **_k: (None, "a stand-in", True, False, 0.0)
+_answer = {"lua": False, "kotlin": False}
+executor.probe = lambda timeout=15, *, fallback=True: _asked.append(timeout) or (
+    {"lua": True} if fallback else _answer)
+executor._rust = "codecalc-exec"
+executor._strict_profile_requested = lambda: True
+try:
+    _rows = {}
+    for _how, _kw in (("plain", {}), ("deep", {"deep": True, "deep_budget_s": 5.0}),
+                      ("spent", {"deep": True, "deep_budget_s": 0.0})):
+        _asked.clear()
+        _full_report = doctor.report(**_kw)
+        _by_name = {r["name"]: r for r in _full_report["runtimes"]}
+        _kotlin = _by_name["kotlin"]
+        _rows[_how] = (list(_asked), _kotlin["status"], "cannot read" in (_kotlin.get("detail") or ""))
+        if _how == "plain":
+            _lua = _by_name["lua"]
+    _spent = _by_name["lua"].get("detail") or ""
+    doctor._probe_version = lambda *_a, **_k: (None, None, False, False, None)
+    _skipped = doctor.report(deep=True, deep_budget_s=0.0)
+    _answer = {}
+    _asked.clear()
+    _report = doctor.report()
+    _silent = next(r for r in _report["runtimes"] if r["name"] == "lua")
+    _silent_asked = len(_asked)
+finally:
+    for (_o, _n), _value in _real.items():
+        setattr(_o, _n, _value)
+check("one report asks the binary once about all batch files",
+      _rows["plain"] == ([15], "unhealthy", True), f"-> {_rows['plain']}")
+check("any other batch file that the binary does not list was not found by it",
+      _lua["status"] == "unhealthy" and "does not find" in _lua["detail"] and "lib" not in _lua["detail"],
+      f"-> {_lua}")
+check("...within the budget of a deep report",
+      len(_rows["deep"][0]) == 1 and 0 < _rows["deep"][0][0] <= 5 and _rows["deep"][2],
+      f"-> {_rows['deep']}")
+check("...and not once it is spent, which the row says",
+      _rows["spent"][0] == [] and not _rows["spent"][2] and "was not checked" in _spent,
+      f"-> {_rows['spent']} {_spent!r}")
+check("a check of the AppContainer that the budget left out counts as skipped",
+      _skipped["deep_budget_exhausted"] is True and _skipped["deep_skipped"] > len(doctor._HELLO),
+      f"-> {_skipped['deep_budget_exhausted']} {_skipped['deep_skipped']}")
+check("a binary that gives no answer is asked once, and the row says it was not checked",
+      _silent_asked == 1 and _silent["status"] == "installed"
+      and "was not checked" in (_silent.get("detail") or "")
+      and "was not checked" in json.dumps(_report.get("remedies")),
+      f"-> {_silent_asked} {_silent}")
+
+# A host that can start no program just now says nothing about a runtime.
+_popen = subprocess.Popen
+_full = []
+for _number, _winerror in ((errno.ENOMEM, None), (errno.EINVAL, 1450), (errno.EINVAL, 1455),
+                           (errno.EINVAL, 1816), (errno.EINVAL, 87)):
+    def _refuse(*_a, _number=_number, _winerror=_winerror, **_k):
+        _exc = OSError(_number, "no")
+        _exc.winerror = _winerror
+        raise _exc
+    subprocess.Popen = _refuse
+    try:
+        doctor._run_check([sys.executable, "--version"], 5)
+    except doctor._NotChecked:
+        _full.append(_winerror or "errno")
+    except OSError:
+        pass
+    finally:
+        subprocess.Popen = _popen
+check("a full host is `not checked`, on Windows by its own error numbers",
+      _full == ["errno", 1450, 1455, 1816], f"-> {_full}")
 
 import shutil as _shutil
 
