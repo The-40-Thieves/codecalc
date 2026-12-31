@@ -933,17 +933,19 @@ def _no_reply(failure: Exception) -> bool:
     return isinstance(failure, OSError) and not _no_connection(failure)
 
 
-def _says_no_such_run(failure: Exception) -> bool:
-    """Whether the strict service answered that it has no such run. The status
-    alone will not do: a wrong base URL answers 404 too."""
-    if not isinstance(failure, HTTPError) or failure.code != 404:
-        return False
+def _stated_reason(failure: Exception) -> str | None:
+    """The fixed `reason` in the strict service's own 404 or 503. The status alone
+    will not do: a wrong base URL answers 404 too, and a gateway 503."""
+    known = {404: "no_such_run", 503: "docker_unavailable"}
+    if not isinstance(failure, HTTPError) or failure.code not in known:
+        return None
     try:
         with failure:
             body = failure.read(_MAX_REFUSAL_BYTES)
-        return json.loads(body).get("reason") == "no_such_run"
+        reason = json.loads(body).get("reason")
     except Exception:  # cut off, not JSON, nested too deeply: it does not say so
-        return False
+        return None
+    return reason if reason == known[failure.code] else None
 
 
 class RemoteStrictExecutionProvider:
@@ -1150,12 +1152,16 @@ class RemoteStrictExecutionProvider:
         try:
             self._transport(method, path, dict(self._headers), payload, timeout)
         except Exception as exc:
-            no_connection, no_reply = _no_connection(exc), _no_reply(exc)
+            stated, no_connection = _stated_reason(exc), _no_connection(exc)
+            no_docker = stated == "docker_unavailable"
+            no_reply = _no_reply(exc) and not no_docker
             raise ProviderOperationFailure(
                 self.provider_id, operation, unreachable=no_connection,
-                no_reply=no_reply, no_such_run=_says_no_such_run(exc),
+                no_reply=no_reply, no_such_run=stated == "no_such_run",
                 reason=("the service cannot be reached" if no_connection
-                        else "the service did not answer" if no_reply else None),
+                        else "the service did not answer" if no_reply
+                        else "the service answered that it could not use Docker" if no_docker
+                        else None),
             ) from None
 
     def check_answers(self) -> None:

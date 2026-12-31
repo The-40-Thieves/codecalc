@@ -1169,6 +1169,7 @@ def test_cancel_while_the_daemon_is_down_is_a_503() -> None:
         server.server_close()
     check("cancel when Docker has the container but not its labels: 503 that says so",
           status == 503 and "could not read its labels" in str(answer.get("error"))
+          and answer.get("reason") == "docker_unavailable"
           and answer.get("cancelled") is False and docker.containers["some-run"] == "running",
           f"-> {status} {answer}")
 
@@ -1182,6 +1183,16 @@ def test_cancel_while_the_daemon_is_down_is_a_503() -> None:
         server.server_close()
     check("a container that is not ours is still refused with 409",
           status == 409 and "ownership" in str(answer), f"-> {status} {answer}")
+
+
+def becomes_ready(service: StrictService, limit: float = 20) -> bool:
+    """Recovery goes on beside the requests, so this asks until it is done."""
+    until = time.monotonic() + limit
+    while time.monotonic() < until:
+        if service.dispatch("GET", "/v1/health", {"Authorization": f"Bearer {TOKEN}"}, b"")[1]["ready"]:
+            return True
+        time.sleep(0.02)
+    return False
 
 
 def test_leftovers_are_looked_for_once_docker_is_back() -> None:
@@ -1201,27 +1212,99 @@ def test_leftovers_are_looked_for_once_docker_is_back() -> None:
 
     headers = {"Authorization": f"Bearer {TOKEN}"}
     body = json.dumps({"language": "python3", "code": "x"}).encode()
-    for first in ("health", "execute"):
-        docker = Listing()
-        docker.containers["from-before"], docker.down = "running", True
-        service = StrictService(token=TOKEN, runtime=docker_runtime(docker))
-        said = io.StringIO()
-        with contextlib.redirect_stderr(said):
-            service.recover_orphans()
-            down = service.dispatch("GET", "/v1/health", headers, b"")[1]
+    docker = Listing()
+    docker.containers["from-before"], docker.down = "running", True
+    service = StrictService(token=TOKEN, runtime=docker_runtime(docker))
+    said = io.StringIO()
+    with contextlib.redirect_stderr(said):
+        service.recover_orphans()
+        down = service.dispatch("GET", "/v1/health", headers, b"")[1]
+        refused, _ = service.dispatch("POST", "/v1/runs/early/execute", headers, body)
+        docker.down = False
+        is_ready = becomes_ready(service)
+        status, _ = service.dispatch("POST", "/v1/runs/new/execute", headers, body)
+        service.dispatch("GET", "/v1/health", headers, b"")
+        service.close()
+    check("while Docker is down: not ready, and a run gets 503",
+          down["ready"] is False and refused == 503, f"-> {down} {refused}")
+    check("once Docker is back the leftovers go before the first run, and once",
+          is_ready and status == 200 and "from-before" not in docker.containers
+          and docker.looked == 1 and docker.ran == ["new"],
+          f"-> {is_ready} {status} {docker.containers} looked {docker.looked} times")
+    check("stderr says both", "skipped" in said.getvalue()
+          and "recovered 1" in said.getvalue(), f"-> {said.getvalue()!r}")
+
+
+def test_a_slow_recovery_holds_up_no_request() -> None:
+    """The client gives health 10 seconds. However long the leftovers take, it
+    has its answer at once, and nothing starts behind its back."""
+    class Slow(FakeDocker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sweeps, self.at_once, self.most = 0, 0, 0
+            self.reached, self.go_on = threading.Event(), threading.Event()
+            self.containers.update({"old-1": "running", "old-2": "running"})
+
+        def __call__(self, argv, **kwargs):
+            if argv[1] == "ps" and not self.down:
+                self.sweeps += 1
+                return subprocess.CompletedProcess(
+                    argv, 0, "\n".join(f"codecalc-{r}" for r in self.containers), "")
+            if argv[-1].startswith("codecalc-old-") and not self.down:
+                self.at_once += 1
+                self.most = max(self.most, self.at_once)
+                self.reached.set()
+                self.go_on.wait(60)
+                self.at_once -= 1
+            return super().__call__(argv, **kwargs)
+
+    for ending in ("the leftovers go", "the service stops"):
+        docker = Slow()
+        docker.down = True
+        server, url = serve(docker_runtime(docker))
+        remote = client(url)
+        with contextlib.redirect_stderr(io.StringIO()):
+            server.service.recover_orphans()
             docker.down = False
-            if first == "health":
-                up = service.dispatch("GET", "/v1/health", headers, b"")[1]
-                check("health is ready once Docker is back and the leftovers are gone",
-                      up["ready"] is True and "from-before" not in docker.containers, f"-> {up}")
-            status, _ = service.dispatch("POST", "/v1/runs/new/execute", headers, body)
-            service.dispatch("GET", "/v1/health", headers, b"")
-        check(f"{first} first: not ready while Docker is down", down["ready"] is False)
-        check(f"{first} first: the leftovers go before the first run, and once",
-              status == 200 and "from-before" not in docker.containers and docker.looked == 1,
-              f"-> {status} {docker.containers} looked {docker.looked} times")
-        check(f"{first} first: stderr says both", "skipped" in said.getvalue()
-              and "recovered 1" in said.getvalue(), f"-> {said.getvalue()!r}")
+            swept = docker.reached.wait(20)
+            began = time.monotonic()
+            health = [remote.health() for _ in range(3)]
+            ran = remote.execute(providers.ComputationSpec("python3", "print(1)"))
+            status, answer = _ask(url, "/v1/runs/direct/execute",
+                                  body={"language": "python3", "code": "x"})
+            took = time.monotonic() - began
+            check(f"{ending}: during a slow recovery health and runs are answered at once",
+                  swept and took < 5 and not any(h["ready"] for h in health)
+                  and not any("health check failed" in h["error"] for h in health)
+                  and ran.get("ok") is False and status == 503
+                  and "earlier service" in answer.get("error", ""),
+                  f"-> {took:.1f}s {health[0]} {ran.get('error')} {status} {answer}")
+            check(f"{ending}: one recovery at a time, and no run started",
+                  docker.sweeps == 1 and docker.most == 1 and not docker.ran,
+                  f"-> {docker.sweeps} {docker.most} {docker.ran}")
+            thread = server.service._recovery_thread
+            if ending == "the leftovers go":
+                docker.go_on.set()
+                is_ready = becomes_ready(server.service)
+                result = remote.execute(providers.ComputationSpec("python3", "print(1)"))
+                check("then the service is ready, and the run goes through",
+                      is_ready and result.get("ok") is True and len(docker.ran) == 1
+                      and not any(c.startswith("old-") for c in docker.containers),
+                      f"-> {is_ready} {result} {docker.containers}")
+                server.shutdown()
+                server.server_close()
+            else:
+                server.shutdown()
+                began = time.monotonic()
+                server.server_close()
+                took = time.monotonic() - began
+                docker.go_on.set()
+                thread.join(20)
+                check("a stop does not wait for a slow Docker for long", took < 10, f"-> {took:.1f}s")
+                check("and nothing goes on to the next container", "old-2" in docker.containers,
+                      f"-> {docker.containers}")
+            thread.join(20)
+            check(f"{ending}: no recovery thread is left", not thread.is_alive())
 
 
 def test_leftovers_stay_owed_until_docker_has_answered_for_each() -> None:
@@ -1247,9 +1330,6 @@ def test_leftovers_stay_owed_until_docker_has_answered_for_each() -> None:
     headers = {"Authorization": f"Bearer {TOKEN}"}
     body = json.dumps({"language": "python3", "code": "x"}).encode()
 
-    def ready(service: StrictService) -> bool:
-        return service.dispatch("GET", "/v1/health", headers, b"")[1]["ready"]
-
     # ps, then inspect and rm for each of the two.
     for answers in range(1, 5):
         docker = Sweep(answers)
@@ -1257,9 +1337,11 @@ def test_leftovers_stay_owed_until_docker_has_answered_for_each() -> None:
         said = io.StringIO()
         with contextlib.redirect_stderr(said):
             service.recover_orphans()
-            docker.answers, docker.down = None, False
             left = set(docker.containers)
+            docker.answers, docker.down = None, False
+            becomes_ready(service)
             status, _ = service.dispatch("POST", "/v1/runs/new/execute", headers, body)
+            service.close()
         check(f"Docker gone after {answers} calls: the rest goes before the first run",
               bool(left) and status == 200 and not docker.containers
               and "skipped" in said.getvalue(), f"-> {left} {status} {docker.containers}")
@@ -1272,7 +1354,8 @@ def test_leftovers_stay_owed_until_docker_has_answered_for_each() -> None:
         said = io.StringIO()
         with contextlib.redirect_stderr(said):
             service.recover_orphans()
-            is_ready = ready(service)
+            is_ready = becomes_ready(service)
+            service.close()
         check(f"a container that {what}: it is named, and the service is ready",
               is_ready and set(docker.containers) == left
               and all(said.getvalue().count(f"orphaned strict container codecalc-{r}:") == 1 for r in left),
@@ -1477,6 +1560,7 @@ if __name__ == "__main__":
     test_cancel_without_docker_is_a_clear_503()
     test_cancel_while_the_daemon_is_down_is_a_503()
     test_leftovers_are_looked_for_once_docker_is_back()
+    test_a_slow_recovery_holds_up_no_request()
     test_leftovers_stay_owed_until_docker_has_answered_for_each()
     test_a_whole_strict_call_fits_the_tools_time_limit()
     test_waiting_for_a_worker_does_not_use_up_the_runs_time()

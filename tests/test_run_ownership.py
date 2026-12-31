@@ -903,6 +903,27 @@ def test_an_unreadable_refusal_is_a_failed_cancel() -> None:
               isinstance(got, providers.ProviderOperationFailure), type(got).__name__)
 
 
+def test_a_service_without_docker_is_not_a_service_that_is_silent() -> None:
+    for label, body, silent in (
+            ("the service's own 503", b'{"reason": "docker_unavailable"}', False),
+            ("a gateway's 503", b"<html>no upstream</html>", True),
+            ("a 503 with another reason", b'{"reason": "maintenance"}', True)):
+        def transport(*_args, body=body):
+            raise urllib.error.HTTPError("http://x", 503, "no", {}, io.BytesIO(body))
+
+        remote = providers.RemoteStrictExecutionProvider(
+            client_platform="linux", base_url="http://127.0.0.1:1",
+            authorization="Bearer x", transport=transport)
+        try:
+            remote.cancel("r1")
+            got: tuple = ()
+        except providers.ProviderOperationFailure as exc:
+            got = (exc.unreachable, exc.no_reply, exc.no_such_run, "did not answer" in str(exc),
+                   "could not use Docker" in str(exc))
+        check(f"{label}: {'no answer' if silent else 'an answer, which names Docker'}",
+              got == (False, silent, False, silent, not silent), got)
+
+
 def test_a_refusal_is_read_up_to_a_limit() -> None:
     class Body(io.BytesIO):
         taken = 0
@@ -2007,6 +2028,7 @@ if __name__ == "__main__":
             test_a_missing_credential_is_named,
             test_a_finished_run_that_was_never_cleaned,
             test_a_refusal_is_read_up_to_a_limit,
+            test_a_service_without_docker_is_not_a_service_that_is_silent,
             test_an_unreachable_remote_does_not_stop_the_server,
             test_a_slow_provider_does_not_hold_up_startup,
             test_only_the_kind_of_provider_that_ran_it_recovers_a_run,

@@ -93,6 +93,10 @@ MAX_CONTENT_LENGTH = 1024 * 1024  # 1 MiB
 #: The `reason` of the 404 that means "no such run", not "no such endpoint".
 NO_SUCH_RUN = "no_such_run"
 
+#: The `reason` of a 503 for a cancel that Docker could not carry out. It tells a
+#: client that the service itself answered, and not a gateway in its place.
+DOCKER_UNAVAILABLE = "docker_unavailable"
+
 #: The `reason` of the 409 for an execute whose run was declared over before it.
 RUN_ENDED = "run_ended"
 
@@ -145,6 +149,12 @@ MAX_CPU_COUNT = 4
 MAX_BODY_READ_SECONDS = 10.0
 
 
+#: How long to wait before looking again for containers of an earlier service,
+#: and how long a stop waits for a look in progress to end.
+RECOVERY_RETRY_SECONDS = 2.0
+RECOVERY_STOP_SECONDS = 5.0
+
+
 class _HttpError(Exception):
     """An early return carrying an HTTP status and a JSON body."""
 
@@ -190,7 +200,10 @@ class StrictService:
         #: Whether containers of an earlier service may still be there. While
         #: that is so no run is admitted, as looking for them removes them all.
         self._recovery_owed = False
+        self._recovery_error = ""
+        self._recovery_thread: threading.Thread | None = None
         self._recovery_lock = threading.Lock()
+        self._stopping = threading.Event()
 
     # ── plumbing ────────────────────────────────────────────────────────────
     def _resolve_runtime(self) -> Any:
@@ -201,27 +214,61 @@ class StrictService:
         return DockerGVisorRuntime(strict_execution_config(self._environment))
 
     def recover_orphans(self) -> None:
-        """Remove what a crashed earlier service left, before any run. If Docker
-        cannot be asked now, it is tried again before `_health` reports ready and
-        before the first run."""
+        """Remove what a crashed earlier service left. To be called once, before
+        requests are served. If Docker cannot be asked now, a thread tries again
+        until it can. Until then `_health` is not ready and no run is admitted;
+        both say so at once, as removing many containers can take longer than a
+        client waits."""
         self._recovery_owed = True
         try:
-            self._recover_if_owed()
+            self._recover()
         except StrictRuntimeUnavailable as exc:
+            self._recovery_error = str(exc)
             sys.stderr.write(f"codecalc serve-strict: orphan recovery skipped: {exc}\n"
-                             "codecalc serve-strict: it is tried again before the first run; "
-                             "/v1/health says whether this host is ready\n")
+                             "codecalc serve-strict: it is tried again until it succeeds, and "
+                             "no run starts before; /v1/health says whether this host is ready\n")
+            self._recovery_pending()
 
-    def _recover_if_owed(self) -> None:
-        with self._recovery_lock:
-            if not self._recovery_owed:
-                return
-            recovered = self._resolve_runtime().recover_orphans()
-            self._recovery_owed = False
+    def _recover(self) -> None:
+        recovered = self._resolve_runtime().recover_orphans(stopping=self._stopping.is_set)
+        self._recovery_owed = False
         if recovered:
             with contextlib.suppress(OSError, ValueError):  # nobody reads stderr
                 sys.stderr.write(f"codecalc serve-strict: recovered {len(recovered)} "
                                  "orphaned strict container(s)\n")
+
+    def _recover_later(self) -> None:
+        while not self._stopping.wait(RECOVERY_RETRY_SECONDS):
+            try:
+                self._recover()
+                return
+            except Exception as exc:  # whatever it is, no run may start yet
+                self._recovery_error = str(exc)
+
+    def _recovery_pending(self) -> str | None:
+        """Why no run can start yet, or None. Never waits for Docker."""
+        with self._recovery_lock:
+            if not self._recovery_owed:
+                return None
+            thread = self._recovery_thread
+            if not self._stopping.is_set() and (thread is None or not thread.is_alive()):
+                thread = threading.Thread(
+                    target=self._recover_later, name="codecalc-strict-recovery", daemon=True)
+                # No thread to be had: the next request tries again.
+                with contextlib.suppress(RuntimeError):
+                    thread.start()
+                    self._recovery_thread = thread
+        return ("containers of an earlier service have to be removed first; "
+                f"the last try ended with: {self._recovery_error}")
+
+    def close(self) -> None:
+        """Stop the recovery, if one is going on. A Docker call in progress is
+        not waited for beyond a few seconds; after it the thread ends."""
+        with self._recovery_lock:
+            self._stopping.set()
+            thread = self._recovery_thread
+        if thread is not None:
+            thread.join(RECOVERY_STOP_SECONDS)
 
     def _redact(self, value: Any) -> Any:
         return _redact_secrets(value, self._secrets)
@@ -351,8 +398,10 @@ class StrictService:
             "strict": True,
         }
         try:
+            pending = self._recovery_pending()
+            if pending is not None:
+                raise StrictRuntimeUnavailable(pending)
             probe = self._resolve_runtime().probe()
-            self._recover_if_owed()
         except StrictRuntimeUnavailable as exc:
             return HTTPStatus.OK, {
                 **base,
@@ -415,13 +464,12 @@ class StrictService:
         timeout = min(_positive_int(spec.get("timeout")) or 10, MAX_TIMEOUT_SECONDS)
 
         runtime = self._resolve_runtime()
-        try:
-            self._recover_if_owed()
-        except StrictRuntimeUnavailable as exc:
+        pending = self._recovery_pending()
+        if pending is not None:
             raise _HttpError(
                 HTTPStatus.SERVICE_UNAVAILABLE,
-                {"ok": False, "error": self._redact(str(exc)), "run_id": run_id},
-            ) from None
+                {"ok": False, "error": self._redact(pending), "run_id": run_id},
+            )
         record: dict[str, Any] = {
             "run_id": run_id,
             "status": "running",
@@ -542,10 +590,11 @@ class StrictService:
                  "error": self._redact(str(exc)), "run_id": run_id},
             ) from None
         except StrictRuntimeUnavailable as exc:
+            no_docker = isinstance(exc, StrictDockerUnavailable)
             raise _HttpError(
-                HTTPStatus.SERVICE_UNAVAILABLE if isinstance(exc, StrictDockerUnavailable)
-                else HTTPStatus.CONFLICT,
+                HTTPStatus.SERVICE_UNAVAILABLE if no_docker else HTTPStatus.CONFLICT,
                 {"ok": False, "cancelled": False,
+                 **({"reason": DOCKER_UNAVAILABLE} if no_docker else {}),
                  "error": self._redact(str(exc)), "run_id": run_id},
             ) from None
         with self._lock:
@@ -708,6 +757,10 @@ class StrictHTTPServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], service: StrictService) -> None:
         super().__init__(address, _StrictRequestHandler)
         self.service = service
+
+    def server_close(self) -> None:
+        super().server_close()
+        self.service.close()
 
 
 def _flag(argv: list[str], name: str, default: str) -> str:

@@ -572,7 +572,9 @@ class DockerGVisorRuntime:
                 raise StrictCleanupFailed("failed to remove owned strict container")
         return True
 
-    def recover_orphans(self) -> list[str]:
+    def recover_orphans(
+        self, *, stopping: Callable[[], bool] = lambda: False
+    ) -> list[str]:
         """Reconcile owned strict containers left behind by a crashed service.
 
         Mirrors `RunSupervisor.recover_orphans` (which recovers from on-disk
@@ -595,12 +597,16 @@ class DockerGVisorRuntime:
         what is left. If it answers in general but not about one container, that
         one is tried once more and then named like one that cannot be removed: a
         single bad container does not keep the service from working for ever.
+
+        `stopping` is asked before each container; once it is true, this raises.
         """
         recovered: list[str] = []
         waiting = self._list_orphans()
         for last_try in (False, True):
             unanswered: dict[str, str] = {}
             for container in waiting:
+                if stopping():
+                    raise StrictRuntimeUnavailable("the service is stopping")
                 outcome, detail = self._recover_orphan(container)
                 if outcome is None:
                     unanswered[container] = detail

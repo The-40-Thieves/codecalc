@@ -529,6 +529,28 @@ except RuntimeError as _exc:
     check("close() does not raise when no thread can be started", False, f"-> {_exc}")
 
 
+_ended: list[str] = []
+_worker = object.__new__(sessions.Worker)
+_worker._close_lock, _worker._closed, _worker._proto = threading.Lock(), False, None
+_worker.proc = types.SimpleNamespace(stdin=None, stdout=None, stderr=None,
+                                     wait=lambda timeout=None: 0, kill=lambda: None)
+for _windows, _expected in ((True, ["kill"]), (False, ["kill", "reap"])):
+    _saved = (sessions.executor.IS_WINDOWS, sessions.executor._kill_group,
+              sessions.executor._reap_group)
+    sessions.executor.IS_WINDOWS = _windows
+    sessions.executor._kill_group = lambda _proc: _ended.append("kill")
+    sessions.executor._reap_group = lambda _proc: _ended.append("reap")
+    try:
+        _worker._closed = False
+        _ended.clear()
+        _worker.close()
+    finally:
+        (sessions.executor.IS_WINDOWS, sessions.executor._kill_group,
+         sessions.executor._reap_group) = _saved
+    check(f"closing a worker ends its tree {'once on Windows' if _windows else 'and then its group on POSIX'}",
+          _ended == _expected, f"-> {_ended}")
+
+
 # ── What a worker started ends with it, on every way a worker ends ──────────
 def _child_pid_gone(pid: int) -> bool:
     """Whether it ended within 5 seconds; if not, it is ended here."""

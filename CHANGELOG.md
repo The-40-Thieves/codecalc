@@ -204,7 +204,8 @@ behind it.
 - **Cancelling a strict run while Docker does not answer answers 503 in plain words (THE-2233).**
 - **Ending a session ends all that its worker started (THE-2233):** also a process that ignores SIGTERM, and also when the worker ends by itself during a call.
 - **A strict run that waits for a free worker keeps its result (THE-2233):** its time counts from when it starts.
-- **`serve-strict` looks for left-over containers again once Docker is back (THE-2233):** before it reports ready and before the first run.
+- **`serve-strict` looks for left-over containers again once Docker is back (THE-2233):** before it reports ready and before the first run. This goes on beside the requests: until it is done, health says not ready and a run gets 503, both at once.
+- **Cancelling through the remote strict provider says when the service could not use Docker (THE-2233):** a 503 of the service itself carries `reason: docker_unavailable`.
 
 - **Kotlin is no longer listed as available without its compiler (`codecalc/executor.py`, `executor/src/main.rs`, THE-2162):** `list_languages` and `--probe` now need `kotlinc` as well as `java`.
 

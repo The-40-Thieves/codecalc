@@ -3830,8 +3830,10 @@ class Worker:
         try:
             executor._kill_group(self.proc)
             # That returns as soon as the worker has ended. What it started may
-            # still be there, for example because it ignores SIGTERM.
-            executor._reap_group(self.proc)
+            # still be there, for example because it ignores SIGTERM. On Windows
+            # it has ended the whole tree already.
+            if not executor.IS_WINDOWS:
+                executor._reap_group(self.proc)
         except Exception:
             with contextlib.suppress(Exception):
                 self.proc.kill()
