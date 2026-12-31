@@ -4,7 +4,21 @@ The org convention (see the organization's CONTRIBUTING): semver tags `vX.Y.Z`, 
 
 ## Steps
 
-1. Bump `version` in `pyproject.toml` and add the `## X.Y.Z - YYYY-MM-DD` section to `CHANGELOG.md`. Land that through a pull request like any other change.
+1. Write the new version everywhere it is declared, and land that through a pull request like any other change. `python3 scripts/check_version.py` compares these and names the ones that differ:
+   - `version` in `pyproject.toml`, `executor/Cargo.toml` and `mcpb/manifest.json`;
+   - `version` and the `codecalc[full]==X.Y.Z` pin in `mcpb/pyproject.toml`;
+   - `__version__` in `codecalc/__init__.py`;
+   - `ARG CODECALC_VERSION` in `docker/mcp-server.Dockerfile`;
+   - both versions in the "Published as" note of `README.md`;
+   - a `## [X.Y.Z] — YYYY-MM-DD` heading in `CHANGELOG.md`, right under `## [Unreleased]`, so that the entries there become this version's. The brackets are needed: the script does not see a heading without them.
+
+   It does not read these, which need the version too: `server.json` and `SECURITY.md` (twice each), `docs/security/ostif-application.md`, the links at the end of `CHANGELOG.md` (a new `[X.Y.Z]`, and `[Unreleased]` compared with `vX.Y.Z`), and the lock files. These commands rewrite those:
+
+   ```bash
+   uv lock
+   cargo update --manifest-path executor/Cargo.toml -p codecalc-exec
+   cargo update --manifest-path executor/fuzz/Cargo.toml -p codecalc-exec
+   ```
 2. Tag the merge commit on `main` and push the tag:
 
    ```bash
@@ -14,7 +28,14 @@ The org convention (see the organization's CONTRIBUTING): semver tags `vX.Y.Z`, 
 
 3. `release.yml` builds the wheels and binaries for the tag, verifies each wheel in a clean environment, and creates the GitHub Release with the artifacts and checksums attached.
 4. Edit the Release body so it is the `CHANGELOG.md` section for this version, nothing else. The hub shows the first paragraph of it.
-5. Confirm the PyPI publish finished and `uvx 'codecalc[full]' --version` reports the new version.
+5. Publish to the registries. The tag push does not do this: it takes a dispatch, made from the tag.
+
+   ```bash
+   gh workflow run release.yml --ref vX.Y.Z -f publish_to_pypi=true -f publish_to_crates=true
+   ```
+
+   Without `--ref vX.Y.Z` the run starts from `main`, and the PyPI, crates.io and MCP Registry jobs are skipped. On the tag, each of them first checks that the tag names the version in the tree. Add `-f publish_to_mcp_registry=true` to update the MCP Registry in the same run. The TestPyPI rehearsal (`-f publish_to_testpypi=true`) runs from any ref.
+6. Confirm the PyPI publish finished and `uvx 'codecalc[full]' --version` reports the new version.
 
 ## Updating the PyPI publisher image
 
