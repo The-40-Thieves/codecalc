@@ -7,7 +7,9 @@ pull request #344. This is a new implementation, with another way to find the fe
 
 Given steps, what each depends on, which must not run together and how many may run at
 once: a valid order, the fewest parallel waves, or the exact cycle that rules an order
-out. With a cost on every step, also the critical path and each step's slack.
+out. With a cost on every step, also the critical path and each step's slack. Costs are
+added without rounding, but each is read, and each result given, as a JSON number of
+about 16 digits.
 
 The answer is exact for the input. It cannot tell whether a dependency is missing.
 
