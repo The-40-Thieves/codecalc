@@ -87,7 +87,8 @@ def _read_cost(step: dict) -> Fraction | None:
         return None
     if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not 0 <= cost <= _MAX_COST:
         raise _Refused(f"step {step['id']!r}: `cost` must be a number from 0 to {_MAX_COST}")
-    # The decimal that was written, not the nearest binary fraction: with those,
+    # The decimal that was written, as far as a float keeps it (about 16 digits),
+    # not the nearest binary fraction: with those,
     # 0.1 + 0.2 and 0.3 differ, and a critical step gets a tiny slack.
     return Fraction(str(cost))
 

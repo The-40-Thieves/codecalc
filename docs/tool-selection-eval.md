@@ -16,6 +16,11 @@ every PR with no external dependency; a model call is the real question but
 costs money, is not bit-for-bit reproducible, and needs a live endpoint — so
 it stays opt-in rather than gating every PR.
 
+The live baseline (`scripts/data/tool_select_llm_baseline.json`) is for the 241
+prompts of 2026-10-29. Four prompts for `plan_order` came after it, so a live run
+compares nothing until someone measures a new baseline. The script says so before
+it makes a call, and `--strict` stops there; `--no-baseline` measures anyway.
+
 ## Method
 
 For every prompt applicable to a `CODECALC_TOOLS` group (`full`/`dev`/`core`
