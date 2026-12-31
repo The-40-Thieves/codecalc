@@ -4234,9 +4234,10 @@ const context = vm.createContext(sb);
 // not exempt from the output limit just because it keeps state.
 const MAX_OUTPUT_BYTES = 64 * 1024;
 function cap(s) {
-  // Stops before a character that does not fit whole, however long `s` is.
-  const { read } = new TextEncoder().encodeInto(s, new Uint8Array(MAX_OUTPUT_BYTES));
-  return read === s.length ? [s, false] : [s.slice(0, read) + '\n...[truncated]', true];
+  // `write` stops before a character that does not fit whole, however long `s` is.
+  const buf = Buffer.alloc(MAX_OUTPUT_BYTES);
+  const kept = buf.toString('utf8', 0, buf.write(s));
+  return kept.length === s.length ? [s, false] : [kept + '\n...[truncated]', true];
 }
 
 rl.on('line', (line) => {

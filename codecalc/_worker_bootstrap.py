@@ -203,7 +203,8 @@ for _line in _requests:
     out_f.close()
     err_f.close()
     if not stderr_s and err:
-        stderr_s, err_trunc = _capped(err.encode("utf-8", "replace"))
+        # Cut first: a character is at least one byte, so this is always enough.
+        stderr_s, err_trunc = _capped(err[:MAX_OUTPUT_BYTES + 1].encode("utf-8", "replace"))
 
     _respond({
         "id": req_id,
