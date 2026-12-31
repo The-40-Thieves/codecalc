@@ -3,7 +3,7 @@ title: "codecalc"
 description: "A calculator, a code runner and a logic checker for AI agents."
 ---
 
-Documentation for codecalc, published from [`docs`](https://github.com/The-40-Thieves/codecalc/tree/4968c2ed4081bf4b4958930ac383ec90a59965e7/docs) in The-40-Thieves/codecalc.
+Documentation for codecalc, published from [`docs`](https://github.com/The-40-Thieves/codecalc/tree/1352a0aeb1f5dc392e9f5d0b4ae53922a169af7a/docs) in The-40-Thieves/codecalc.
 
 ## Guides
 

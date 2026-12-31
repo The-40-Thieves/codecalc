@@ -1,8 +1,8 @@
 ---
 title: "The codecalc result contract"
 ---
-**Current version: `1.27.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/4968c2ed4081bf4b4958930ac383ec90a59965e7/docs/contract/result-v1.schema.json) ·
-Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/4968c2ed4081bf4b4958930ac383ec90a59965e7/codecalc/contract.py)
+**Current version: `1.27.0`** · Schema: [`result-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/1352a0aeb1f5dc392e9f5d0b4ae53922a169af7a/docs/contract/result-v1.schema.json) ·
+Source of truth: [`codecalc/contract.py`](https://github.com/The-40-Thieves/codecalc/blob/1352a0aeb1f5dc392e9f5d0b4ae53922a169af7a/codecalc/contract.py)
 
 `1.27.0` is a MINOR bump over `1.26.0`: a fourteenth shape, `plan_order`, for the
 new tool of that name. No existing shape changes.
@@ -1703,8 +1703,8 @@ identity is a byte encoding plus a digest over it:
 
 | Artifact | Where |
 |---|---|
-| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/4968c2ed4081bf4b4958930ac383ec90a59965e7/docs/contract/computation-spec-v1.schema.json) |
-| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/4968c2ed4081bf4b4958930ac383ec90a59965e7/docs/contract/computation-spec-v1.vectors.json) |
+| Published schema | [`computation-spec-v1.schema.json`](https://github.com/The-40-Thieves/codecalc/blob/1352a0aeb1f5dc392e9f5d0b4ae53922a169af7a/docs/contract/computation-spec-v1.schema.json) |
+| Golden vectors | [`computation-spec-v1.vectors.json`](https://github.com/The-40-Thieves/codecalc/blob/1352a0aeb1f5dc392e9f5d0b4ae53922a169af7a/docs/contract/computation-spec-v1.vectors.json) |
 | Implementation | `codecalc/spec_identity.py` |
 | Version | `COMPUTATION_SPEC_VERSION` — **1.0.0** |
 
