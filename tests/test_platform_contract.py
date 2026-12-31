@@ -971,19 +971,29 @@ asyncio.run(_stdio_spawn_failure())
 # python3XX.dll beside it and ends before it runs a line, and "the side that
 # ran carries no code" passed for a side that never ran. Each check on such a
 # side therefore also asks for the program's output.
-_ROW_SCRATCH = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-row-noruntime-"))
 _real_python3 = shutil.which("python3") or shutil.which("python")
-if _real_python3 is None:
+
+
+def _prints_42(command: str | None) -> bool:
+    """Whether it is a Python that runs. A Store alias on Windows need not be one."""
+    try:
+        done = subprocess.run([str(command), "-c", "print(42)"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.stdout.strip() == "42"
+
+
+# On Windows, found as codecalc finds it, since the PATH becomes its folder.
+_row_python3 = registry.which("python3") if os.name == "nt" else _real_python3
+if not (_row_python3 and _prints_42(_row_python3)):
     skip("compare_execution/compare_edge_cases row classification",
-         "no python3 on this PATH to use as the working sibling")
-elif os.name == "nt" and pathlib.Path(_real_python3).stem.lower() != "python3":
-    skip("compare_execution/compare_edge_cases row classification",
-         f"the language runs `python3`, and this PATH only has {_real_python3}")
+         f"no working python3 to use as the sibling (found: {_row_python3})")
 else:
+    _ROW_SCRATCH = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-row-noruntime-"))
     # Never delete this one: only _ROW_SCRATCH is ours.
-    _ROW_PATH = pathlib.Path(_real_python3).parent if os.name == "nt" else _ROW_SCRATCH
+    _ROW_PATH = pathlib.Path(_row_python3).parent if os.name == "nt" else _ROW_SCRATCH
     if os.name != "nt":
-        (_ROW_SCRATCH / pathlib.Path(_real_python3).name).symlink_to(_real_python3)
+        (_ROW_SCRATCH / pathlib.Path(_row_python3).name).symlink_to(_row_python3)
 
     def _row_for(language: str, dir_: pathlib.Path = _ROW_PATH) -> dict:
         os.environ["CODECALC_RUNTIME_PATH"] = str(dir_)
