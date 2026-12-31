@@ -651,7 +651,7 @@ def _build_wrapper_source(user_source_path: str, trace_path: str,
         """)
 
 
-def _bounded_read(path: Path, limit: int) -> tuple[bytes, bool]:
+def _bounded_read(path: Path, limit: int) -> tuple[bytes, bool] | None:
     """`(data, exceeded)` — at most `limit` bytes off `path`, via `os.open`/
     `os.read` in a loop, NEVER `Path.read_text()` of the whole file. `exceeded`
     is true when the file on disk is bigger than `limit`, regardless of
@@ -663,8 +663,15 @@ def _bounded_read(path: Path, limit: int) -> tuple[bytes, bool]:
     "TRUST BOUNDARY" section. `os.fstat` on the SAME fd being read, not a
     separate `path.stat()`, so the size and the bytes come from one open of
     the file rather than two lookups that could race a concurrent writer.
+
+    None when `path` is missing, cannot be opened or is not a plain file.
     """
-    fd = os.open(path, os.O_RDONLY)
+    try:
+        fd = executor.open_plain_file(path)
+    except OSError:
+        return None
+    if fd is None:
+        return None
     try:
         size = os.fstat(fd).st_size
         to_read = min(size, limit)
@@ -770,7 +777,7 @@ def _parse_trace_file(path: Path, code: str, max_events: int) -> dict[str, Any]:
 
     Returns `{"events", "truncated", "truncated_reason", "discarded_events",
     "events_consistent", "multithreaded"}`. A trace file that does not exist
-    (a hard kill before the wrapper opened it) or ends mid-line (a hard kill
+    (a hard kill before the wrapper opened it), is not a plain file, or ends mid-line (a hard kill
     mid-write, despite the per-line flush) is read as "no more trace to
     show", never as an error — the envelope's own `verdict`/`timed_out`
     already say the run was killed, and `events_consistent` is correctly
@@ -780,10 +787,11 @@ def _parse_trace_file(path: Path, code: str, max_events: int) -> dict[str, Any]:
     empty = {"events": [], "truncated": False, "truncated_reason": None,
               "discarded_events": 0, "events_consistent": False,
               "multithreaded": False}
-    if not path.is_file():
+    read = _bounded_read(path, _MAX_TRACE_READ_BYTES)
+    if read is None:
         return empty
 
-    data, exceeded = _bounded_read(path, _MAX_TRACE_READ_BYTES)
+    data, exceeded = read
     truncated = exceeded
     truncated_reason = "trace_file_exceeded" if exceeded else None
 

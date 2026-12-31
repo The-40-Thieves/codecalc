@@ -52,7 +52,7 @@ import time
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from codecalc import errors, execution_service, registry, sessions
+from codecalc import errors, execution_service, executor, registry, sessions
 
 FAILS: list[str] = []
 SKIPS: list[str] = []
@@ -835,6 +835,73 @@ def _test_gh400_snapshot_disk_lock():
 
 _test_gh399_snapshot_restore_quota_math()
 _test_gh400_snapshot_disk_lock()
+
+
+def _test_folders_are_private():
+    """A session's folder and its snapshots belong to the user who runs the
+    server, whatever the umask, also after a restore."""
+    import shutil
+    import tempfile
+    import unittest.mock as mock
+
+    if os.name == "nt":
+        SKIPS.append("private folders")
+        print("SKIP private folders: POSIX modes")
+        return
+
+    def _open_to_others(*folders) -> list[str]:
+        return [f"{f} {oct(f.stat().st_mode & 0o777)}" for f in folders if f.stat().st_mode & 0o077]
+
+    base = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-private-"))
+    before = os.umask(0)
+    sids: list[str] = []
+    try:
+        with mock.patch.object(sessions, "SESSION_ROOT", base / "above" / "sessions"):
+            for language in ("bash", "python3"):
+                r = sessions.start(language)
+                assert r.get("ok"), r
+                sids.append(r["session_id"])
+                check(f"a {language} session's folder is private",
+                      not (found := _open_to_others(pathlib.Path(r["workdir"]))), f"-> {found}")
+            check("  ...and so are the folders made to hold them",
+                  not (found := _open_to_others(sessions.SESSION_ROOT, base / "above")),
+                  f"-> {found}")
+            sessions.write_file(sids[0], "data.txt", "hello")
+            saved = sessions.snapshot_save(sids[0])
+            assert saved.get("ok"), saved
+            folder = sessions._snapshot_session_dir(sids[0])
+            check("a session's snapshots are in private folders",
+                  not (found := _open_to_others(folder, folder.parent)), f"-> {found}")
+            for replace in (False, True):
+                r = sessions.snapshot_restore(sids[0], saved["snapshot_id"], replace=replace)
+                assert r.get("ok"), r
+                if r["session_id"] not in sids:
+                    sids.append(r["session_id"])
+                restored = sessions._session_dir(r["session_id"])
+                check(f"a restored session's folder is private (replace={replace})",
+                      not (found := _open_to_others(restored)), f"-> {found}")
+            for bits in (0o277, 0o777):
+                os.umask(bits)
+                fresh = base / f"umask-{bits:o}" / "sessions" / "one"
+                executor.make_private_dir(fresh)
+                os.umask(0)
+                modes = [oct(p.stat().st_mode & 0o777) for p in (fresh.parents[1], fresh.parent, fresh)]
+                check(f"new folders can be used by their owner at umask {bits:04o}",
+                      modes == ["0o700"] * 3, f"-> {modes}")
+            kept = base / "kept"
+            kept.mkdir(mode=0o750)
+            executor.make_private_dir(kept / "new")
+            executor.make_private_dir(kept)
+            check("a folder that exists keeps its mode", kept.stat().st_mode & 0o777 == 0o750)
+    finally:
+        os.umask(before)
+        with mock.patch.object(sessions, "SESSION_ROOT", base / "above" / "sessions"):
+            for sid in sids:
+                sessions.stop(sid)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+_test_folders_are_private()
 
 
 print(f"\n=== {len(FAILS)} FAILURE(S), {len(SKIPS)} skipped ===" if FAILS else

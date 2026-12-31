@@ -1025,26 +1025,26 @@ fn run_step(
     //
     // A failed stdin write is a set-up failure like the rest: it used to be
     // ignored, and on a full disk the program then ran on part of its input.
-    let create = |path: &Path| {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-    };
+    //
+    // The output is read back through handles opened here, before the program
+    // starts, and never by name later: the program can remove or replace the
+    // name while it runs, and what is reported has to be what it printed. Opened
+    // on their own rather than cloned, because a clone shares the position and
+    // the flags that the program can change on its standard output. `open_again`
+    // makes sure that the name still leads to the file made here.
+    let create = create_private_file;
     let opened = create(&in_path)
-        .and_then(|mut f| f.write_all(stdin_data))
-        .and_then(|()| {
-            Ok((
-                create(&out_path)?,
-                create(&err_path)?,
-                fs::File::open(&in_path)?,
-            ))
+        .and_then(|mut f| f.write_all(stdin_data).map(|()| f))
+        .and_then(|made_in| {
+            let (out, err) = (create(&out_path)?, create(&err_path)?);
+            let captures = (open_again(&out, &out_path)?, open_again(&err, &err_path)?);
+            Ok((out, err, open_again(&made_in, &in_path)?, captures))
         });
 
     // Previously `.expect(...)` — a panic here produced NO JSON on stdout, so the
     // Python caller saw only "executor produced invalid output" with the real
     // cause (an unwritable workdir) nowhere to be found.
-    let (out_f, err_f, in_f) = match opened {
+    let (out_f, err_f, in_f, (out_capture, err_capture)) = match opened {
         Ok(files) => files,
         Err(e) => {
             let why = format!("cannot create I/O files in {}: {e}", io_dir.display());
@@ -1098,6 +1098,21 @@ fn run_step(
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| Path::new(".").to_path_buf());
         no_net_applied = platform::apply_no_net(&mut cmd, &exe_dir);
+    }
+
+    // The program that the compiler makes is started next, so its files keep the
+    // owner's rights whatever the umask. The program itself gets the umask as it is.
+    #[cfg(unix)]
+    if tag == "compile" {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `umask` is async-signal-safe and cannot fail.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mask = libc::umask(0o077);
+                libc::umask(mask & !0o700);
+                Ok(())
+            });
+        }
     }
 
     let resolved = resolve_limits(limits);
@@ -1176,8 +1191,8 @@ fn run_step(
     // Both files are read first and split once, against one combined budget, so
     // neither stream is cut before the other has been seen.
     let cap = output_cap_bytes(limits.max_output_kb);
-    let (out_raw, out_err, out_bytes) = read_capture(&out_path, cap);
-    let (err_raw, err_err, err_bytes) = read_capture(&err_path, cap);
+    let (out_raw, out_err, out_bytes) = read_capture(&out_capture, &out_path, cap);
+    let (err_raw, err_err, err_bytes) = read_capture(&err_capture, &err_path, cap);
     let (stdout, stderr, output_truncated) = settle_captures(&out_raw, &err_raw, cap);
     // Both are reported, and stdout's is named separately from stderr's: a
     // caller acting on the answer needs to know which stream it cannot trust.
@@ -1269,7 +1284,72 @@ fn resolve_limits(limits: &Limits) -> ResolvedLimits {
     }
 }
 
+/// Create a folder for a run's files: the user's own on Unix, whatever the umask.
+/// Fails on a name that exists, as `fs::create_dir` does.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)?;
+    // A umask can take the owner's rights away as well; only then is it changed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::symlink_metadata(path)?.permissions().mode() & 0o700 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+/// Create one of a run's own files: new, for writing, and on Unix for the user
+/// only, whatever the umask.
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(file)
+}
+
+/// Open for reading a file that this runner has just made and still holds as
+/// `made`. An error, without waiting, if `path` leads to anything else by now.
+#[cfg(unix)]
+fn open_again(made: &fs::File, path: &Path) -> std::io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let (want, got) = (made.metadata()?, file.metadata()?);
+    if (want.dev(), want.ino()) != (got.dev(), got.ino()) {
+        return Err(std::io::Error::other(format!(
+            "{} is no longer the file that was just made",
+            path.display()
+        )));
+    }
+    // One of these becomes the program's standard input, which had no such flag.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// Windows has no named pipes in ordinary folders, so nothing here can wait.
+#[cfg(not(unix))]
+fn open_again(_made: &fs::File, path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
+}
+
 /// Read one output file, capped, and SAY SO if it could not be read.
+///
+/// `file` was opened for this before the program started; `path` only names it in a
+/// message.
 ///
 /// The third return value is the whole point. This used to be
 ///
@@ -1285,14 +1365,14 @@ fn resolve_limits(limits: &Limits) -> ResolvedLimits {
 ///     file MISSING      -> stdout=""      truncated=false
 ///     file UNREADABLE   -> stdout=""      truncated=false
 ///
-/// Both failures are kept, not just the open: a read that fails part-way
+/// There is no open here any more that could fail. A read that fails part-way
 /// returns whatever arrived first, which is WORSE than empty because it looks
 /// like complete output. `raw_os_error` is carried because the OS code is the
 /// thing that would identify the cause — on Windows, error 5 (access denied)
 /// and 32 (sharing violation) are documented, intermittent CI failures
 /// (rust-lang/rust#127883 measured ~15% of MSVC builds), and no one can tell
 /// which is happening here without the number.
-fn read_capture(path: &Path, cap: u64) -> (Vec<u8>, Option<String>, Option<u64>) {
+fn read_capture(file: &fs::File, path: &Path, cap: u64) -> (Vec<u8>, Option<String>, Option<u64>) {
     // The true size, taken BEFORE the capped read and independently of it. This
     // is the only place the original length is still knowable: the read below
     // stops at cap+1 on purpose, so `buf.len()` answers a different question.
@@ -1301,33 +1381,26 @@ fn read_capture(path: &Path, cap: u64) -> (Vec<u8>, Option<String>, Option<u64>)
     // the FSIZE ceiling (SIGXFSZ) wrote less than it intended, and no number
     // available here could say how much more it wanted — that limit is enforced
     // by the kernel against the file, not by us against the program.
-    let original = fs::metadata(path).ok().map(|m| m.len());
+    let original = file.metadata().ok().map(|m| m.len());
     let mut buf = Vec::new();
     let mut error = None;
-    match fs::File::open(path) {
-        Ok(mut f) => {
-            // `take(cap + 1)`, not a bare read_to_end. FSIZE_LIMIT_BYTES is
-            // 256 MiB, so a program that fills stdout AND stderr made this
-            // process allocate half a gigabyte before the truncate below threw
-            // most of it away — per execution, concurrently. The cap is now
-            // applied at the source.
-            //
-            // +1 so `settle_captures` still detects overflow: reading
-            // exactly `cap` cannot distinguish "filled it" from "exceeded it".
-            if let Err(e) = (&mut f).take(cap + 1).read_to_end(&mut buf) {
-                // `{e}` already renders as "<message> (os error N)", so the
-                // code is carried without appending it again — the first draft
-                // printed "Permission denied (os error 13) (os error Some(13))".
-                error = Some(format!(
-                    "read {} failed after {} bytes: {e}",
-                    path.display(),
-                    buf.len()
-                ));
-            }
-        }
-        Err(e) => {
-            error = Some(format!("open {} failed: {e}", path.display()));
-        }
+    // `take(cap + 1)`, not a bare read_to_end. FSIZE_LIMIT_BYTES is
+    // 256 MiB, so a program that fills stdout AND stderr made this
+    // process allocate half a gigabyte before the truncate below threw
+    // most of it away — per execution, concurrently. The cap is now
+    // applied at the source.
+    //
+    // +1 so `settle_captures` still detects overflow: reading
+    // exactly `cap` cannot distinguish "filled it" from "exceeded it".
+    if let Err(e) = file.take(cap + 1).read_to_end(&mut buf) {
+        // `{e}` already renders as "<message> (os error N)", so the
+        // code is carried without appending it again — the first draft
+        // printed "Permission denied (os error 13) (os error Some(13))".
+        error = Some(format!(
+            "read {} failed after {} bytes: {e}",
+            path.display(),
+            buf.len()
+        ));
     }
     (buf, error, original)
 }
@@ -1433,7 +1506,7 @@ fn execute(
     }
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    // Secure tempdir: use fs::create_dir (O_EXCL semantics — fails on existing
+    // Secure tempdir: create_private_dir (O_EXCL semantics — fails on existing
     // path) with an unpredictable name, retrying on collision. Never
     // create_dir_all: a pre-seeded symlink at a guessable path would redirect
     // the sandbox elsewhere. Multi-user /tmp is hostile by default.
@@ -1458,7 +1531,7 @@ fn execute(
                         .unwrap_or(0);
                 let candidate =
                     env::temp_dir().join(format!("codecalc-{}-{nonce:x}", std::process::id()));
-                match fs::create_dir(&candidate) {
+                match create_private_dir(&candidate) {
                     Ok(()) => {
                         chosen = Some(candidate);
                         break;
@@ -1612,7 +1685,7 @@ fn execute(
             });
         }
     }
-    if let Err(e) = fs::create_dir(&run_dir) {
+    if let Err(e) = create_private_dir(&run_dir) {
         if workdir.is_none() {
             remove_own_workdir(&work, created_identity);
         }
@@ -1627,12 +1700,7 @@ fn execute(
     // Windows needs the .exe extension for the compiled artifact; CreateProcess
     // will not treat an extensionless PE as executable the way exec() does.
     let exe = run_dir.join(if cfg!(windows) { "a.exe" } else { "a.out" });
-    if let Err(e) = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&file)
-        .and_then(|mut f| f.write_all(code.as_bytes()))
-    {
+    if let Err(e) = create_private_file(&file).and_then(|mut f| f.write_all(code.as_bytes())) {
         // Only remove a directory WE created. This used to be unconditional, so
         // a failed source write deleted a caller-supplied --workdir — i.e. the
         // whole session workspace, user data included. And it was reachable
@@ -1653,10 +1721,7 @@ fn execute(
     // NODE_SIBLING_SHIM_JS's own doc comment for why this is inert for
     // every runtime but node, the same shape as `pythonpath` above.
     let node_shim = run_dir.join(NODE_SIBLING_SHIM_NAME);
-    if let Err(e) = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&node_shim)
+    if let Err(e) = create_private_file(&node_shim)
         .and_then(|mut f| f.write_all(NODE_SIBLING_SHIM_JS.as_bytes()))
     {
         if workdir.is_none() {
@@ -2204,8 +2269,9 @@ mod capture_tests {
         let (out_path, err_path) = (dir.join("out"), dir.join("err"));
         fs::write(&out_path, out).unwrap();
         fs::write(&err_path, err).unwrap();
-        let (out_raw, out_err, _) = read_capture(&out_path, cap);
-        let (err_raw, err_err, _) = read_capture(&err_path, cap);
+        let open = |path: &Path| fs::File::open(path).unwrap();
+        let (out_raw, out_err, _) = read_capture(&open(&out_path), &out_path, cap);
+        let (err_raw, err_err, _) = read_capture(&open(&err_path), &err_path, cap);
         fs::remove_dir_all(&dir).ok();
         assert!(out_err.is_none() && err_err.is_none());
         settle_captures(&out_raw, &err_raw, cap)
@@ -2245,11 +2311,75 @@ mod capture_tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("out");
         fs::write(&path, vec![b'a'; 1 << 20]).unwrap();
-        let (buf, err, original) = read_capture(&path, 1024);
+        let (buf, err, original) = read_capture(&fs::File::open(&path).unwrap(), &path, 1024);
         fs::remove_dir_all(&dir).ok();
         assert!(err.is_none());
         assert_eq!(buf.len(), 1025);
         assert_eq!(original, Some(1 << 20));
+    }
+
+    /// A handle that is only open for writing makes the read itself fail.
+    #[test]
+    fn a_read_that_fails_is_reported_with_its_os_error() {
+        let path =
+            std::env::temp_dir().join(format!("codecalc-capture-{}-unread", std::process::id()));
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(b"42\n").unwrap();
+        let (buf, err, original) = read_capture(&file, &path, 1024);
+        fs::remove_file(&path).ok();
+        assert!(buf.is_empty());
+        assert!(err.unwrap().contains("os error"));
+        assert_eq!(original, Some(3));
+    }
+
+    /// The name can be gone by the time the output is read.
+    #[test]
+    fn a_capture_is_read_through_the_handle_opened_before_the_output() {
+        let path =
+            std::env::temp_dir().join(format!("codecalc-capture-{}-handle", std::process::id()));
+        let mut writer = create_private_file(&path).unwrap();
+        let capture = fs::File::open(&path).unwrap();
+        writer.write_all(b"printed\n").unwrap();
+        fs::remove_file(&path).unwrap();
+        let (buf, err, original) = read_capture(&capture, &path, 1024);
+        assert_eq!((buf.as_slice(), err), (&b"printed\n"[..], None));
+        assert_eq!(original, Some(8));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_file_is_opened_again_only_while_the_name_leads_to_it() {
+        use std::os::fd::AsRawFd;
+        let dir =
+            std::env::temp_dir().join(format!("codecalc-capture-{}-again", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (path, other) = (dir.join("run.in"), dir.join("other"));
+        fs::write(&other, b"other").unwrap();
+        let mut made = create_private_file(&path).unwrap();
+        made.write_all(b"mine").unwrap();
+
+        let mut again = open_again(&made, &path).unwrap();
+        let mut text = String::new();
+        again.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "mine");
+        let flags = unsafe { libc::fcntl(again.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+
+        fs::remove_file(&path).unwrap();
+        fs::copy(&other, &path).unwrap();
+        assert!(open_again(&made, &path).is_err(), "another file");
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(open_again(&made, &path).is_err(), "a link");
+        fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // On a thread, so that an open which waits is a failure and not a hang.
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send(open_again(&made, &path).is_err()));
+        let refused = told.recv_timeout(std::time::Duration::from_secs(5));
+        fs::remove_dir_all(&dir).ok();
+        assert_eq!(refused, Ok(true), "a named pipe");
     }
 
     #[test]
