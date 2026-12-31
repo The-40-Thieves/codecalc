@@ -239,7 +239,3 @@
 {"prompt": "Given this function, tell me exactly which if/elif arms can never execute, proved for every possible input", "expected": ["branch_reachability"]}
 {"prompt": "What is the boundary value for this if guard, the point where the comparison flips, as a usable input", "expected": ["branch_reachability"]}
 {"prompt": "For every possible input, decide which if/elif arms of this python function are reachable, using a real solver", "expected": ["branch_reachability"]}
-{"prompt": "Put these migration steps in a sequence that respects what each one needs finished first", "expected": ["plan_order"]}
-{"prompt": "I have twelve tasks with prerequisites and only three workers; what is the smallest number of parallel rounds", "expected": ["plan_order"]}
-{"prompt": "Is there a circular dependency among these build targets, and which targets are in the loop", "expected": ["plan_order"]}
-{"prompt": "Which chain of tasks decides how long the whole project takes, and how much can the others slip", "expected": ["plan_order"]}

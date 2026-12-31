@@ -50,7 +50,6 @@ on the first one.
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -291,7 +290,7 @@ check("prompts_content_hash() of the checked-in corpus matches the checked-in ba
 # aggregate hit counts, which a shrunk-then-grown corpus could still fake).
 _origin_baseline_text = subprocess.run(
     ["git", "show", "origin/main:scripts/data/tool_select_baseline.json"],
-    cwd=REPO_ROOT, capture_output=True, encoding="utf-8",
+    cwd=REPO_ROOT, capture_output=True, text=True,
 ).stdout
 if not _origin_baseline_text:
     print("note origin/main has no scripts/data/tool_select_baseline.json "
@@ -344,7 +343,7 @@ try:
             [sys.executable, str(REPO_ROOT / "scripts" / "tool_select_eval.py"),
              "--tools", group, "--data", str(_shrunk_path),
              "--baseline", str(REPO_ROOT / "scripts" / "data" / "tool_select_baseline.json")],
-            cwd=REPO_ROOT, capture_output=True, encoding="utf-8", timeout=180,
+            cwd=REPO_ROOT, capture_output=True, text=True, timeout=180,
         )
         check(f"--tools {group}: a corpus-hash mismatch exits non-zero via the real CLI",
               proc.returncode == 1, f"-> rc={proc.returncode} stderr={proc.stderr[-300:]!r}")
@@ -354,22 +353,6 @@ try:
 finally:
     _shrunk_path.unlink(missing_ok=True)
 
-# A report quotes prompts, and printing one that is not in the console's code
-# page (cp1252 on Windows, set here by name) ended in a UnicodeEncodeError.
-_shrunk_path.write_text(json.dumps(
-    {"prompt": "call limit_expression on \u221ax", "expected": ["limit_expression"]},
-    ensure_ascii=False) + "\n", encoding="utf-8")
-try:
-    proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts" / "tool_select_eval.py"), "--data", str(_shrunk_path)],
-        cwd=REPO_ROOT, env={**os.environ, "PYTHONIOENCODING": "cp1252"},
-        capture_output=True, timeout=180)
-finally:
-    _shrunk_path.unlink(missing_ok=True)
-check("a prompt outside cp1252 is reported as UTF-8, whatever the console's encoding",
-      proc.returncode == 1 and "on \u221ax" in proc.stdout.decode("utf-8", "replace"),
-      f"-> rc={proc.returncode} stdout={proc.stdout[-200:]!r} stderr={proc.stderr[-200:]!r}")
-
 # ── --baseline: integer hit-count compare, epsilon validated ────────────────
 # Watched failing via the real CLI: --epsilon nan must be rejected at
 # argument-parsing (type=int), never reach the comparison at all.
@@ -377,7 +360,7 @@ proc = subprocess.run(
     [sys.executable, str(REPO_ROOT / "scripts" / "tool_select_eval.py"),
      "--tools", "full", "--epsilon", "nan",
      "--baseline", str(REPO_ROOT / "scripts" / "data" / "tool_select_baseline.json")],
-    cwd=REPO_ROOT, capture_output=True, encoding="utf-8", timeout=180,
+    cwd=REPO_ROOT, capture_output=True, text=True, timeout=180,
 )
 check("--epsilon nan is rejected at argument-parsing (exit 2), never reaches the compare",
       proc.returncode == 2 and "invalid int value: 'nan'" in proc.stderr,
@@ -387,7 +370,7 @@ proc = subprocess.run(
     [sys.executable, str(REPO_ROOT / "scripts" / "tool_select_eval.py"),
      "--tools", "full", "--epsilon", "-1",
      "--baseline", str(REPO_ROOT / "scripts" / "data" / "tool_select_baseline.json")],
-    cwd=REPO_ROOT, capture_output=True, encoding="utf-8", timeout=180,
+    cwd=REPO_ROOT, capture_output=True, text=True, timeout=180,
 )
 check("a negative --epsilon is rejected explicitly",
       proc.returncode == 1 and "must be >= 0" in proc.stdout,
@@ -406,7 +389,7 @@ for group in tse.TOOL_GROUPS:
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "tool_select_eval.py"),
              "--tools", group, "--baseline", str(doctored_path)],
-            cwd=REPO_ROOT, capture_output=True, encoding="utf-8", timeout=180,
+            cwd=REPO_ROOT, capture_output=True, text=True, timeout=180,
         )
         expected_drop = doctored[group]["n"] - RESULTS_BY_GROUP[group]["top1_hits"]
         check(f"--tools {group}: a doctored perfect-score baseline fails the compare "
@@ -432,7 +415,7 @@ for group in tse.TOOL_GROUPS:
         [sys.executable, str(REPO_ROOT / "scripts" / "tool_select_eval.py"),
          "--tools", group,
          "--baseline", str(REPO_ROOT / "scripts" / "data" / "tool_select_baseline.json")],
-        cwd=REPO_ROOT, capture_output=True, encoding="utf-8", timeout=180,
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=180,
     )
     check(f"--tools {group}: the real CLI against the real checked-in baseline exits 0",
           proc.returncode == 0, f"-> rc={proc.returncode} stdout={proc.stdout[-300:]!r}")

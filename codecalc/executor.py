@@ -1330,8 +1330,7 @@ def _write_scratch_nofollow(target: Path, content: str) -> None:
     is.
     """
     fd = os.open(target, _SCRATCH_WRITE_FLAGS, 0o600)
-    # newline="": the code as it was given, also on Windows.
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(content)
 
 
@@ -2077,11 +2076,9 @@ def _execute_uncontracted(language: str, code: str, stdin: str = "", timeout: in
                 import tempfile as _tf
                 # utf-8 by name: the binary reads this file as UTF-8, and the
                 # default here is the locale's encoding (cp1252 on Windows).
-                # newline="": the default there also turns every "\n" into
-                # "\r\n", which the program then read.
                 started = time.monotonic()
                 try:
-                    with _tf.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                    with _tf.NamedTemporaryFile(mode="w", encoding="utf-8",
                                                 prefix="codecalc-stdin-",
                                                 suffix=".txt", delete=False) as f:
                         stdin_path = f.name  # first: a write that fails leaves a file to remove
@@ -2235,7 +2232,6 @@ async def execute_stream(spec, on_progress=None) -> dict:
             try:
                 with tempfile.NamedTemporaryFile(
                     mode="w", encoding="utf-8",  # as the binary reads it
-                    newline="",  # and the caller's own line breaks, on Windows too
                     prefix="cc-stdin-", suffix=".txt", delete=False
                 ) as stdin_file:
                     stdin_path = stdin_file.name

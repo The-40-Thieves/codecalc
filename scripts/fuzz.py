@@ -492,7 +492,7 @@ def _plant_symlink_trap(base: Path) -> None:
     try:
         outside = base.parent / "outside-target"
         outside.mkdir(exist_ok=True)
-        (outside / "secret.txt").write_text("should never be reachable\n", encoding="utf-8")
+        (outside / "secret.txt").write_text("should never be reachable\n")
         link = base / "evil_link"
         if not link.exists():
             link.symlink_to(outside, target_is_directory=True)
@@ -653,8 +653,6 @@ def main(argv: list[str] | None = None) -> int:
         "--target", choices=("safe_expr", "sessions", "all"), default="all",
         help="which surface to fuzz (default: all)")
     args = parser.parse_args(argv)
-    # A crash report shows its input, and the corpus is not all in cp1252.
-    sys.stdout.reconfigure(errors="backslashreplace")
 
     rng = random.Random(args.seed)  # noqa: S311 — corpus mutation, not cryptography; determinism is the point
     crashes: list[tuple[str, str, str]] = []

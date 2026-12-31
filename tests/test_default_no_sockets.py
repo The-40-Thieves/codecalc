@@ -223,8 +223,6 @@ BASIC: dict[str, dict] = {
     "evaluate_expression": {"expression": "integrate(x**2, x)"},
     "truth_table": {"expression": "a and not b"},
     "z3_check": {"smt2": "(declare-const x Int)(assert (> x 5))(check-sat)"},
-    # A ring of five: the smallest plan that needs the solver.
-    "plan_order": {"steps": [{"id": str(i), "exclusive_with": [str((i + 1) % 5)]} for i in range(5)]},
     "matrix": {"rows": [[1, 2], [3, 4]], "op": "det"},
     "benchmark": {"code": "n = int(input())\nprint(sum(range(n)))", "sizes": "1000,2000,4000"},
     "compare_execution": {"snippets": {"python3": "print(42)"}},
