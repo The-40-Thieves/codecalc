@@ -214,6 +214,9 @@ def _tool_name(ctx: ServerRequestContext) -> str | None:
     return getattr(params, "name", None)
 
 
+#: Seconds that a cancelled call gets to end what it started, such as a program.
+CANCEL_GRACE_SECONDS = 5.0
+
 #: Calls that went on past their deadline. The event loop itself keeps no hold on a task.
 _LEFT_BEHIND: set[asyncio.Task] = set()
 
@@ -222,6 +225,13 @@ def _forget(task: asyncio.Task) -> None:
     _LEFT_BEHIND.discard(task)
     if not task.cancelled():
         task.exception()  # looked at, so that asyncio does not report it
+
+
+def _leave(task: asyncio.Task, scope: anyio.CancelScope) -> None:
+    """Cancel a call, and keep hold of it until it has ended."""
+    _LEFT_BEHIND.add(task)
+    task.add_done_callback(_forget)
+    scope.cancel()
 
 
 async def _within(limit: float, call: Awaitable[HandlerResult]) -> HandlerResult:
@@ -241,16 +251,14 @@ async def _within(limit: float, call: Awaitable[HandlerResult]) -> HandlerResult
     task = asyncio.ensure_future(run())
     try:
         done, _ = await asyncio.wait({task}, timeout=limit)
-    except asyncio.CancelledError:  # the caller has gone: pass it on, and see the call end
-        scope.cancel()
+    except asyncio.CancelledError:  # the caller has gone
+        _leave(task, scope)
         with anyio.CancelScope(shield=True):
-            await asyncio.wait({task})
+            await asyncio.wait({task}, timeout=CANCEL_GRACE_SECONDS)
         raise
     if done:
         return task.result()
-    _LEFT_BEHIND.add(task)
-    task.add_done_callback(_forget)
-    scope.cancel()
+    _leave(task, scope)
     raise TimeoutError
 
 

@@ -101,7 +101,8 @@ async def _drive_timeout_middleware(tool_name: str) -> float:
     return fake.captured[0]
 
 
-async def _call_that_goes_on(*, deadline: float, seconds: float) -> tuple[float, object]:
+async def _call_that_goes_on(*, deadline: float, seconds: float,
+                             caller_leaves: bool = False) -> tuple[float, object]:
     """How long the middleware took over a call that takes no notice of being
     cancelled, and what it answered."""
     async def call_next(_ctx):
@@ -116,8 +117,14 @@ async def _call_that_goes_on(*, deadline: float, seconds: float) -> tuple[float,
     limit, TOOL_TIMEOUTS["matrix"] = TOOL_TIMEOUTS["matrix"], deadline
     started = time.monotonic()
     try:
-        outcome: object = await timeout_middleware(ctx, call_next)
-    except MCPError as exc:
+        if caller_leaves:
+            call = asyncio.ensure_future(timeout_middleware(ctx, call_next))
+            await asyncio.sleep(0.1)
+            call.cancel()
+            outcome: object = await call
+        else:
+            outcome = await timeout_middleware(ctx, call_next)
+    except (MCPError, asyncio.CancelledError) as exc:
         outcome = exc
     finally:
         TOOL_TIMEOUTS["matrix"] = limit
@@ -420,6 +427,13 @@ async def main() -> None:
     took, outcome = await _call_that_goes_on(deadline=0.3, seconds=3)
     check("the deadline answers while the call is still going on",
           getattr(outcome, "code", None) == TOOL_TIMEOUT_ERROR and took < 2, f"-> {took:.1f}s {outcome!r}")
+    grace, mcp_middleware.CANCEL_GRACE_SECONDS = mcp_middleware.CANCEL_GRACE_SECONDS, 0.3
+    try:
+        took, outcome = await _call_that_goes_on(deadline=30, seconds=3, caller_leaves=True)
+    finally:
+        mcp_middleware.CANCEL_GRACE_SECONDS = grace
+    check("a cancelled call gets a moment to end, and is not waited for without a limit",
+          isinstance(outcome, asyncio.CancelledError) and took < 2, f"-> {took:.1f}s {outcome!r}")
 
     applied = await _drive_timeout_middleware("not_a_registered_tool")
     check("a tool with no TOOL_TIMEOUTS entry gets the 900s default",
