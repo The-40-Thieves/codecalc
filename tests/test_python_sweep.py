@@ -219,6 +219,9 @@ FULL = {
     "node": "process.stdout.write('\\x01'.repeat(70000)); process.stderr.write('\\x01'.repeat(70000))",
 }
 LONG_ERROR = {"python3": "raise ValueError('x' * 3_000_000)", "node": "throw new Error('x'.repeat(3000000))"}
+#: What a program may throw: a stack that is no plain text, or cannot be read.
+ODD_STACKS = (("{stack: new String('boxed')}", "boxed"), ("{stack: 7}", "7"), ("null", "null"),
+              ("{get stack() { throw 1; }}", "cannot be shown"), ("{stack: {toString: null}}", "cannot be shown"))
 #: Lines without an end on the streams that nothing reads for a call.
 NO_NEWLINE = {
     "python3": "",
@@ -237,6 +240,13 @@ for lang in WORKER_LANGS:
               r.get("ok") is False and r.get("output_truncated") is True
               and len(r.get("stderr", "")) <= 64 * 1024 + 64,
               f"-> {len(r.get('stderr', ''))} {r.get('error')}")
+        for odd, says in ODD_STACKS if lang == "node" else ():
+            sessions.execute(s, "globalThis.kept = 41")
+            r = sessions.execute(s, f"throw {odd}")
+            after = sessions.execute(s, "console.log(kept + 1)")
+            check(f"node: an error with an odd stack is an error of the program: {odd}",
+                  r.get("verdict") == "RTE" and says in r.get("stderr", "") and after.get("stdout") == "42\n",
+                  f"-> {r} {after}")
         if NO_NEWLINE[lang] and os.name != "nt":
             tracemalloc.start()
             r = sessions.execute(s, NO_NEWLINE[lang], timeout=60)
