@@ -1,8 +1,8 @@
 {
   "$schema": "https://the40thieves.dev/schemas/hub.json",
-  "tagline": "A calculator, a code runner and a logic checker for AI agents: 52 MCP tools across 31 languages, sandboxed in Rust, no LLM in the loop.",
+  "tagline": "A calculator, a code runner and a logic checker for AI agents: 51 MCP tools across 31 languages, sandboxed in Rust, no LLM in the loop.",
   "claim": {
-    "text": "52 MCP tools across 31 language runtimes, enforced against the README by check_claims.py in CI.",
+    "text": "51 MCP tools across 31 language runtimes, enforced against the README by check_claims.py in CI.",
     "source": "https://github.com/The-40-Thieves/codecalc/blob/main/scripts/check_claims.py",
     "measured_on": "2026-12-18"
   },

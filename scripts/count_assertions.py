@@ -84,8 +84,8 @@ def main() -> int:
     for path in found:
         proc = subprocess.run(
             [sys.executable, str(path)],
-            cwd=REPO, capture_output=True, encoding="utf-8", timeout=TIMEOUT_S,
-            env={"PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(REPO), "PATH": __import__("os").environ.get("PATH", "")},
+            cwd=REPO, capture_output=True, text=True, timeout=TIMEOUT_S,
+            env={"PYTHONPATH": str(REPO), "PATH": __import__("os").environ.get("PATH", "")},
         )
         n = len(ASSERTION_RE.findall(proc.stdout))
         total += n

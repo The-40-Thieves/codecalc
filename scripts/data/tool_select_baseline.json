@@ -1,11 +1,11 @@
 {
   "full": {
-    "n": 245,
+    "n": 241,
     "skipped": 0,
-    "top1_hits": 157,
-    "top3_hits": 197,
-    "top1": 0.6408,
-    "top3": 0.8041,
+    "top1_hits": 156,
+    "top3_hits": 187,
+    "top1": 0.6473,
+    "top3": 0.7759,
     "per_tool": {
       "algebraic_equiv": {
         "n": 4,
@@ -15,7 +15,7 @@
       "analyze_complexity": {
         "n": 5,
         "top1": 0.6,
-        "top3": 0.8
+        "top3": 0.6
       },
       "benchmark": {
         "n": 4,
@@ -39,7 +39,7 @@
       },
       "calc_stats": {
         "n": 5,
-        "top1": 0.4,
+        "top1": 0.6,
         "top3": 0.8
       },
       "collision_probability": {
@@ -79,7 +79,7 @@
       },
       "evaluate_expression": {
         "n": 6,
-        "top1": 0.6667,
+        "top1": 0.5,
         "top3": 0.8333
       },
       "execute_code": {
@@ -139,23 +139,18 @@
       },
       "percentage": {
         "n": 4,
-        "top1": 0.5,
+        "top1": 0.75,
         "top3": 0.75
       },
       "percentiles": {
         "n": 4,
-        "top1": 0.5,
+        "top1": 0.75,
         "top3": 1.0
       },
       "physical_constants": {
         "n": 4,
         "top1": 0.75,
         "top3": 0.75
-      },
-      "plan_order": {
-        "n": 4,
-        "top1": 0.75,
-        "top3": 1.0
       },
       "radix_convert": {
         "n": 4,
@@ -185,7 +180,7 @@
       "session_artifacts": {
         "n": 4,
         "top1": 0.25,
-        "top3": 0.5
+        "top3": 0.25
       },
       "session_delete_file": {
         "n": 3,
@@ -195,12 +190,12 @@
       "session_files": {
         "n": 4,
         "top1": 0.25,
-        "top3": 0.75
+        "top3": 1.0
       },
       "session_list": {
         "n": 3,
         "top1": 0.0,
-        "top3": 0.3333
+        "top3": 0.0
       },
       "session_read_file": {
         "n": 4,
@@ -210,7 +205,7 @@
       "session_run": {
         "n": 3,
         "top1": 0.6667,
-        "top3": 1.0
+        "top3": 0.6667
       },
       "session_snapshot": {
         "n": 7,
@@ -235,7 +230,7 @@
       "symbolic": {
         "n": 22,
         "top1": 0.2273,
-        "top3": 0.5909
+        "top3": 0.5
       },
       "trace_execution": {
         "n": 7,
@@ -254,8 +249,8 @@
       },
       "verify_optimization": {
         "n": 4,
-        "top1": 1.0,
-        "top3": 1.0
+        "top1": 0.75,
+        "top3": 0.75
       },
       "verify_translation": {
         "n": 4,
@@ -264,7 +259,7 @@
       },
       "z3_check": {
         "n": 4,
-        "top1": 0.75,
+        "top1": 1.0,
         "top3": 1.0
       }
     },
@@ -278,7 +273,7 @@
         "top3_hit": true
       },
       "I have a formula and I just want its algebraic value worked out, not solved for a variable \u2014 sqrt(2)*sqrt(8)": {
-        "top1_hit": true,
+        "top1_hit": false,
         "top3_hit": true
       },
       "What is the closed-form symbolic answer to integrating this polynomial?": {
@@ -315,7 +310,7 @@
       },
       "I need both unknowns pinned down from two equations that share them": {
         "top1_hit": false,
-        "top3_hit": true
+        "top3_hit": false
       },
       "Given the 2x2 grid [[1,2],[3,4]], what's its determinant?": {
         "top1_hit": false,
@@ -418,7 +413,7 @@
         "top3_hit": true
       },
       "give me the ratio of these two rational numbers as a share, not a pass/fail check": {
-        "top1_hit": false,
+        "top1_hit": true,
         "top3_hit": true
       },
       "Out of a total of 250, what share does 37 represent?": {
@@ -446,7 +441,7 @@
         "top3_hit": true
       },
       "I have a list of numbers from repeated runs \u2014 summarize their central tendency and spread, and tell me if the noise is too high to trust them": {
-        "top1_hit": false,
+        "top1_hit": true,
         "top3_hit": true
       },
       "summarize the whole distribution's average and variability, not its ranked cutoffs": {
@@ -470,7 +465,7 @@
         "top3_hit": true
       },
       "Out of these hundred response times, what's the tail latency most requests stay under \u2014 say the top 5%?": {
-        "top1_hit": false,
+        "top1_hit": true,
         "top3_hit": true
       },
       "Summarize this batch of latency numbers for me": {
@@ -710,7 +705,7 @@
         "top3_hit": true
       },
       "I need a real constraint solver's verdict on Int/Real constraints, not an enumerated boolean truth table": {
-        "top1_hit": false,
+        "top1_hit": true,
         "top3_hit": true
       },
       "Feed this SMT2 constraint set to a real solver and tell me if a satisfying assignment exists": {
@@ -726,11 +721,11 @@
         "top3_hit": true
       },
       "I have ONE original and ONE new rewrite \u2014 did the rewrite actually preserve behavior, run and checked, not just eyeballed?": {
-        "top1_hit": true,
+        "top1_hit": false,
         "top3_hit": true
       },
       "I converted this one script from ruby to python \u2014 actually run both and check they match, don't just eyeball the diff": {
-        "top1_hit": false,
+        "top1_hit": true,
         "top3_hit": true
       },
       "Run my three language implementations of the same function against tricky edge inputs like empty, zero, and negative, and tell me where they disagree": {
@@ -750,8 +745,8 @@
         "top3_hit": true
       },
       "I sped up this function \u2014 prove the optimized version still produces the same output AND is measurably quicker": {
-        "top1_hit": true,
-        "top3_hit": true
+        "top1_hit": false,
+        "top3_hit": false
       },
       "Confirm my rewritten candidate agrees with the original on every test input and beats it by a real, timed margin": {
         "top1_hit": true,
@@ -887,7 +882,7 @@
       },
       "What persistent workspaces do I currently have open, and in which languages?": {
         "top1_hit": false,
-        "top3_hit": true
+        "top3_hit": false
       },
       "Show me every live stateful workspace right now and its status": {
         "top1_hit": false,
@@ -907,7 +902,7 @@
       },
       "I want EVERYTHING in there, including files I planted myself, not just what my program generated": {
         "top1_hit": false,
-        "top3_hit": false
+        "top3_hit": true
       },
       "Show me a directory listing of my saved workspace, page by page": {
         "top1_hit": true,
@@ -939,7 +934,7 @@
       },
       "What output files did my program generate in that workspace, ignoring the runner's own internal files?": {
         "top1_hit": false,
-        "top3_hit": true
+        "top3_hit": false
       },
       "Show me only what the code I RAN produced, not the input files I planted myself": {
         "top1_hit": false,
@@ -1007,7 +1002,7 @@
       },
       "This program is spread across SEVERAL files already saved in a workspace, not one self-contained snippet I'm pasting in": {
         "top1_hit": false,
-        "top3_hit": true
+        "top3_hit": false
       },
       "Kick off this long computation in the background and give me an id I can check on later, don't make me wait": {
         "top1_hit": true,
@@ -1075,7 +1070,7 @@
       },
       "I want a quick READ of the source to guess its growth class, not an empirical timing experiment": {
         "top1_hit": false,
-        "top3_hit": true
+        "top3_hit": false
       },
       "Without running anything, can you eyeball this loop nest and guess whether it's quadratic or worse?": {
         "top1_hit": false,
@@ -1147,7 +1142,7 @@
       },
       "What input makes this single equation cross zero?": {
         "top1_hit": false,
-        "top3_hit": true
+        "top3_hit": false
       },
       "I have two equations that both share the same two variables \u2014 solve for both at once.": {
         "top1_hit": true,
@@ -1232,32 +1227,16 @@
       "For every possible input, decide which if/elif arms of this python function are reachable, using a real solver": {
         "top1_hit": true,
         "top3_hit": true
-      },
-      "Put these migration steps in a sequence that respects what each one needs finished first": {
-        "top1_hit": true,
-        "top3_hit": true
-      },
-      "I have twelve tasks with prerequisites and only three workers; what is the smallest number of parallel rounds": {
-        "top1_hit": true,
-        "top3_hit": true
-      },
-      "Is there a circular dependency among these build targets, and which targets are in the loop": {
-        "top1_hit": false,
-        "top3_hit": true
-      },
-      "Which chain of tasks decides how long the whole project takes, and how much can the others slip": {
-        "top1_hit": true,
-        "top3_hit": true
       }
     }
   },
   "dev": {
-    "n": 192,
+    "n": 188,
     "skipped": 53,
-    "top1_hits": 134,
-    "top3_hits": 159,
-    "top1": 0.6979,
-    "top3": 0.8281,
+    "top1_hits": 133,
+    "top3_hits": 154,
+    "top1": 0.7074,
+    "top3": 0.8191,
     "per_tool": {
       "algebraic_equiv": {
         "n": 4,
@@ -1267,7 +1246,7 @@
       "analyze_complexity": {
         "n": 5,
         "top1": 0.6,
-        "top3": 0.8
+        "top3": 0.6
       },
       "benchmark": {
         "n": 4,
@@ -1287,12 +1266,12 @@
       "calc_exact": {
         "n": 3,
         "top1": 0.6667,
-        "top3": 0.6667
+        "top3": 1.0
       },
       "calc_stats": {
         "n": 5,
         "top1": 0.4,
-        "top3": 0.6
+        "top3": 0.8
       },
       "collision_probability": {
         "n": 4,
@@ -1386,23 +1365,18 @@
       },
       "percentage": {
         "n": 4,
-        "top1": 0.5,
+        "top1": 0.75,
         "top3": 0.75
       },
       "percentiles": {
         "n": 4,
-        "top1": 0.5,
+        "top1": 0.75,
         "top3": 0.75
       },
       "physical_constants": {
         "n": 4,
         "top1": 0.75,
         "top3": 0.75
-      },
-      "plan_order": {
-        "n": 4,
-        "top1": 0.75,
-        "top3": 1.0
       },
       "radix_convert": {
         "n": 4,
@@ -1417,7 +1391,7 @@
       "symbolic": {
         "n": 22,
         "top1": 0.2273,
-        "top3": 0.5455
+        "top3": 0.5
       },
       "trace_execution": {
         "n": 7,
@@ -1437,16 +1411,16 @@
       "verify_optimization": {
         "n": 4,
         "top1": 0.75,
-        "top3": 1.0
+        "top3": 0.75
       },
       "verify_translation": {
         "n": 4,
-        "top1": 1.0,
+        "top1": 0.75,
         "top3": 1.0
       },
       "z3_check": {
         "n": 4,
-        "top1": 0.75,
+        "top1": 1.0,
         "top3": 1.0
       }
     },
@@ -1565,7 +1539,7 @@
       },
       "Is 0.1 plus 0.2 really exactly equal to 0.3, with no floating point rounding?": {
         "top1_hit": false,
-        "top3_hit": false
+        "top3_hit": true
       },
       "I need an arbitrary-precision rational computation of 2 to the 64th power minus 1": {
         "top1_hit": true,
@@ -1600,7 +1574,7 @@
         "top3_hit": true
       },
       "give me the ratio of these two rational numbers as a share, not a pass/fail check": {
-        "top1_hit": false,
+        "top1_hit": true,
         "top3_hit": true
       },
       "Out of a total of 250, what share does 37 represent?": {
@@ -1629,7 +1603,7 @@
       },
       "I have a list of numbers from repeated runs \u2014 summarize their central tendency and spread, and tell me if the noise is too high to trust them": {
         "top1_hit": false,
-        "top3_hit": false
+        "top3_hit": true
       },
       "summarize the whole distribution's average and variability, not its ranked cutoffs": {
         "top1_hit": false,
@@ -1652,7 +1626,7 @@
         "top3_hit": false
       },
       "Out of these hundred response times, what's the tail latency most requests stay under \u2014 say the top 5%?": {
-        "top1_hit": false,
+        "top1_hit": true,
         "top3_hit": true
       },
       "Summarize this batch of latency numbers for me": {
@@ -1892,7 +1866,7 @@
         "top3_hit": true
       },
       "I need a real constraint solver's verdict on Int/Real constraints, not an enumerated boolean truth table": {
-        "top1_hit": false,
+        "top1_hit": true,
         "top3_hit": true
       },
       "Feed this SMT2 constraint set to a real solver and tell me if a satisfying assignment exists": {
@@ -1908,7 +1882,7 @@
         "top3_hit": true
       },
       "I have ONE original and ONE new rewrite \u2014 did the rewrite actually preserve behavior, run and checked, not just eyeballed?": {
-        "top1_hit": true,
+        "top1_hit": false,
         "top3_hit": true
       },
       "I converted this one script from ruby to python \u2014 actually run both and check they match, don't just eyeball the diff": {
@@ -1933,7 +1907,7 @@
       },
       "I sped up this function \u2014 prove the optimized version still produces the same output AND is measurably quicker": {
         "top1_hit": false,
-        "top3_hit": true
+        "top3_hit": false
       },
       "Confirm my rewritten candidate agrees with the original on every test input and beats it by a real, timed margin": {
         "top1_hit": true,
@@ -2045,7 +2019,7 @@
       },
       "I want a quick READ of the source to guess its growth class, not an empirical timing experiment": {
         "top1_hit": false,
-        "top3_hit": true
+        "top3_hit": false
       },
       "Without running anything, can you eyeball this loop nest and guess whether it's quadratic or worse?": {
         "top1_hit": false,
@@ -2117,7 +2091,7 @@
       },
       "What input makes this single equation cross zero?": {
         "top1_hit": false,
-        "top3_hit": true
+        "top3_hit": false
       },
       "I have two equations that both share the same two variables \u2014 solve for both at once.": {
         "top1_hit": true,
@@ -2202,36 +2176,20 @@
       "For every possible input, decide which if/elif arms of this python function are reachable, using a real solver": {
         "top1_hit": true,
         "top3_hit": true
-      },
-      "Put these migration steps in a sequence that respects what each one needs finished first": {
-        "top1_hit": true,
-        "top3_hit": true
-      },
-      "I have twelve tasks with prerequisites and only three workers; what is the smallest number of parallel rounds": {
-        "top1_hit": true,
-        "top3_hit": true
-      },
-      "Is there a circular dependency among these build targets, and which targets are in the loop": {
-        "top1_hit": false,
-        "top3_hit": true
-      },
-      "Which chain of tasks decides how long the whole project takes, and how much can the others slip": {
-        "top1_hit": true,
-        "top3_hit": true
       }
     }
   },
   "core": {
     "n": 120,
-    "skipped": 125,
-    "top1_hits": 83,
+    "skipped": 121,
+    "top1_hits": 82,
     "top3_hits": 104,
-    "top1": 0.6917,
+    "top1": 0.6833,
     "top3": 0.8667,
     "per_tool": {
       "bits": {
         "n": 24,
-        "top1": 0.9167,
+        "top1": 0.875,
         "top3": 1.0
       },
       "calc_exact": {
@@ -2692,7 +2650,7 @@
         "top3_hit": true
       },
       "I need the RESULT of combining two integers with a boolean operator, not properties of a single one": {
-        "top1_hit": true,
+        "top1_hit": false,
         "top3_hit": true
       },
       "Rotate this 32-wide value left by 4 positions and show me the hex result": {
@@ -2813,8 +2771,8 @@
       }
     }
   },
-  "codecalc_version": "0.13.0",
-  "generated_at": "2026-12-29T21:41:14.861063+00:00",
-  "prompt_count": 245,
-  "prompt_set_sha256": "c95553b1cb1cb249ff1fded124448986971e930241b4bfcaf3a4c8ab583f33a4"
+  "codecalc_version": "0.12.0",
+  "generated_at": "2026-09-21T08:27:42.446192+00:00",
+  "prompt_count": 241,
+  "prompt_set_sha256": "bddf4f17c76904411c7426cc82f45ca239b8da32514566e34a69b167a52308ee"
 }
