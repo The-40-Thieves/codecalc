@@ -95,7 +95,12 @@ given.touch(0o600)
 sources = {path.relative_to(REPO_ROOT / "codecalc").as_posix(): path.read_text(encoding="utf-8")
            for path in (REPO_ROOT / "codecalc").rglob("*.py")}
 users = sorted(name for name, text in sources.items() if "owner_key" in text or "OwnerDatabase(" in text)
-check("nothing in codecalc asks for the full key by itself, no tool above all", users == ["project/keys.py"], users)
+# owner.py is the command line of a person, and only server.main leads there.
+check("nothing in codecalc asks for the full key by itself, no tool above all", users == ["project/keys.py", "project/owner.py"], users)
+leads = [line.strip() for name, text in sources.items() if name != "project/owner.py" for line in text.splitlines()
+         if "project.owner" in line or ("import" in line and "owner" in line)]
+check("... and only the command line leads to the commands that do", leads == ["from .project import owner"]
+      and "owner.main" in sources["server.py"].rpartition("\ndef main()")[2], leads)
 asked = []
 
 

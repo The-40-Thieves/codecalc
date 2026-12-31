@@ -314,6 +314,10 @@ network-blocking shim. Each has a security-relevant design decision:
    duplicated capability to gain an unqualified property was the better trade:
    codecalc now makes NO network calls, asserted structurally by
    tests/test_offline.py rather than promised in prose.
+   **CORRECTION 2026-12-28.** "NO network calls" is no longer the rule. It is now:
+   works fully offline, connects only when asked, never sends anything that was
+   not turned on (`docs/design/2026-12-28-network-rule.md`). The LLM client and
+   context7_docs stay removed.
 
 10. **compare_edge_cases**: offline-capable; snippets are provided per language
     and run through the standard sandbox. No LLM in the loop.
@@ -419,8 +423,10 @@ network-blocking shim. Each has a security-relevant design decision:
 ## Residual risks (accepted, documented)
 
 0. **Core outbound boundary.** The package contains no LLM client,
-   documentation fetch, or telemetry. Top-level core modules import no HTTP or
-   socket client, which `tests/test_offline.py` asserts per module. The opt-in
+   documentation fetch, or telemetry. Only the files named in
+   `tests/test_offline.py` may import an HTTP client or a database driver; every
+   other module is checked. A database is contacted only for a shared project
+   that a person uses. The opt-in
    Piston and strict execution providers reach only their operator-configured
    endpoints. Strict credentials remain transport headers, and the strict
    adapter verifies a complete Linux enforcement handshake before submitting

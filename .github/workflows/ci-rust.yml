@@ -209,7 +209,7 @@ jobs:
           key: ${{ matrix.target }}
       - name: cargo zigbuild
         working-directory: executor
-        run: cargo zigbuild --release --target ${{ matrix.target }}
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }}
       # "It compiled" is not the claim. The claim is a STATIC binary — a dynamically linked one would
       # still build here and then fail on the old-glibc machines this artifact exists for.
       - name: assert the artifact is actually static

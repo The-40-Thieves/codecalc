@@ -8,21 +8,23 @@
 
 [Project page](https://the40thieves.dev/codecalc/) · [Demo](https://the40thieves.dev/codecalc/#demo) · [Docs](https://docs.the40thieves.dev/codecalc) · [Install](https://the40thieves.dev/codecalc/#install) · [Releases](https://github.com/The-40-Thieves/codecalc/releases) · [Issues](https://github.com/The-40-Thieves/codecalc/issues)
 
-**codecalc is an offline, self-hosted MCP server that gives an AI agent a
+**codecalc is a self-hosted MCP server that gives an AI agent a
 calculator, a code runner, and a logic checker — so it gets a *correct* answer
 instead of a guessed one.** It runs code in **31 languages**, does exact
 symbolic math, solves SMT/logic problems, and measures complexity, all exposed
-as **52 MCP tools**.
+as **52 MCP tools**. It works fully offline, connects only when you ask it to,
+and never sends anything you didn't turn on.
 
 **Fastest path:** `uvx 'codecalc[full]' setup --write` registers codecalc with your MCP client automatically. New to MCP, or want more detail first? See [QUICKSTART.md](QUICKSTART.md), or the Install section below.
 
 Three things nobody else offers together cleanly:
 
-- **Offline-core** — ships no model, no API key, no gateway, no telemetry.
-  The core opens no sockets; network access is opt-in and only where a
-  specific tool's job needs it (the Piston provider, `install_package`, the
-  runtime-update tools, executed code unless `no_net`, and the grammar
-  prefetch command — full breakdown in the network-boundary table below).
+- **Offline unless you say otherwise** — ships no model, no API key, no
+  gateway, no telemetry. Every basic tool works with no network. codecalc
+  connects only for something you turned on or called: a shared project, the
+  Piston or strict provider, `install_package`, the runtime-update tools,
+  executed code unless `no_net`, and the grammar prefetch command (full
+  breakdown in the network-boundary table below).
 - **Sandboxed & opt-in strict execution** — default local execution applies
   resource limits and a scrubbed environment only (no filesystem, network,
   or syscall boundary, disclosed via `strict_profile_not_requested` in
@@ -38,8 +40,7 @@ Three things nobody else offers together cleanly:
 
 Use it when you want a free, local, private, hardened code-runner and
 verifier that an MCP agent can call directly — no vendor account, no cloud
-spend, nothing leaving the machine except where a tool's job explicitly
-requires it.
+spend, and nothing leaving the machine that you didn't turn on.
 
 Reach for something else when you want managed cloud scale instead of
 self-hosting (a hosted sandbox like E2B or Modal), or when you're not
@@ -152,7 +153,8 @@ SMT solver to do it. So it is an extra:
 | `codecalc` | ~32 MB | execute_code, sessions, packages, complexity-free tools |
 | `codecalc[symbolic]` | +83 MB | evaluate_expression, solve, limits, truth tables, z3, units |
 | `codecalc[parsing]` | +5 MB installed, **+89 MB fetched by the grammar prefetch** | analyze_complexity via tree-sitter |
-| `codecalc[full]` | ~120 MB | everything |
+| `codecalc[projects]` | +4 MB | shared projects over Postgres; opt-in, not part of `[full]` |
+| `codecalc[full]` | ~120 MB | everything else |
 
 Nothing fails silently: a tool whose extra is missing returns
 `{"ok": false, "error": "sympy is not installed. It ships in the 'symbolic'
@@ -331,19 +333,24 @@ command with no args:
 
 ## Network boundary
 
-**CodeCalc's core opens no sockets.** No model gateway or telemetry is built
-in. `tests/test_offline.py` asserts this for the top-level core modules. The
-opt-in Piston provider is the deliberate exception: its wire client lives under
-`codecalc/provider_adapters/` and is registered only when
-`CODECALC_PISTON_URL` is configured.
+**codecalc works fully offline, connects only when you ask it to, and never
+sends anything you didn't turn on.** No model gateway or telemetry is built in.
+`tests/test_offline.py` names the few files that may import an HTTP client or a
+database driver and fails if any other module does.
+`tests/test_default_no_sockets.py` runs the basic tools of an unconfigured
+install and fails if codecalc opens a socket. The reasoning is in
+[the decision note](docs/design/2026-12-28-network-rule.md).
 
 That is a claim about the **package**, not about every tool call, and the
 difference is worth stating rather than leaving a reader to discover:
 
 | layer | reaches the network? |
 |---|---|
-| CodeCalc core | **No HTTP client, model gateway, or telemetry.** No tool call downloads a grammar (see below) |
+| CodeCalc core | **No, unless you turn something on.** No HTTP client, model gateway, or telemetry in the core. No tool call downloads a grammar (see below) |
+| shared projects (`codecalc[projects]`) | **Only for a project that you use.** Then codecalc reads and writes that project's Postgres database, and nothing else |
 | configured Piston provider | **Yes, explicitly.** Calls only the operator-supplied `CODECALC_PISTON_URL`; credentials stay in its authorization header and are redacted from results |
+| configured strict provider | **Yes, explicitly.** Calls only the operator-supplied `CODECALC_STRICT_URL` |
+| `serve-http --oauth-issuer` | **Yes, explicitly.** `serve-http` fetches the signing keys of the issuer you name; no other command does |
 | `install_package` | **Yes, by design.** It runs uv / npm / gem / cargo, which fetch from their registries. Installer hooks also run *outside* the sandbox — see [SECURITY.md](SECURITY.md) |
 | `runtimes_status`, `update_runtimes` | **Yes.** They shell out to mise / rustup / swiftly / npm, which check remote versions |
 | code you execute | **Yes, by default — rlimits are not isolation.** Default local execution applies resource ceilings and a scrubbed env only: **no filesystem egress restriction** (payloads can read files outside the temp workdir), `RLIMIT_NPROC` is **uid-wide / shared-pool**, and `no_net` is **opt-in** (in-kernel seccomp-bpf only on supporting Linux kernels; bypassable symbol shim elsewhere; unavailable on Windows — non-strict runs disclose `strict_profile_not_requested` in `unenforced`). Set `CODECALC_REQUIRE_NATIVE=1` to fail startup when the native executor is absent, and configure `CODECALC_STRICT_URL` (gVisor) or `CODECALC_WIN_APPCONTAINER=1` (Windows) for containment |
@@ -351,8 +358,8 @@ difference is worth stating rather than leaving a reader to discover:
 
 These distinctions are stated precisely on purpose: a guarantee described more
 broadly than it is enforced is exactly the failure mode this project works to
-avoid, so "offline-core" is scoped to what the structural test can actually
-support rather than claimed as a blanket "no network calls".
+avoid, so the rule says what turns the network on instead of claiming a
+blanket "no network calls".
 
 **PEP 723 blocks require explicit opt-in (`allow_implicit_dependencies=True` or
 explicit `dependencies=[...]`).** `execute_code`, `execute_code_stream`,
@@ -1090,7 +1097,7 @@ PYTHONPATH=. .venv/bin/python tests/test_mcp_all.py         # every tool over MC
 PYTHONPATH=. .venv/bin/python tests/test_executor_sweep.py  # sandbox regressions
 ```
 
-100 test files and 22 CI-invoked scripts, **13836 assertions**. "CI-invoked"
+102 test files and 22 CI-invoked scripts, **13836 assertions**. "CI-invoked"
 means referenced by path (`scripts/<name>.py`) from a job in
 `.github/workflows/*.yml` — `scripts/check_claims.py` derives the count that
 way and gates it, so a script wired into a workflow without this sentence

@@ -616,6 +616,8 @@ MERGED = {
         "e39e186d97105d5f4f1366cfd7c416b43ca390780af9455ad5ec30716e7542c4",
     "0004_shown_inputs":
         "ece9c68b810a4a6ac9cb573b145a2ce40fdcc03bd0756396015445ab07cf9868",
+    "0005_reopenings":
+        "a23fa43e6ed762b94f35195fb817290323e85c3b2b2e08747d185944300f3097",
 }
 check("no merged migration was edited: write another one instead", {
     ident: hashlib.sha256(sql.encode()).hexdigest() for ident, sql in real().items() if ident in MERGED} == MERGED)

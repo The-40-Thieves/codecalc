@@ -779,7 +779,7 @@ def owner_goes_first(p: Project) -> None:
     # ways to write goes past a guest without being asked to.
     owner = keys.OwnerDatabase(p.address)
     check("the full key gives no way in that a guest could block", {name for name in dir(owner) if name[0] != "_"}
-          == {"address", "migrate", "run", "remove_guests"} and "transaction" not in dir(owner), dir(owner))
+          == {"address", "disconnect", "migrate", "run", "remove_guests"} and "transaction" not in dir(owner), dir(owner))
     with p.owner.transaction() as tx:
         place = tx.row("select name, file_path, git_commit from codecalc.units where id = %s", p.unit)
 

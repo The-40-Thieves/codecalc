@@ -125,17 +125,19 @@ def adopt_rules(tx: Tx, project_id: UUID) -> bool:
 
 
 def join(tx: Tx, project_id: UUID, *, name: str, kind: Literal["machine", "agent"],
-         languages: dict[str, str], access: Literal["owner", "guest"] = "owner") -> UUID:
+         languages: dict[str, str], access: Literal["owner", "guest"] = "owner", quietly: bool = False) -> UUID:
     """Add a member, or refresh the one with this name. System and codecalc
-    version are filled in here."""
+    version are filled in here. `quietly` leaves last_seen_at of one that is
+    there as it was: every member can read it."""
     uname = platform.uname()
     return tx.value(
-        "insert into codecalc.members (project_id, name, kind, access, system, codecalc_version, languages) "
+        "insert into codecalc.members as m (project_id, name, kind, access, system, codecalc_version, languages) "
         "values (%s, %s, %s, %s, %s, %s, %s::jsonb) on conflict on constraint members_name_unique do update set "
         "kind = excluded.kind, access = excluded.access, db_role = excluded.db_role, system = excluded.system, "
-        "codecalc_version = excluded.codecalc_version, languages = excluded.languages, last_seen_at = now() "
+        "codecalc_version = excluded.codecalc_version, languages = excluded.languages, "
+        "last_seen_at = case when %s then m.last_seen_at else now() end "
         "returning id", project_id, name, kind, access, f"{uname.system} {uname.machine}", __version__,
-        to_json(languages))
+        to_json(languages), quietly)
 
 
 def seen(tx: Tx, member_id: UUID) -> None:
