@@ -201,7 +201,7 @@ def check(repo: Path, document: str) -> list[str]:
     """Everything in which the notices file and the repository disagree."""
     problems = []
     compiled = rows(section(document, "Compiled in"))
-    listed = {(r[0], r[1]) for r in compiled if r[4].startswith("crates.io")}
+    listed = {(r[0], r[1]) for r in compiled if r[4] == "crates.io"}
     idle = {(r[0], r[1]) for r in rows(section(document, "In a lockfile, but in no download"))}
     wanted = {key for crate in CRATES for key in locked(repo, crate)}
     if len(wanted) < 10 or len(listed) < 5:
@@ -313,7 +313,7 @@ def in_tree_copyrights(page: str) -> list[str]:
     """Rust's own statement of who holds what in the standard library's tree."""
     part = page[page.index('id="in-tree-files"'):page.index('id="out-of-tree-dependencies"')]
     found: dict[str, None] = {}
-    for line in re.findall(r"<b>Copyright:</b>\s*(.*?)</p>", part, re.S):
+    for line in re.findall(r"<b>Copyright:</b>(.*?)</p>", part, re.S):
         found["Copyright " + html.unescape(line.strip())] = None
     return list(found)
 
