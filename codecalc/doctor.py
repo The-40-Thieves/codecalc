@@ -104,6 +104,7 @@ just left in the JSON row for a caller to notice on their own.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import shutil
 import stat
@@ -577,7 +578,7 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
         if contained_batch and not (listed or {}).get(name, True):
             status, path_detail = "unhealthy", (
                 f"{_NOT_A_FILE}: in the AppContainer {_shown(Path(path))} cannot read the "
-                "folders beside its own. Install it under Program Files, where Windows "
+                "compiler in the `lib` folder beside its own. Install it under Program Files, where Windows "
                 "lets app containers read")
         version, probe_error, probe_hard_failure, probe_timed_out, probe_ms = (
             _probe_version(cmd, path, deadline=deadline) if deep and status == "installed"
@@ -1039,25 +1040,31 @@ def _run_check(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
             cleanup.callback(_remove_folder, folder)
             out = cleanup.enter_context(tempfile.TemporaryFile())
             err = cleanup.enter_context(tempfile.TemporaryFile())
+            # Refuses a folder on the network for a batch file.
+            how = executor.startable(argv, folder, executor._env())
         except OSError as exc:
             raise _NotChecked(str(exc)) from exc
         windows = os.name == "nt"
         # Suspended, so that it is in the job before it can start anything.
         group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED}
                  if windows else {"start_new_session": True})
-        how = executor.startable(argv, folder, executor._env())
         job = guarded._create_windows_job(0)
         child = None
         try:
             if windows and not job:
                 raise _NotChecked("Windows gave no job object to end it with")
-            child = subprocess.Popen(**how, **group, stdin=subprocess.DEVNULL,
-                                     stdout=out, stderr=err)
+            try:
+                child = subprocess.Popen(**how, **group, stdin=subprocess.DEVNULL,
+                                         stdout=out, stderr=err)
+            except OSError as exc:
+                if exc.errno in _HOST_IS_FULL:
+                    raise _NotChecked(str(exc)) from exc
+                raise
             if windows:
-                import ctypes
                 if not guarded._assign_windows_job(job, child):
                     raise _NotChecked("Windows did not put it in a job object")
-                ctypes.windll.ntdll.NtResumeProcess(ctypes.c_void_p(int(child._handle)))
+                if not _resume(child):
+                    raise _NotChecked("Windows did not let it start")
             child.wait(timeout)
         finally:
             guarded._terminate_windows_job(job)
@@ -1073,6 +1080,14 @@ def _run_check(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
 
 #: The flag of CreateProcess, which `subprocess` does not name.
 _CREATE_SUSPENDED = 0x4
+
+#: Why no program at all can be started just now.
+_HOST_IS_FULL = {errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE}
+
+
+def _resume(child: subprocess.Popen) -> bool:
+    import ctypes
+    return ctypes.windll.ntdll.NtResumeProcess(ctypes.c_void_p(int(child._handle))) >= 0
 
 
 def _probe_version(command: str, path: str | None, deadline: float | None = None) -> (
