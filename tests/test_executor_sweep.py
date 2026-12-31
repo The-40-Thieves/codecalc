@@ -25,6 +25,7 @@ languages than the registry defines is a failure, not a quiet skip.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import pathlib
@@ -1827,6 +1828,173 @@ else:
                                capture_output=True, text=True, check=False).stdout.strip()
         return bool(state) and not state.startswith("Z")
 
+    from codecalc import sessions
+
+    # A process number belongs to somebody else once its process has been
+    # collected, so every signal has to come before that. A dead process that is
+    # not collected still answers signal 0.
+    _signals: list[tuple[str, bool]] = []
+    _real_signal = {"killpg": os.killpg, "kill": os.kill}
+
+    def _watched_signal(name: str):
+        def _send(pid: int, sig: int) -> None:
+            try:
+                _real_signal["kill"](pid, 0)
+                _signals.append((f"{name} {int(sig)}", True))
+            except ProcessLookupError:
+                _signals.append((f"{name} {int(sig)}", False))
+            _real_signal[name](pid, sig)
+        return _send
+
+    _left = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-order-")) / "pid"
+    _orders = [
+        ("a program that ends", "exit 3", 10, 3),
+        ("a program that leaves a child", f"sleep 30 & echo $! > '{_left}'; exit 0", 10, 0),
+        ("a timeout", "sleep 30", 1, -1),
+        ("a timeout that ignores SIGTERM", "trap '' TERM; sleep 30; sleep 30", 1, -1),
+    ]
+    os.killpg, os.kill = _watched_signal("killpg"), _watched_signal("kill")
+    try:
+        for _what, _script, _limit, _code in _orders:
+            _signals.clear()
+            _step = executor._run_step(["/bin/sh", "-c", _script], tempfile.gettempdir(), _limit, "")
+            check(f"python fallback: {_what} — signalled only before it is collected",
+                  bool(_signals) and all(held for _, held in _signals) and _step[0] == _code,
+                  f"-> exit={_step[0]} {_signals}")
+
+        # A session's worker that ended by itself and left a child.
+        _signals.clear()
+        _worker = object.__new__(sessions.Worker)
+        _worker._close_lock, _worker._closed, _worker._proto = threading.Lock(), False, None
+        _worker.proc = executor._popen_group(
+            ["/bin/sh", "-c", "trap '' TERM; sleep 30 >/dev/null 2>&1 & echo $!; exit 0"])
+        _worker_child = int(_worker.proc.stdout.readline())
+        _until = time.monotonic() + 10
+        while _worker.alive() and time.monotonic() < _until:
+            time.sleep(0.01)
+        _ended = not _worker.alive()
+        _worker.close()
+        check("a session worker that ended by itself is signalled only before it is collected",
+              _ended and bool(_signals) and all(held for _, held in _signals)
+              and _worker.proc.returncode == 0, f"-> ended={_ended} {_signals}")
+
+        _signals.clear()
+        _gone = executor._popen_group(["/bin/sh", "-c", "exit 0"])
+        _gone.communicate()
+        executor._kill_group(_gone)
+        executor._reap_group(_gone)
+        check("a process that was already collected is not signalled", not _signals,
+              f"-> {_signals}")
+    finally:
+        os.killpg, os.kill = _real_signal["killpg"], _real_signal["kill"]
+    _leaked = [int(_left.read_text()), _worker_child]
+    for _ in range(200):
+        _leaked = [p for p in _leaked if _is_running(p)]
+        if not _leaked:
+            break
+        time.sleep(0.01)
+    check("the children that both left behind are gone", not _leaked, f"-> {_leaked}")
+    shutil.rmtree(_left.parent, ignore_errors=True)
+
+    # The same where the system or the host program collects children by itself,
+    # and with a Python that cannot watch a process without collecting it. Each
+    # in a process of its own, as it changes how that process treats its children.
+    _leftovers = """
+import os, select, signal, subprocess, sys, tempfile, threading, time
+from codecalc import executor, sessions
+mode = sys.argv[1]
+if mode == "ignored":
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+elif mode == "handler":
+    def collect(*_):
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            pass
+    signal.signal(signal.SIGCHLD, collect)
+elif mode == "no watch":
+    for module, name in ((os, "waitid"), (select, "kqueue")):
+        if hasattr(module, name):
+            delattr(module, name)
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    if os.path.exists("/proc/self/stat"):
+        try:
+            with open(f"/proc/{pid}/stat") as stat:
+                return stat.read().rpartition(")")[2].split()[0] != "Z"
+        except OSError:
+            return False
+    return True
+
+def gone(pid):
+    until = time.monotonic() + 5
+    while running(pid) and time.monotonic() < until:
+        time.sleep(0.02)
+    if running(pid):
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:  # it ended since the last look
+            return True
+        return False
+    return True
+
+child = "(trap '' TERM; exec sleep 60) & echo $!; "
+def step(script, limit):
+    began = time.monotonic()
+    with tempfile.NamedTemporaryFile("r") as pid:
+        got = executor._run_step(["/bin/sh", "-c", script.replace("echo $!", f"echo $! > {pid.name}")],
+                                 tempfile.gettempdir(), limit, "")
+        said = pid.read().strip()
+    took = time.monotonic() - began
+    return got[0], got[3], took, not said or gone(int(said))
+
+code, late, took, _ = step("exit 3", 10)
+print("ends", late is False and took < 5 and (mode != "no watch" or code == 3), code, late)
+_, late, took, clean = step(child + "exit 0", 10)
+print("leaves a child", clean and late is False and took < 5, clean, late, round(took, 1))
+_, late, took, clean = step(child + "sleep 60", 1)
+print("timeout", clean and late is True and took < 9, clean, late, round(took, 1))
+worker = object.__new__(sessions.Worker)
+worker._close_lock, worker._closed, worker._proto = threading.Lock(), False, None
+worker.proc = executor._popen_group(["/bin/sh", "-c", child + "exit 0"])
+pid = int(worker.proc.stdout.readline())
+until = time.monotonic() + 10
+while worker.alive() and time.monotonic() < until:
+    time.sleep(0.01)
+ended = not worker.alive()
+print("session seen ended", ended and worker.proc.returncode is not None and gone(pid),
+      ended, worker.proc.returncode)
+worker.close()
+"""
+    for _mode in ("default", "ignored", "handler", "no watch"):
+        _out = subprocess.run([sys.executable, "-c", _leftovers, _mode], capture_output=True,
+                              text=True, timeout=120, check=False,
+                              env={**os.environ, "PYTHONPATH": str(REPO_ROOT)})
+        _lines = _out.stdout.splitlines()
+        for _case in ("ends", "leaves a child", "timeout", "session seen ended"):
+            _line = next((ln for ln in _lines if ln.startswith(_case + " ")), "")
+            check(f"children: {_mode} — {_case}: right answer, nothing left running",
+                  _line.startswith(_case + " True"), f"-> {_line!r} {_out.stderr[-300:]}")
+
+    # A program that starts the server may have SIGCHLD ignored, and that is
+    # inherited. The server puts it back; importing the package does not.
+    for _what, _run, _want in (
+            ("the server", "sys.argv = ['codecalc', '--version']\ntry: server.main()\nexcept SystemExit: pass", "SIG_DFL"),
+            ("an import", "pass", "SIG_IGN")):
+        _out = subprocess.run(
+            [sys.executable, "-c", ("import signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+             f"from codecalc import server\n{_run}\n"
+             "print(signal.getsignal(signal.SIGCHLD).name)")],
+            capture_output=True, text=True, timeout=120, check=False,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT)})
+        check(f"SIGCHLD ignored by the launcher: after {_what} it is {_want}",
+              _out.stdout.split()[-1:] == [_want], f"-> {_out.stdout!r} {_out.stderr[-300:]}")
+
     # A host out of threads refuses `Thread.start` AFTER the program is running.
     # Nothing would then hold the clock, so the program and its children have to
     # go before the error does. Every one of the four threads can be the refused one.
@@ -1864,7 +2032,8 @@ else:
               _raised == "can't start new thread" and not _alive,
               f"-> raised={_raised!r} still alive={_alive}")
         for _p in _alive:
-            os.kill(_p, 9)
+            with contextlib.suppress(ProcessLookupError):  # it ended since the last look
+                os.kill(_p, 9)
         shutil.rmtree(_pids.parent, ignore_errors=True)
 
     _watched = True

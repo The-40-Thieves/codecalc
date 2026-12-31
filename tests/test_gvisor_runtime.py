@@ -11,6 +11,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from codecalc import strict_runtime
 from codecalc.strict_runtime import (
     _GVISOR_HOST_OVERHEAD,
     DockerGVisorRuntime,
@@ -583,9 +584,11 @@ def test_recover_orphans_reports_what_it_could_not_remove() -> None:
     def runner(argv, **_kwargs):
         command, target = argv[1], argv[-1]
         if command == "ps":
-            return completed(argv, "cid_stuck cid_hangs cid_unread cid_gone cid_fine\n")
+            return completed(argv, "cid_stuck cid_hangs cid_unread cid_oserror cid_gone cid_fine\n")
         if (command, target) in (("rm", "cid_hangs"), ("inspect", "cid_unread")):
             raise subprocess.TimeoutExpired(argv, 10)
+        if (command, target) == ("rm", "cid_oserror"):
+            raise OSError(24, "Too many open files")
         if command == "inspect":
             return completed(argv, json.dumps({
                 "io.codecalc.owner": "codecalc-strict",
@@ -606,8 +609,8 @@ def test_recover_orphans_reports_what_it_could_not_remove() -> None:
     check("only a removed orphan is reported as recovered",
           recovered == ["run-of-cid_fine"])
     check("each one that may still be there is named, one line each",
-          len(lines) == 3 and all(cid in line for cid, line in zip(
-              ("cid_stuck", "cid_hangs", "cid_unread"), lines, strict=True)))
+          len(lines) == 4 and all(cid in line for cid, line in zip(
+              ("cid_stuck", "cid_hangs", "cid_unread", "cid_oserror"), lines, strict=True)))
     check("with Docker's reason", "device busy" in said.getvalue())
 
 
@@ -635,16 +638,44 @@ def test_recover_orphans_reports_a_docker_that_does_not_answer() -> None:
 
 
 def test_recover_orphans_fails_closed_when_it_cannot_enumerate() -> None:
-    def runner(argv, **_kwargs):
-        if argv[1] == "ps":
-            return completed(argv, "", returncode=1)
-        raise AssertionError(f"unexpected call: {argv}")
+    for label, said, words in (
+            ("with a reason", "Cannot connect to\nthe Docker daemon", "Cannot connect to the Docker daemon"),
+            ("with none", "", "Docker gave no reason"),
+            ("with a very long one", "x" * 5000, "x" * 300)):
+        def runner(argv, said=said, **_kwargs):
+            if argv[1] == "ps":
+                return subprocess.CompletedProcess(argv, 1, "", said)
+            raise AssertionError(f"unexpected call: {argv}")
 
-    runtime = DockerGVisorRuntime(GVisorConfig(image=IMAGE), runner=runner)
-    expect_raises(
-        "enumeration failure", StrictRuntimeUnavailable, "enumerate",
-        runtime.recover_orphans,
-    )
+        runtime = DockerGVisorRuntime(GVisorConfig(image=IMAGE), runner=runner)
+        for part in ("enumerate", words):
+            expect_raises(f"enumeration failure {label}", StrictRuntimeUnavailable, part,
+                          runtime.recover_orphans)
+        try:
+            runtime.recover_orphans()
+        except StrictRuntimeUnavailable as exc:
+            check(f"enumeration failure {label}: a short message", len(str(exc)) < 500)
+
+
+def test_recover_orphans_asks_docker_nothing_more_once_it_is_to_stop() -> None:
+    for last in ("ps", "inspect", "rm"):
+        asked: list[str] = []
+
+        def runner(argv, asked=asked, last=last, **_kwargs):
+            asked.append(argv[1])
+            if argv[1] == "ps":
+                return completed(argv, "one\ntwo")
+            if argv[1] == "inspect":
+                return completed(argv, json.dumps({strict_runtime.OWNER_LABEL: strict_runtime.OWNER_VALUE}))
+            return subprocess.CompletedProcess(argv, 1, "", "driver failed")
+
+        runtime = DockerGVisorRuntime(GVisorConfig(image=IMAGE), runner=runner)
+        with contextlib.redirect_stderr(io.StringIO()):
+            expect_raises(
+                f"a stop during `docker {last}`", StrictRuntimeUnavailable, "stopping",
+                lambda: runtime.recover_orphans(stopping=lambda: asked[-1:] == [last]))  # noqa: B023
+        check(f"a stop during `docker {last}`: nothing is asked after it",
+              asked == ["ps", "inspect", "rm"][:["ps", "inspect", "rm"].index(last) + 1])
 
 
 # ── REAL runsc end-to-end (Cave-only, SKIPS without it) ─────────────────────
@@ -753,6 +784,7 @@ if __name__ == "__main__":
     test_recover_orphans_reports_what_it_could_not_remove()
     test_recover_orphans_reports_a_docker_that_does_not_answer()
     test_recover_orphans_fails_closed_when_it_cannot_enumerate()
+    test_recover_orphans_asks_docker_nothing_more_once_it_is_to_stop()
     test_execute_delivers_program_stdin_to_a_real_gvisor_guest()
     test_execute_with_no_stdin_still_sees_eof_live()
     for failure in FAILS:

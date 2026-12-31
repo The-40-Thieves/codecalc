@@ -38,6 +38,18 @@ from .run_supervisor import RunStateUnavailable, RunSupervisor
 RECEIPT_VERSION = providers.RECEIPT_VERSION
 
 
+#: What a managed run may take in all: 900 s is a tool call's limit by default,
+#: less 40 for the clean-up afterwards and 20 to spare.
+_MANAGED_CALL_S = 840
+
+
+def _queue_timeout(run_limit: int) -> int:
+    """How long a run may wait for a free worker of the supervisor. Its own
+    time, `run_limit`, counts from when it has one. No tool asks for so much
+    that nothing would be left; a caller of the library gets 10 s then."""
+    return max(10, _MANAGED_CALL_S - run_limit)
+
+
 def resolve_and_audit_dependencies(
     audit: audit_module.AuditLog,
     language: str,
@@ -283,9 +295,11 @@ class ExecutionService:
                                                    capability_decision=decision,
                                                    receipt_spec=spec)
                     cleanup_failure = None
+                    limit = run_spec.timeout + providers.MANAGED_RUN_OVERHEAD_S
                     try:
                         result = dict(self.supervisor.wait(
-                            handle.run_id, timeout=run_spec.timeout + 10
+                            handle.run_id, timeout=limit,
+                            queue_timeout=_queue_timeout(limit),
                         ))
                     finally:
                         try:
