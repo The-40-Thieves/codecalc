@@ -929,6 +929,17 @@ _CLEANUP_TIMEOUT_S = 40
 #: The health check makes two Docker calls.
 _HEALTH_TIMEOUT_S = 25
 
+#: What a run may take there beyond its own timeout: 10 s to read the request, 10
+#: to look at Docker, 5 for the container to start and end, 30 to remove it, and
+#: 10 to spare. A run over the service's limit is refused at once: no queue.
+_EXECUTE_OVERHEAD_S = 65
+#: The same for whoever waits for `execute_managed`, which checks the service's
+#: health and may have to connect before that.
+MANAGED_RUN_OVERHEAD_S = 120
+
+#: The strict service names the `reason` of a 503 in this header too.
+REASON_HEADER = "X-Codecalc-Reason"
+
 #: How much of a refusal's body is read; the service's own are far shorter.
 _MAX_REFUSAL_BYTES = 64 * 1024
 
@@ -958,6 +969,14 @@ def _says_no_such_run(failure: Exception) -> bool:
         return json.loads(body).get("reason") == "no_such_run"
     except Exception:  # cut off, not JSON, nested too deeply: it does not say so
         return False
+
+
+def _says_no_docker(failure: Exception) -> bool:
+    """Whether a 503 is the strict service's own, about Docker. By a header: a
+    gateway answers 503 too, and may take any time to send the body."""
+    return (isinstance(failure, HTTPError) and failure.code == 503
+            and failure.headers is not None
+            and failure.headers.get(REASON_HEADER) == "docker_unavailable")
 
 
 class RemoteStrictExecutionProvider:
@@ -1112,7 +1131,7 @@ class RemoteStrictExecutionProvider:
         try:
             response = self._transport(
                 "POST", f"/v1/runs/{run_id}/execute", dict(self._headers),
-                payload, spec.timeout + 5,
+                payload, spec.timeout + _EXECUTE_OVERHEAD_S,
             )
         except Exception as exc:
             return self._failure(
@@ -1164,12 +1183,18 @@ class RemoteStrictExecutionProvider:
         try:
             self._transport(method, path, dict(self._headers), payload, timeout)
         except Exception as exc:
-            no_connection, no_reply = _no_connection(exc), _no_reply(exc)
+            no_connection, no_docker = _no_connection(exc), _says_no_docker(exc)
+            no_reply = _no_reply(exc) and not no_docker
+            no_such_run = _says_no_such_run(exc)
+            if isinstance(exc, HTTPError):
+                exc.close()  # the connection too, whatever is left of the body
             raise ProviderOperationFailure(
                 self.provider_id, operation, unreachable=no_connection,
-                no_reply=no_reply, no_such_run=_says_no_such_run(exc),
+                no_reply=no_reply, no_such_run=no_such_run,
                 reason=("the service cannot be reached" if no_connection
-                        else "the service did not answer" if no_reply else None),
+                        else "the service did not answer" if no_reply
+                        else "the service answered that it could not use Docker" if no_docker
+                        else None),
             ) from None
 
     def check_answers(self) -> None:

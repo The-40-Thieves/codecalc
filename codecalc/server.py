@@ -3716,7 +3716,17 @@ def main() -> None:
     WITHOUT starting the server; every other unrecognised argument still
     falls through to the stdio server exactly as before.
     """
+    import contextlib
+    import signal
     import sys
+
+    # Inherited as ignored from the program that starts this one, it makes the
+    # system collect our children by itself, and their exit codes are lost.
+    # None on Windows, which has no such signal. Only the main thread may set one.
+    sigchld = getattr(signal, "SIGCHLD", None)
+    if sigchld is not None and signal.getsignal(sigchld) == signal.SIG_IGN:
+        with contextlib.suppress(ValueError):
+            signal.signal(sigchld, signal.SIG_DFL)
 
     if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
         print(

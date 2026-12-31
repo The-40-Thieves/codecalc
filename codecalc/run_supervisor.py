@@ -421,6 +421,8 @@ class _Run:
     #: Held during the provider's cleanup of this run, which can take as long
     #: as a remote service takes to answer. The supervisor's own lock is not.
     cleaning: threading.Lock = field(default_factory=threading.Lock)
+    #: Set when a worker takes the run, which may be long after `start()`.
+    started: threading.Event = field(default_factory=threading.Event)
 
 
 class CodedRunFailure(Exception):
@@ -747,8 +749,12 @@ class RunSupervisor:
                     self._write(run)
                 except OSError as exc:
                     raise RunStateUnavailable(self.state_dir, exc) from exc
-                run.future = self._pool.submit(
-                    capabilities.run_decided, capability_decision, operation, *arguments)
+
+                def work() -> dict:
+                    run.started.set()
+                    return capabilities.run_decided(capability_decision, operation, *arguments)
+
+                run.future = self._pool.submit(work)
             except Exception as failure:
                 # cross-vendor review: `self._pool.submit()` CAN raise —
                 # ThreadPoolExecutor spawns worker threads lazily, and "cannot
@@ -942,9 +948,15 @@ class RunSupervisor:
         if wait:
             self._save_behind()
 
-    def wait(self, run_id: str, *, timeout: float | None = None) -> dict:
+    def wait(self, run_id: str, *, timeout: float | None = None,
+             queue_timeout: float | None = None) -> dict:
+        """The run's result. `timeout` counts from this call; with
+        `queue_timeout`, from when a worker takes the run, for which it waits
+        that long at most. Raises TimeoutError."""
         with self._lock:
             run = self._get(run_id)
+        if queue_timeout is not None and not run.started.wait(queue_timeout):
+            raise TimeoutError(f"run {run_id!r} had no free worker within {queue_timeout} seconds")
         try:
             run.future.result(timeout=timeout)
         except TimeoutError:

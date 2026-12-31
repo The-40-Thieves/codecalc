@@ -24,9 +24,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -47,6 +49,7 @@ from codecalc.strict_runtime import (
     RUN_ID_LABEL,
     DockerGVisorRuntime,
     GVisorConfig,
+    StrictRuntimeUnavailable,
     published_strict_image,
 )
 from codecalc.strict_service import (
@@ -992,8 +995,6 @@ def test_missing_authorization_never_reaches_the_runtime() -> None:
 def test_serve_strict_refuses_without_a_token(monkeypatch_env=None) -> None:
     # The entrypoint refuses to start when the token env is unset — the
     # fail-closed posture for a service whose whole job is authentication.
-    import os
-
     from codecalc import strict_service
     saved = os.environ.pop(strict_service.STRICT_SERVICE_TOKEN_ENV, None)
     try:
@@ -1007,6 +1008,485 @@ def test_serve_strict_refuses_without_a_token(monkeypatch_env=None) -> None:
 
 
 # ── REAL runsc end-to-end (Cave-only, SKIPS without runsc) ───────────────────
+def test_the_client_waits_as_long_as_the_service_may_take() -> None:
+    """The service answers after its own Docker calls, the clean-up included. A
+    client that gives up before that loses the result of a run that went well."""
+    allowed: list[float] = []
+
+    class SlowestDocker(FakeDocker):
+        def __call__(self, argv, **kwargs):
+            allowed.append(kwargs["timeout"])
+            if argv[1] == "inspect" and "{{.Id}}" in argv:
+                return subprocess.CompletedProcess(argv, 0, "0af3\n", "")
+            return super().__call__(argv, **kwargs)
+
+    docker = SlowestDocker()
+    docker.stuck = True  # the longest way: `rm` fails, so it looks once more
+    spec = providers.ComputationSpec("python3", "print(1)", timeout=30)
+    result = docker_runtime(docker).execute("slow", language=spec.language,
+                                            source=spec.code, timeout=spec.timeout)
+    longest = strict_service.MAX_BODY_READ_SECONDS + sum(allowed)
+    check("the slowest run still has its result", result.get("verdict") == "OK"
+          and bool(result.get("cleanup_error")))
+
+    waits: dict[str, float] = {}
+
+    def transport(method, path, headers, payload, timeout):
+        waits[path.rpartition("/")[2]] = timeout
+        if path == "/v1/health":
+            return {"interface_version": providers.PROVIDER_INTERFACE_VERSION,
+                    "provider_id": "linux-strict", "ready": True, "strict": True,
+                    "isolation_profile": ISOLATION_PROFILE,
+                    "enforcement": dict.fromkeys(ENFORCEMENT_CONTROLS, True)}
+        return {"ok": True, "verdict": "OK", "stdout": "", "unenforced": [],
+                "enforcement": dict.fromkeys(ENFORCEMENT_CONTROLS, True)}
+
+    provider = providers.RemoteStrictExecutionProvider(
+        client_platform="macos", base_url="https://strict.example",
+        authorization=f"Bearer {TOKEN}", transport=transport)
+    registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
+    registry.register(provider)
+
+    class Supervisor(run_supervisor.RunSupervisor):
+        def wait(self, run_id, *, timeout=None, **options):
+            waits["supervisor"] = timeout
+            return super().wait(run_id, timeout=timeout, **options)
+
+    with run_state_dir("codecalc-strict-wait-") as root:
+        service = execution_service.ExecutionService(
+            registry, supervisor=Supervisor(registry, state_dir=Path(root)))
+        service.execute(spec)
+    check("the client waits longer than the service may take",
+          longest < waits["execute"] < longest + 60, f"-> {waits} against {longest}")
+    check("the caller waits longer than the client's two requests",
+          waits["health"] + waits["execute"] < waits["supervisor"] < waits["execute"] + 120,
+          f"-> {waits}")
+
+
+def test_serve_strict_starts_without_docker() -> None:
+    """No `docker` program is a host that is not ready, like a Docker that is
+    down: the service says so and serves /v1/health, which is not ready."""
+    with tempfile.TemporaryDirectory(prefix="codecalc-no-docker-") as empty, \
+            socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        env = {**os.environ, "PATH": empty, strict_service.STRICT_SERVICE_TOKEN_ENV: TOKEN,
+               "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "codecalc.server", "serve-strict", "--port", str(port)],
+            env=env, cwd=empty, stderr=subprocess.PIPE, text=True)
+        health: dict = {}
+        try:
+            until = time.monotonic() + 60
+            while time.monotonic() < until and proc.poll() is None and not health:
+                try:
+                    health = _ask(f"http://127.0.0.1:{port}", "/v1/health", "GET")[1]
+                except OSError:
+                    time.sleep(0.1)
+        finally:
+            proc.terminate()
+            said = proc.communicate(timeout=30)[1]
+    check("without docker the service starts and is not ready",
+          health.get("ready") is False and "Docker" in str(health.get("error")),
+          f"-> {health}")
+    check("it does not end with a traceback", "Traceback" not in said, f"-> {said[-400:]}")
+    if os.name != "nt":
+        # Windows also looks in its system folder, and docker.exe can be there.
+        check("it says plainly that docker could not be run",
+              "could not run 'docker'" in said, f"-> {said[-400:]}")
+    missing = "codecalc-no-such-docker"
+    try:
+        DockerGVisorRuntime(
+            GVisorConfig(image="codecalc-exec@sha256:" + "a" * 64, docker=missing)).recover_orphans()
+        why = "no error"
+    except StrictRuntimeUnavailable as exc:
+        why = str(exc)
+    check("looking for leftovers names a docker program that is not there",
+          f"could not run {missing!r}" in why, f"-> {why}")
+
+
+def test_cancel_without_docker_is_a_clear_503() -> None:
+    def gone(argv, **_kwargs):
+        raise FileNotFoundError(2, "No such file or directory", argv[0])
+
+    def silent(argv, **_kwargs):
+        raise subprocess.TimeoutExpired(argv, 10)
+
+    for what, docker, words in (("no docker program", gone, "could not run 'docker'"),
+                                ("a silent docker", silent, "did not answer in time")):
+        server, url = serve(docker_runtime(docker))
+        try:
+            status, answer = _ask(url, "/v1/runs/some-run/cancel")
+        finally:
+            server.shutdown()
+            server.server_close()
+        check(f"cancel with {what}: 503 in plain words",
+              status == 503 and words in str(answer.get("error"))
+              and "Errno" not in str(answer) and answer.get("cancelled") is False,
+              f"-> {status} {answer}")
+
+
+def test_cancel_while_the_daemon_is_down_is_a_503() -> None:
+    """The docker program is there, but its daemon does not answer: also when
+    that starts between two of the calls that a cancel makes."""
+    class DownFrom(FakeDocker):
+        def __init__(self, call: int) -> None:
+            super().__init__()
+            self.left = call
+
+        def __call__(self, argv, **kwargs):
+            self.down = self.left <= 0
+            self.left -= 1
+            return super().__call__(argv, **kwargs)
+
+    for state, calls in (("running", 0), ("running", 1), ("created", 3), ("created", 4)):
+        docker = DownFrom(calls)
+        docker.containers["some-run"] = state
+        server, url = serve(docker_runtime(docker))
+        try:
+            status, answer = _ask(url, "/v1/runs/some-run/cancel")
+        finally:
+            server.shutdown()
+            server.server_close()
+        check(f"cancel of a {state} run, daemon down after {calls} calls: 503",
+              status == 503 and answer.get("cancelled") is False
+              and "ownership" not in str(answer), f"-> {status} {answer}")
+
+    class NoLabels(FakeDocker):
+        def __call__(self, argv, **kwargs):
+            if "{{json .Config.Labels}}" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "template parsing error")
+            return super().__call__(argv, **kwargs)
+
+    docker = NoLabels()
+    docker.containers["some-run"] = "running"
+    server, url = serve(docker_runtime(docker))
+    try:
+        status, answer = _ask(url, "/v1/runs/some-run/cancel")
+    finally:
+        server.shutdown()
+        server.server_close()
+    check("cancel when Docker has the container but not its labels: 503 that says so",
+          status == 503 and "could not read its labels" in str(answer.get("error"))
+          and answer.get("reason") == "docker_unavailable"
+          and answer.get("cancelled") is False and docker.containers["some-run"] == "running",
+          f"-> {status} {answer}")
+
+    class GoneMeanwhile(FakeDocker):
+        def __call__(self, argv, **kwargs):
+            answer = super().__call__(argv, **kwargs)
+            if argv[1] == "kill":
+                del self.containers["some-run"]
+            return answer
+
+    class BadLabels(FakeDocker):
+        def __call__(self, argv, **kwargs):
+            answer = super().__call__(argv, **kwargs)
+            if "{{json .Config.Labels}}" in argv and answer.returncode == 0:
+                return subprocess.CompletedProcess(argv, 0, "{cut off", "")
+            return answer
+
+    docker = BadLabels()
+    docker.containers["some-run"] = "running"
+    server, url = serve(docker_runtime(docker))
+    try:
+        status, answer = _ask(url, "/v1/runs/some-run/cancel")
+        ran, result = _ask(url, "/v1/runs/another/execute",
+                           body={"language": "python3", "code": "x"})
+    finally:
+        server.shutdown()
+        server.server_close()
+    check("cancel when the container's labels are not JSON: 503, and it is left alone",
+          status == 503 and answer.get("reason") == "docker_unavailable"
+          and docker.containers["some-run"] == "running", f"-> {status} {answer}")
+    check("a run that went well keeps its result when the labels are not JSON afterwards",
+          ran == 200 and result.get("verdict") == "OK" and bool(result.get("cleanup_error")),
+          f"-> {ran} {result}")
+
+    docker = FakeDocker()
+    docker.down = True
+    server, url = serve(docker_runtime(docker))
+    try:
+        client(url).cancel("some-run")
+        why = ""
+    except providers.ProviderOperationFailure as exc:
+        why = str(exc)
+    finally:
+        server.shutdown()
+        server.server_close()
+    check("the client says that the service could not use Docker",
+          "could not use Docker" in why, f"-> {why!r}")
+
+    for state in ("created", "exited"):
+        docker = GoneMeanwhile()
+        docker.containers["some-run"] = state
+        server, url = serve(docker_runtime(docker))
+        try:
+            status, answer = _ask(url, "/v1/runs/some-run/cancel")
+        finally:
+            server.shutdown()
+            server.server_close()
+        check(f"cancel of a {state} container that is removed meanwhile: there is no such run",
+              status == 404 and answer.get("reason") == "no_such_run", f"-> {status} {answer}")
+
+    docker = FakeDocker()
+    docker.containers["some-run"] = "foreign"
+    server, url = serve(docker_runtime(docker))
+    try:
+        status, answer = _ask(url, "/v1/runs/some-run/cancel")
+    finally:
+        server.shutdown()
+        server.server_close()
+    check("a container that is not ours is still refused with 409",
+          status == 409 and "ownership" in str(answer), f"-> {status} {answer}")
+
+
+def becomes_ready(service: StrictService, limit: float = 20) -> bool:
+    """Recovery goes on beside the requests, so this asks until it is done."""
+    until = time.monotonic() + limit
+    while time.monotonic() < until:
+        if service.dispatch("GET", "/v1/health", {"Authorization": f"Bearer {TOKEN}"}, b"")[1]["ready"]:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_leftovers_are_looked_for_once_docker_is_back() -> None:
+    class Listing(FakeDocker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.looked = 0
+
+        def __call__(self, argv, **kwargs):
+            if argv[1] == "ps" and not self.down:
+                self.looked += 1
+                return subprocess.CompletedProcess(
+                    argv, 0, "\n".join(f"codecalc-{r}" for r in self.containers), "")
+            if argv[1] == "ps":
+                return subprocess.CompletedProcess(argv, 1, "", "Cannot connect")
+            return super().__call__(argv, **kwargs)
+
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    body = json.dumps({"language": "python3", "code": "x"}).encode()
+    docker = Listing()
+    docker.containers["from-before"], docker.down = "running", True
+    service = StrictService(token=TOKEN, runtime=docker_runtime(docker))
+    said = io.StringIO()
+    with contextlib.redirect_stderr(said):
+        service.recover_orphans()
+        down = service.dispatch("GET", "/v1/health", headers, b"")[1]
+        refused, _ = service.dispatch("POST", "/v1/runs/early/execute", headers, body)
+        docker.down = False
+        is_ready = becomes_ready(service)
+        status, _ = service.dispatch("POST", "/v1/runs/new/execute", headers, body)
+        service.dispatch("GET", "/v1/health", headers, b"")
+        service.close()
+    check("while Docker is down: not ready, and a run gets 503",
+          down["ready"] is False and refused == 503, f"-> {down} {refused}")
+    check("once Docker is back the leftovers go before the first run, and once",
+          is_ready and status == 200 and "from-before" not in docker.containers
+          and docker.looked == 1 and docker.ran == ["new"],
+          f"-> {is_ready} {status} {docker.containers} looked {docker.looked} times")
+    check("stderr says both", "skipped" in said.getvalue()
+          and "recovered 1" in said.getvalue(), f"-> {said.getvalue()!r}")
+
+
+def test_a_slow_recovery_holds_up_no_request() -> None:
+    """The client gives health 10 seconds. However long the leftovers take, it
+    has its answer at once, and nothing starts behind its back."""
+    class Slow(FakeDocker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sweeps, self.at_once, self.most = 0, 0, 0
+            self.reached, self.go_on = threading.Event(), threading.Event()
+            self.containers.update({"old-1": "running", "old-2": "running"})
+
+        def __call__(self, argv, **kwargs):
+            if argv[1] == "ps" and not self.down:
+                self.sweeps += 1
+                return subprocess.CompletedProcess(
+                    argv, 0, "\n".join(f"codecalc-{r}" for r in self.containers), "")
+            if argv[-1].startswith("codecalc-old-") and not self.down:
+                self.at_once += 1
+                self.most = max(self.most, self.at_once)
+                self.reached.set()
+                self.go_on.wait(60)
+                self.at_once -= 1
+            return super().__call__(argv, **kwargs)
+
+    for ending in ("the leftovers go", "the service stops"):
+        docker = Slow()
+        docker.down = True
+        server, url = serve(docker_runtime(docker))
+        remote = client(url)
+        with contextlib.redirect_stderr(io.StringIO()):
+            server.service.recover_orphans()
+            docker.down = False
+            swept = docker.reached.wait(20)
+            began = time.monotonic()
+            health = [remote.health() for _ in range(3)]
+            ran = remote.execute(providers.ComputationSpec("python3", "print(1)"))
+            status, answer = _ask(url, "/v1/runs/direct/execute",
+                                  body={"language": "python3", "code": "x"})
+            took = time.monotonic() - began
+            check(f"{ending}: during a slow recovery health and runs are answered at once",
+                  swept and took < 5 and not any(h["ready"] for h in health)
+                  and not any("health check failed" in h["error"] for h in health)
+                  and ran.get("ok") is False and status == 503
+                  and "earlier service" in answer.get("error", ""),
+                  f"-> {took:.1f}s {health[0]} {ran.get('error')} {status} {answer}")
+            check(f"{ending}: one recovery at a time, and no run started",
+                  docker.sweeps == 1 and docker.most == 1 and not docker.ran,
+                  f"-> {docker.sweeps} {docker.most} {docker.ran}")
+            thread = server.service._recovery_thread
+            if ending == "the leftovers go":
+                docker.go_on.set()
+                is_ready = becomes_ready(server.service)
+                result = remote.execute(providers.ComputationSpec("python3", "print(1)"))
+                check("then the service is ready, and the run goes through",
+                      is_ready and result.get("ok") is True and len(docker.ran) == 1
+                      and not any(c.startswith("old-") for c in docker.containers),
+                      f"-> {is_ready} {result} {docker.containers}")
+                server.shutdown()
+                server.server_close()
+            else:
+                server.shutdown()
+                began = time.monotonic()
+                server.server_close()
+                took = time.monotonic() - began
+                docker.go_on.set()
+                thread.join(20)
+                check("a stop does not wait for a slow Docker for long", took < 10, f"-> {took:.1f}s")
+                check("and nothing is removed after it, not even the container it was asking about",
+                      set(docker.containers) == {"old-1", "old-2"}, f"-> {docker.containers}")
+            thread.join(20)
+            check(f"{ending}: no recovery thread is left", not thread.is_alive())
+
+
+def test_leftovers_stay_owed_until_docker_has_answered_for_each() -> None:
+    class Sweep(FakeDocker):
+        """Goes down after `answers` calls; `hung` never gets an answer."""
+
+        def __init__(self, answers: int | None = None, hung: str | None = None) -> None:
+            super().__init__()
+            self.answers, self.hung = answers, hung
+            self.containers.update({"old-1": "running", "old-2": "running"})
+
+        def __call__(self, argv, **kwargs):
+            if self.answers is not None:
+                self.down = self.answers <= 0
+                self.answers -= 1
+            if self.hung is not None and argv[-1] == f"codecalc-{self.hung}":
+                raise subprocess.TimeoutExpired(argv, 10)
+            if argv[1] == "ps" and not self.down:
+                return subprocess.CompletedProcess(
+                    argv, 0, "\n".join(f"codecalc-{r}" for r in self.containers), "")
+            return super().__call__(argv, **kwargs)
+
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    body = json.dumps({"language": "python3", "code": "x"}).encode()
+
+    # ps, then inspect and rm for each of the two.
+    for answers in range(1, 5):
+        docker = Sweep(answers)
+        service = StrictService(token=TOKEN, runtime=docker_runtime(docker))
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            service.recover_orphans()
+            left = set(docker.containers)
+            docker.answers, docker.down = None, False
+            becomes_ready(service)
+            status, _ = service.dispatch("POST", "/v1/runs/new/execute", headers, body)
+            service.close()
+        check(f"Docker gone after {answers} calls: the rest goes before the first run",
+              bool(left) and status == 200 and not docker.containers
+              and "skipped" in said.getvalue(), f"-> {left} {status} {docker.containers}")
+
+    # What one container is like must not keep the service from working.
+    for what, docker, left in (("cannot be removed", Sweep(), {"old-1", "old-2"}),
+                               ("never gets an answer", Sweep(hung="old-1"), {"old-1"})):
+        docker.stuck = docker.hung is None
+        service = StrictService(token=TOKEN, runtime=docker_runtime(docker))
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            service.recover_orphans()
+            is_ready = becomes_ready(service)
+            service.close()
+        check(f"a container that {what}: it is named, and the service is ready",
+              is_ready and set(docker.containers) == left
+              and all(said.getvalue().count(f"orphaned strict container codecalc-{r}:") == 1 for r in left),
+              f"-> {is_ready} {docker.containers} {said.getvalue()!r}")
+
+
+def test_a_whole_strict_call_fits_the_tools_time_limit() -> None:
+    from codecalc import mcp_middleware
+    waits: dict[str, float] = {}
+
+    class Supervisor(run_supervisor.RunSupervisor):
+        def wait(self, run_id, *, timeout=None, queue_timeout=None):
+            waits.update(run=timeout, queue=queue_timeout)
+            return {"ok": True, "verdict": "OK", "stdout": "", "unenforced": []}
+
+    class Quick(providers.RemoteStrictExecutionProvider):
+        def execute_managed(self, run_id, spec):
+            return {"ok": True}
+
+        def cleanup(self, run_id):
+            return None
+
+    provider = Quick(client_platform="macos", base_url="https://strict.example",
+                     authorization=f"Bearer {TOKEN}", transport=lambda *_a: {})
+    registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
+    registry.register(provider)
+    with run_state_dir("codecalc-strict-total-") as root:
+        service = execution_service.ExecutionService(
+            registry, supervisor=Supervisor(registry, state_dir=Path(root)))
+        for timeout in (1, 10, 120, 300, 600):
+            service.execute(providers.ComputationSpec("python3", "x", timeout=timeout))
+            total = waits["queue"] + waits["run"] + providers._CLEANUP_TIMEOUT_S
+            check(f"timeout {timeout}: waiting, running and clean-up fit in the tool's limit",
+                  waits["queue"] > 0 and total < mcp_middleware.DEFAULT_TIMEOUT_SECONDS,
+                  f"-> {waits} {total}")
+
+
+def test_waiting_for_a_worker_does_not_use_up_the_runs_time() -> None:
+    release = threading.Event()
+
+    class Slow(providers.RemoteStrictExecutionProvider):
+        def execute_managed(self, run_id, spec):
+            if spec.code == "first":
+                release.wait(30)
+            return {"ok": True, "verdict": "OK", "stdout": spec.code, "unenforced": []}
+
+        def cleanup(self, run_id):
+            return None
+
+    provider = Slow(client_platform="macos", base_url="https://strict.example",
+                    authorization=f"Bearer {TOKEN}", transport=lambda *_a: {})
+    registry = providers.ProviderRegistry(default_provider_id=provider.provider_id)
+    registry.register(provider)
+    saved = providers.MANAGED_RUN_OVERHEAD_S
+    providers.MANAGED_RUN_OVERHEAD_S = 0
+    try:
+        with run_state_dir("codecalc-strict-queue-") as root:
+            supervisor = run_supervisor.RunSupervisor(registry, state_dir=Path(root), workers=1)
+            service = execution_service.ExecutionService(registry, supervisor=supervisor)
+            first = supervisor.start(providers.ComputationSpec("python3", "first", timeout=30))
+            threading.Timer(2.5, release.set).start()
+            try:
+                result = service.execute(providers.ComputationSpec("python3", "second", timeout=1))
+            except TimeoutError as exc:
+                result = {"raised": repr(exc)}
+            release.set()
+            supervisor.wait(first.run_id, timeout=30)
+    finally:
+        providers.MANAGED_RUN_OVERHEAD_S = saved
+        release.set()
+    check("a run that had to wait for a worker keeps its result",
+          result.get("stdout") == "second", f"-> {result}")
+
+
 def _runsc_registered() -> bool:
     try:
         proc = subprocess.run(["docker", "info", "--format", "{{json .Runtimes}}"],
@@ -1132,5 +1612,14 @@ if __name__ == "__main__":
     test_service_never_leaks_the_credential()
     test_missing_authorization_never_reaches_the_runtime()
     test_serve_strict_refuses_without_a_token()
+    test_the_client_waits_as_long_as_the_service_may_take()
+    test_serve_strict_starts_without_docker()
+    test_cancel_without_docker_is_a_clear_503()
+    test_cancel_while_the_daemon_is_down_is_a_503()
+    test_leftovers_are_looked_for_once_docker_is_back()
+    test_a_slow_recovery_holds_up_no_request()
+    test_leftovers_stay_owed_until_docker_has_answered_for_each()
+    test_a_whole_strict_call_fits_the_tools_time_limit()
+    test_waiting_for_a_worker_does_not_use_up_the_runs_time()
     test_real_runsc_end_to_end()
     sys.exit(1 if FAILS else 0)
