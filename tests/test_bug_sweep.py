@@ -871,10 +871,11 @@ try:
 finally:
     _ex._rust = _saved_rust
 
-# The native backend, against the real binary when one is built. Its failure is
-# provoked for real — the output file is made unreadable while the child is
-# still running — rather than by patching, because the defect was in what the
-# binary does with a failed open.
+# The native backend, against the real binary when one is built. It reads the
+# output through the handle it opened before the program started, so what happens
+# to the file's name or mode during the run does not change what is reported. That
+# a read which does fail is REPORTED is pinned in main.rs's capture_tests: no
+# change to the file from outside makes a read through an open handle fail.
 if _ex._rust and os.name != "nt":
     import subprocess as _sp
     import tempfile as _tf
@@ -906,25 +907,198 @@ if _ex._rust and os.name != "nt":
                         capture_output=True, timeout=60)
         _t.join(timeout=5)
         _out = json.loads(_proc.stdout.decode())
-        check("rust: an unreadable output file is REPORTED, not read as empty",
-              _out.get("output_error") is not None,
-              f"-> output_error={_out.get('output_error')!r}")
-        check("  ...and makes the run not-ok",
-              _out.get("ok") is False, f"-> ok={_out.get('ok')}")
-        check("  ...naming the stream and the OS error",
-              "stdout" in (_out.get("output_error") or "")
-              and "os error" in (_out.get("output_error") or ""),
-              f"-> {_out.get('output_error')!r}")
+        check("rust: output is read whole after the file's mode changed mid-run",
+              _out.get("ok") is True and _out.get("stdout") == "42\n"
+              and _out.get("output_error") is None,
+              f"-> ok={_out.get('ok')} stdout={_out.get('stdout')!r} "
+              f"output_error={_out.get('output_error')!r}")
+
+        for _what, _change in (
+                ("removed", ""),
+                ("replaced by another file", "open(p, 'w').write('other')"),
+                ("replaced by a link", "open('linked', 'w').close(); os.symlink(os.path.abspath('linked'), p)"),
+                ("replaced by a named pipe", "os.mkfifo(p)")):
+            # A folder of its own: a run refuses one that holds a link or a pipe.
+            _own = tempfile.mkdtemp(dir=_w)
+            _code = ("import os\nprint('mine', flush=True)\n"
+                     "p = '.codecalc-run/run.out'\nos.unlink(p)\n" + _change + "\n")
+            _began = time.monotonic()
+            try:
+                _proc = _sp.run([_ex._rust, "--lang", "python3", "--timeout", "10",
+                                 "--workdir", _own], input=_code.encode(),
+                                capture_output=True, timeout=20)
+                _out = json.loads(_proc.stdout.decode())
+            except _sp.TimeoutExpired:
+                _out = {}
+            check(f"rust: output is the program's own after its file was {_what}",
+                  _out.get("stdout") == "mine\n" and _out.get("stdout_bytes") == 5
+                  and _out.get("output_error") is None and time.monotonic() - _began < 9,
+                  f"-> {_out.get('stdout')!r} {_out.get('stdout_bytes')} "
+                  f"{_out.get('output_error')!r}")
+
+        # A program can change how its own standard output is written. Where the
+        # temporary folder's file system has no O_DIRECT, /var/tmp may.
+        if hasattr(os, "O_DIRECT"):
+            for _place in (_w, "/var/tmp"):  # noqa: S108
+                try:
+                    _own = tempfile.mkdtemp(dir=_place)
+                except OSError as _exc:
+                    print(f"SKIP rust: output set to O_DIRECT in {_place}: {_exc}")
+                    continue
+                try:
+                    _proc = _sp.run(
+                        [_ex._rust, "--lang", "python3", "--timeout", "10", "--workdir", _own],
+                        input=(b"import fcntl, os\nos.write(1, b'mine\\n')\n"
+                               b"try:\n    fcntl.fcntl(1, fcntl.F_SETFL, os.O_DIRECT)\n"
+                               b"except OSError:\n    os.write(2, b'refused')\n"),
+                        capture_output=True, timeout=20)
+                finally:
+                    _shutil.rmtree(_own, ignore_errors=True)
+                _out = json.loads(_proc.stdout.decode())
+                if _out.get("stderr") == "refused":
+                    print(f"SKIP rust: output set to O_DIRECT: not taken in {_place}")
+                    continue
+                check(f"rust: output is read whole after the program set it to O_DIRECT ({_place})",
+                      _out.get("ok") is True and _out.get("stdout") == "mine\n",
+                      f"-> {_out.get('stdout')!r} {_out.get('output_error')!r}")
+        else:
+            print("SKIP rust: output set to O_DIRECT: this system has no such flag")
     finally:
         for _f in pathlib.Path(_w).glob("**/*"):
+            if _f.is_symlink():
+                continue  # chmod would change what it leads to
             try:
-                _f.chmod(0o644)
+                _f.chmod(0o700 if _f.is_dir() else 0o600)
             except OSError:
                 # Best-effort permission restore before temp directory removal.
                 pass
         _shutil.rmtree(_w, ignore_errors=True)
 else:
     print("SKIP rust unreadable-output probe (no native executor, or Windows)")
+
+# A umask can take rights away from the owner too. The folder a run is given
+# then has to work all the same, and one that was there keeps its mode.
+if os.name != "nt":
+    _saved_rust = _ex._rust
+    try:
+        for _backend, _binary in (("rust", _saved_rust), ("fallback", None)):
+            if _backend == "rust" and not _binary:
+                print("SKIP rust: a umask that takes the owner's rights (no native executor)")
+                continue
+            _ex._rust = _binary
+            for _bits in (0o277, 0o777):
+                _dir = tempfile.mkdtemp()
+                pathlib.Path(_dir).chmod(0o750)
+                _umask = os.umask(_bits)
+                try:
+                    _rs = [_ex.execute("python3", "print('works')", workdir=_dir)]
+                    # The fallback's own folder is made by tempfile, not here.
+                    if _backend == "rust":
+                        _rs.append(_ex.execute("python3", "print('works')"))
+                finally:
+                    os.umask(_umask)
+                _mode = pathlib.Path(_dir).stat().st_mode & 0o777
+                _shutil.rmtree(_dir, ignore_errors=True)
+                check(f"{_backend}: a run works at umask {_bits:04o}",
+                      all(_r.get("stdout") == "works\n" for _r in _rs) and _mode == 0o750,
+                      f"-> {[(_r.get('stdout'), _r.get('error'), _r.get('stderr')) for _r in _rs]} "
+                      f"folder {_mode:o}")
+    finally:
+        _ex._rust = _saved_rust
+
+# A server gives itself back the rights a umask takes from its own user. The
+# programs it runs still make their files with the umask it was started with.
+if os.name != "nt":
+    from codecalc import providers as _providers
+    from codecalc import registry as _registry
+    from codecalc import sessions as _sessions
+
+    _new_file = ("import os\nopen('new', 'w').close()\n"
+                 "print(oct(os.stat('new').st_mode & 0o777))\n")
+    _new_file_node = ("require('fs').writeFileSync('new', '');"
+                      "console.log('0o' + (require('fs').statSync('new').mode & 0o777).toString(8))")
+
+    def _in_session(language, code):
+        _sid = _sessions.start(language)["session_id"]
+        try:
+            return _sessions.execute(_sid, code)
+        finally:
+            _sessions.stop(_sid)
+
+    _saved_rust, _saved_programs = _ex._rust, _ex.program_umask
+    _routes = [("fallback", None, lambda: _ex.execute("python3", _new_file)),
+               ("python session", None, lambda: _in_session("python3", _new_file))]
+    if _saved_rust:
+        _routes += [("rust", _saved_rust, lambda: _ex.execute("python3", _new_file)),
+                    ("rust stream", _saved_rust, lambda: _asyncio.run(
+                        _ex.execute_stream(_providers.ComputationSpec("python3", _new_file))))]
+    else:
+        print("SKIP rust: a program's new file has the starting umask (no native executor)")
+    if _shutil.which("node"):
+        _routes.append(("node session", None, lambda: _in_session("javascript", _new_file_node)))
+    else:
+        print("SKIP node session: a program's new file has the starting umask (no node)")
+    _cases = [(*_route, ((0o222, "0o444"), (0o022, "0o644"))) for _route in _routes]
+    # What a compiler makes is codecalc's own: it has to be startable at a umask
+    # that takes the right to execute. The program it becomes has the umask again.
+    _new_file_c = ("#include <fcntl.h>\n#include <stdio.h>\n#include <sys/stat.h>\n"
+                   "int main(void) {\n    struct stat s;\n    open(\"new\", O_CREAT | O_WRONLY, 0777);\n"
+                   "    stat(\"new\", &s);\n    printf(\"0o%o\\n\", s.st_mode & 0777);\n}\n")
+    if _registry.which("gcc"):  # where the executors look
+        for _name, _binary in (("fallback", None), ("rust", _saved_rust)):
+            if _name == "fallback" or _binary:
+                _cases.append((f"{_name}, compiled", _binary, lambda: _ex.execute("c", _new_file_c),
+                               ((0o111, "0o666"), (0o100, "0o677"), (0o022, "0o755"))))
+    else:
+        print("SKIP a compiled program at a umask that takes execution (no gcc)")
+    for _route, _binary, _run, _masks in _cases:
+        _ex._rust = _binary
+        for _bits, _want in _masks:
+            _umask = os.umask(_bits)
+            try:
+                _server._keep_owner_rights()
+                _r = _run()
+            finally:
+                os.umask(_umask)
+                _ex._rust, _ex.program_umask = _saved_rust, _saved_programs
+            _ex._rust = _binary
+            check(f"{_route}: a program's new file has the starting umask {_bits:04o}",
+                  str(_r.get("stdout", "")).strip() == _want,
+                  f"-> {_r.get('stdout')!r} {_r.get('error')!r} {_r.get('stderr')!r}")
+    _ex._rust = _saved_rust
+
+# A run's folder, its scratch folder and the files in it are the user's own,
+# whatever the umask, on both backends and in a folder the caller supplied.
+if os.name != "nt":
+    _modes = ("import json, os, sys\nsys.stdin.read()\n"
+              "s = '.codecalc-run'\n"
+              "print(json.dumps({p: os.stat(p).st_mode & 0o777 for p in\n"
+              "      [s] + [os.path.join(s, n) for n in os.listdir(s)]\n"
+              "      + (['.'] if SELF else [])}))\n")
+    _saved_rust, _umask = _ex._rust, os.umask(0o022)
+    try:
+        for _backend, _binary in (("rust", _saved_rust), ("fallback", None)):
+            if _backend == "rust" and not _binary:
+                print("SKIP rust: a run's folders are private (no native executor)")
+                continue
+            _ex._rust = _binary
+            for _supplied in (False, True):
+                _dir = tempfile.mkdtemp() if _supplied else None
+                try:
+                    _r = _ex.execute("python3", _modes.replace("SELF", str(not _supplied)),
+                                     stdin="private", workdir=_dir)
+                finally:
+                    if _dir:
+                        _shutil.rmtree(_dir, ignore_errors=True)
+                _seen = json.loads(_r["stdout"]) if _r.get("ok") else {}
+                _open = {p: oct(m) for p, m in _seen.items() if m & 0o077}
+                check(f"{_backend}: a run's folders and files are private "
+                      f"({'supplied' if _supplied else 'own'} folder)",
+                      len(_seen) > 2 and not _open,
+                      f"-> open={_open} seen={len(_seen)} {_r.get('stderr')!r}")
+    finally:
+        _ex._rust = _saved_rust
+        os.umask(_umask)
 
 # ── #78: the bound must hold for things nobody put on a list ──────────────
 # safe_expr screens reach and bounds the shapes known to explode. Both are
