@@ -153,29 +153,34 @@ def batch_path_problem(path: str) -> str | None:
     return f"contains {bad!r}" if bad else None
 
 
-def server_which(cmd: str) -> str | None:
+def server_which(cmd: str, *, batch: bool = True) -> str | None:
     """`cmd` on the server's OWN PATH, for a tool that is not a runtime. On PATH
     only, so not `shutil.which` on Windows (see `which`)."""
     if os.name != "nt":
         return shutil.which(cmd)
     return _find(cmd, [d for d in _split_path(os.environ.get("PATH", ""))
-                       if Path(d).is_absolute()])
+                       if Path(d).is_absolute()], batch)
 
 
-def program(cmd: str, path: str | None) -> str:
-    """What to start for `cmd`, which was found at `path`.
+def program(cmd: str, find) -> str:
+    """What to start for `cmd`, where a batch file is not started. `find` is
+    `which` or `server_which`.
 
     On Windows its whole path, so that the file that was found is the one that
-    starts. A batch file counts as not found, as it always did for the callers of
-    this."""
+    starts. A batch file is passed over for a program further on the path, and
+    named only when there is none."""
     if os.name != "nt":
         return cmd
-    if path is None or is_batch_file(path):
-        raise FileNotFoundError(2, "No such program", cmd)
+    path = find(cmd, batch=False)
+    if path is None:
+        other = find(cmd)
+        raise FileNotFoundError(
+            2, f"{other} is a batch file, which is not started here" if other
+            else "No such program", cmd)
     return path
 
 
-def which(cmd: str) -> str | None:
+def which(cmd: str, *, batch: bool = True) -> str | None:
     """`cmd` as a run finds it: the first executable FILE in search_folders().
 
     One folder at a time, because `shutil.which` also accepts an executable
@@ -185,13 +190,15 @@ def which(cmd: str) -> str | None:
 
     A `cmd` that names its folder, as a program just compiled does, is taken as
     it stands: it needs no search, and no extension from PATHEXT.
+
+    `batch=False` passes over batch files on Windows, for a caller that starts none.
     """
     if Path(cmd).name != cmd:
         return cmd if _is_file(cmd) and os.access(cmd, os.X_OK) else None
-    return _find(cmd, search_folders())
+    return _find(cmd, search_folders(), batch)
 
 
-def _find(cmd: str, folders: list[str]) -> str | None:
+def _find(cmd: str, folders: list[str], batch: bool) -> str | None:
     for directory in folders:
         if os.name == "nt":
             found = [str(Path(directory) / name) for name in _windows_names(cmd)]
@@ -200,7 +207,8 @@ def _find(cmd: str, folders: list[str]) -> str | None:
         for path in found:
             if path is None or not _is_file(path):
                 continue
-            if os.name == "nt" and is_batch_file(path) and batch_path_problem(path):
+            if os.name == "nt" and is_batch_file(path) and (
+                    not batch or batch_path_problem(path)):
                 continue
             return path
     return None

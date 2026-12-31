@@ -34,7 +34,8 @@ pub use unix::{current_uid_tasks, no_net_kernel_enforcement_available, spawn_and
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    current_uid_tasks, is_startable_file, no_net_kernel_enforcement_available, spawn_and_wait,
+    current_uid_tasks, cut_off_in_container, is_startable_file,
+    no_net_kernel_enforcement_available, spawn_and_wait,
 };
 
 /// Raw std handles, for the Windows creation-time job path.
@@ -248,6 +249,49 @@ pub fn is_batch_path_usable(path: &str) -> bool {
     !flat.starts_with(r"\\?\") && !flat.starts_with(r"\\.\") && unsafe_for_batch(path).is_none()
 }
 
+/// `text` with every Windows path in it written one way: one kind of slash, none
+/// doubled, and no `.` folder. `..` stays. Mirrored in codecalc/executor.py.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn flat(text: &str) -> String {
+    let mut text = text.replace('/', "\\");
+    while text.contains(r"\\") || text.contains(r"\.\") {
+        text = text.replace(r"\\", "\\").replace(r"\.\", "\\");
+    }
+    text
+}
+
+/// `c` for a comparison as Windows compares names: without regard to case. A
+/// character whose capital does not lead back to it stays as it is.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn same_case(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(up), None) if up.to_lowercase().eq([c]) => up,
+        _ => c,
+    }
+}
+
+/// `text` with `folder` (as `flat` writes it) taken out of every path in it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn without(text: &str, folder: &str) -> String {
+    let folder: Vec<char> = folder.chars().map(same_case).collect();
+    let mut short: Vec<char> = flat(text).chars().collect();
+    let mut found = false;
+    while let Some(at) = short.windows(folder.len()).position(|part| {
+        part.iter()
+            .map(|c| same_case(*c))
+            .eq(folder.iter().copied())
+    }) {
+        short.drain(at..at + folder.len());
+        found = true;
+    }
+    if found {
+        short.into_iter().collect()
+    } else {
+        text.to_string()
+    }
+}
+
 /// What follows `cmd.exe` on the command line that runs batch file `program` in
 /// the folder `cwd`, or why there is none.
 ///
@@ -264,12 +308,7 @@ pub fn batch_command_tail<'a>(
     args: impl Iterator<Item = &'a str>,
     cwd: &str,
 ) -> Result<String, String> {
-    // Compared with one kind of slash. That changes no length, so a position in
-    // the changed text is the same position in the word.
-    let inside = match cwd.replace('/', "\\").trim_end_matches('\\') {
-        "" if cwd.is_empty() => String::new(),
-        folder => format!("{folder}\\"),
-    };
+    let inside = flat(&format!("{cwd}\\"));
     if cwd.replace('/', "\\").starts_with(r"\\") {
         // cmd.exe would go on in the Windows folder instead.
         return Err(format!(
@@ -277,14 +316,9 @@ pub fn batch_command_tail<'a>(
              folder {cwd:?}"
         ));
     }
-    let relative = args.map(|arg| {
-        let mut arg = arg.to_string();
-        while let Some(at) = arg.replace('/', "\\").find(&inside)
-            && !inside.is_empty()
-        {
-            arg.replace_range(at..at + inside.len(), "");
-        }
-        arg
+    let relative = args.map(|arg| match cwd {
+        "" => arg.to_string(),
+        _ => without(arg, &inside),
     });
     let mut words = Vec::new();
     for word in std::iter::once(program.to_string()).chain(relative) {
@@ -621,6 +655,10 @@ mod batch_tests {
             (r".read C:\w\m.sql", r"C:\w\", r#"".read m.sql""#),
             (r"C:/w\m.kt", "C:/w", r#""m.kt""#),
             (r"C:\w\m.kt", "C:/w/", r#""m.kt""#),
+            (r"C:\R&D\p\m.kt", r"C:\R&D\p\.", r#""m.kt""#),
+            (r"-IC:\R&D\p\.\s/..", r"C:\R&D\\p\s", r#""-I..""#),
+            (r"C:\R&D\q\..\m.kt", r"C:\R&D\q\..", r#""m.kt""#),
+            (r"c:\r&d\É\m.KT", r"C:\R&D\é", r#""m.KT""#),
         ] {
             let tail = batch_command_tail("k.bat", [arg].into_iter(), cwd).unwrap();
             assert!(tail.ends_with(&format!("\"k.bat\" {passed}\"")), "{tail}");

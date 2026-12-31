@@ -32,8 +32,9 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, FreeSid, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce,
+    INHERIT_ONLY_ACE, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -56,7 +57,7 @@ use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, InitializeProcThreadAttributeList, OpenThread,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, THREAD_SUSPEND_RESUME,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, THREAD_SUSPEND_RESUME, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
@@ -560,6 +561,9 @@ fn relaunch(cmd: &Command, launch: &Launch, stdio: super::RawStdio) -> io::Resul
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_EXECUTE: u32 = 0x2000_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
+/// FILE_GENERIC_READ | FILE_GENERIC_EXECUTE: what the two generic rights above
+/// become on a file.
+const FILE_READ_AND_RUN: u32 = 0x0012_00A9;
 
 /// HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): the profile name is already
 /// registered, which is not an error — we derive its SID and reuse it.
@@ -841,6 +845,104 @@ fn grant_tree_explicit_read(sid: PSID, dir: &std::path::Path) -> io::Result<usiz
         }
     }
     Ok(failures)
+}
+
+/// Let a program that was created suspended run, or end it and say why not: it
+/// would otherwise be reported as a timeout, having never run. Closes `thread`,
+/// and `process` too where it fails.
+fn resume_or_end(process: HANDLE, thread: HANDLE) -> io::Result<()> {
+    let resumed = unsafe { ResumeThread(thread) };
+    let err = io::Error::last_os_error();
+    unsafe { CloseHandle(thread) };
+    if resumed != u32::MAX {
+        return Ok(());
+    }
+    unsafe {
+        TerminateProcess(process, 1);
+        WaitForSingleObject(process, 5000);
+        CloseHandle(process);
+    }
+    Err(err)
+}
+
+/// `(on this object, handed on to files and folders in it)`: does `path` allow
+/// `sid` to read and run?
+fn read_permission(sid: PSID, path: &Path) -> io::Result<(bool, bool)> {
+    let path_w = to_wide(&path.to_string_lossy());
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    let _sd = SidBox(sd); // from LocalAlloc, like the SIDs that SidBox is for
+    let (mut here, mut handed_on) = (false, false);
+    if dacl.is_null() {
+        return Ok((here, handed_on));
+    }
+    for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
+        let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+            continue;
+        }
+        let ace = ace as *const ACCESS_ALLOWED_ACE;
+        let header = unsafe { (*ace).Header };
+        let ace_sid = unsafe { &raw const (*ace).SidStart } as PSID;
+        // Type 0 is ACCESS_ALLOWED_ACE_TYPE; only that type has this layout here.
+        if header.AceType != 0 || unsafe { EqualSid(ace_sid, sid) } == 0 {
+            continue;
+        }
+        let mask = unsafe { (*ace).Mask };
+        let generic = GENERIC_READ | GENERIC_EXECUTE;
+        if mask & GENERIC_ALL == 0
+            && mask & generic != generic
+            && mask & FILE_READ_AND_RUN != FILE_READ_AND_RUN
+        {
+            continue;
+        }
+        let flags = u32::from(header.AceFlags);
+        here |= flags & INHERIT_ONLY_ACE == 0;
+        handed_on |=
+            flags & SUB_CONTAINERS_AND_OBJECTS_INHERIT == SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    }
+    Ok((here, handed_on))
+}
+
+/// Is `program` a batch file that cannot do its work in the AppContainer?
+///
+/// Measured with Kotlin: `bin\kotlinc.bat` starts, and the compiler in the `lib`
+/// folder beside `bin` cannot be read there, unless Windows gives app containers
+/// that permission, as it does under Program Files. The language list asks this;
+/// always false without the container.
+pub fn cut_off_in_container(program: &Path) -> bool {
+    let bin = program.parent().unwrap_or(Path::new(""));
+    let lib = bin.parent().unwrap_or(Path::new("")).join("lib");
+    appcontainer_requested()
+        && super::is_batch_file(&program.to_string_lossy())
+        && bin
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+        && lib.is_dir()
+        && !all_application_packages_sid()
+            .and_then(|sid| read_permission(sid.0, &lib))
+            .is_ok_and(|(here, _)| here)
+}
+
+fn appcontainer_requested() -> bool {
+    std::env::var("CODECALC_WIN_APPCONTAINER")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
 }
 
 /// Ensure the interpreter tree is readable by AppContainers, ONCE per interpreter.
@@ -1147,9 +1249,7 @@ pub fn spawn_and_wait(
     // the AppContainer strict backend, OFF by default and UNVERIFIED on
     // real Windows 11. It REQUIRES the creation-time path (it rides the same
     // STARTUPINFOEX attribute list), so requesting it forces `at_creation`.
-    let appcontainer = std::env::var("CODECALC_WIN_APPCONTAINER")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let appcontainer = appcontainer_requested();
     let at_creation = appcontainer
         || std::env::var("CODECALC_WIN_JOB_AT_CREATION")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1190,8 +1290,7 @@ pub fn spawn_and_wait(
                         "creation-time strict launch failed (appcontainer={appcontainer}): {e}"
                     ))
                 })?;
-        unsafe { ResumeThread(thread) };
-        unsafe { CloseHandle(thread) };
+        resume_or_end(p, thread)?;
         process = p;
     } else {
         let spawned: Child = relaunch(&cmd, &launch, stdio)?
@@ -1396,4 +1495,25 @@ pub fn current_uid_tasks() -> Option<u64> {
 /// not even a best-effort one, let alone a kernel-enforced one. Always false.
 pub fn no_net_kernel_enforcement_available() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::{AsHandle, IntoRawHandle};
+
+    #[test]
+    fn a_program_that_cannot_be_resumed_is_ended_and_reported() {
+        let mut child = Command::new("cmd.exe")
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let process = child.as_handle().try_clone_to_owned().unwrap();
+        // No thread: what ResumeThread answers for one is an error.
+        let result = resume_or_end(process.into_raw_handle() as HANDLE, std::ptr::null_mut());
+        let ended = child.try_wait().unwrap();
+        let _ = child.kill();
+        assert!(result.is_err());
+        assert_eq!(ended.and_then(|status| status.code()), Some(1));
+    }
 }

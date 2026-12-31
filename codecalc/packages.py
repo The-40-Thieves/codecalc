@@ -313,8 +313,12 @@ WIN_INSTALL_CONFINE_ENV = "CODECALC_WIN_INSTALL_CONFINE"
 def _manager(bin_: str) -> str | None:
     """The package manager an install uses: on the path a run searches, else on
     the server's own. Asked once for all: what is found, granted and started has
-    to be the same file, and a whole path: an install runs in another folder."""
-    found = registry.which(bin_) or registry.server_which(bin_)
+    to be the same file, and a whole path: an install runs in another folder.
+
+    On Windows a batch file only where neither path has a program, so that the
+    install can say why it does not start."""
+    found = (registry.which(bin_, batch=False) or registry.server_which(bin_, batch=False)
+             or registry.which(bin_) or registry.server_which(bin_))
     return found and str(pathlib.Path(found).absolute())
 
 

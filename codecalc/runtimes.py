@@ -102,7 +102,7 @@ class _RunResult:
 
 def _run(cmd: list[str], timeout: int = 60) -> _RunResult:
     try:
-        exe = registry.program(cmd[0], registry.server_which(cmd[0]))
+        exe = registry.program(cmd[0], registry.server_which)
         env = {**os.environ, registry.NO_CURRENT_FOLDER: "1"} if os.name == "nt" else None
         p = subprocess.run([exe, *cmd[1:]], capture_output=True, text=True,
                            timeout=timeout, env=env)
@@ -231,7 +231,7 @@ def _apt_names(output: str) -> set[str]:
 
 
 def _on_path(exe: str) -> bool:
-    return registry.server_which(exe) is not None
+    return registry.server_which(exe, batch=False) is not None
 
 
 def _check_apt() -> dict[str, dict]:
