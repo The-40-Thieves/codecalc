@@ -21,6 +21,7 @@ enforced.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import math
@@ -218,6 +219,8 @@ def _env(pythonpath: str | None = None, extra: dict[str, str] | None = None) -> 
         env["PYTHONPATH"] = pythonpath
     if extra:
         env.update(extra)
+    if IS_WINDOWS:
+        env[registry.NO_CURRENT_FOLDER] = "1"
     return env
 
 
@@ -352,7 +355,7 @@ def session_worker_limits():
     return _apply
 
 
-def _popen_group(argv: list[str]) -> subprocess.Popen:
+def _popen_group(argv: list[str] | str, **more) -> subprocess.Popen:
     """Spawn with the child at the head of its own process group/job.
 
     So a timeout can kill the child AND its descendants. Without this, killing
@@ -364,7 +367,71 @@ def _popen_group(argv: list[str]) -> subprocess.Popen:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    return subprocess.Popen(argv, **kwargs)
+    return subprocess.Popen(argv, **kwargs, **more)
+
+
+def batch_command(argv: list[str], shell: str, cwd: str | None = None) -> str:
+    """The command line that runs the batch file `argv[0]` through `shell` in
+    `cwd`, or an OSError when it would not get what `argv` says.
+
+    A path inside `cwd` is passed relative to it, also behind an option
+    (`-I<cwd>/..`), so the name of the work folder does not matter. The binary's
+    side is `batch_command_tail` in platform/mod.rs, with the reason for each switch.
+    """
+    # Compared with one kind of slash. That changes no length, so a position in
+    # `flat` is the same position in the word.
+    inside = cwd.replace("/", "\\").rstrip("\\") + "\\" if cwd else ""
+    if inside.startswith("\\\\"):
+        # cmd.exe would go on in the Windows folder instead.
+        raise OSError(errno.EINVAL, f"{argv[0]} is a batch file, and Windows cannot "
+                                    f"start one in the network folder {cwd!r}")
+    words = []
+    for nr, word in enumerate(argv):
+        while nr and inside and (at := word.replace("/", "\\").find(inside)) >= 0:
+            word = word[:at] + word[at + len(inside):]
+        bad = registry.unsafe_for_batch(word)
+        if bad:
+            raise OSError(errno.EINVAL, f"{argv[0]} is a batch file, and Windows cannot "
+                                        f"safely pass it {word!r}, which contains {bad!r}")
+        slashes = len(word) - len(word.rstrip("\\"))
+        words.append(f'"{word}{chr(92) * slashes}"')
+    return f'"{shell}" /d /e:on /v:off /s /c "{" ".join(words)}"'
+
+
+def _system_folder() -> str:
+    """Windows' own folder of system programs, as Windows names it. What codecalc
+    starts from there is named by its whole path."""
+    import ctypes
+    folder = ctypes.create_unicode_buffer(260)
+    if not 0 < ctypes.windll.kernel32.GetSystemDirectoryW(folder, 260) < 260:
+        raise OSError("the Windows system folder has no name")
+    return folder.value
+
+
+def startable(argv: list[str], cwd: str, env: dict) -> dict:
+    """The arguments of subprocess that start `argv` in `cwd` with `env`."""
+    if not IS_WINDOWS or not registry.is_batch_file(argv[0]):
+        return {"args": argv, "cwd": cwd, "env": env}
+    shell = _system_folder() + "\\cmd.exe"
+    # COMSPEC: a batch file starts its own helpers through it (`for /f`).
+    return {"args": batch_command(argv, shell, cwd), "executable": shell,
+            "cwd": cwd, "env": {**env, "COMSPEC": shell}}
+
+
+@contextlib.contextmanager
+def empty_folder():
+    """A folder to ask a runtime for its version in. A runtime check does not look
+    in the current folder. Without a place to make one, a folder that no project
+    lives in."""
+    try:
+        folder = tempfile.mkdtemp(prefix="codecalc-probe-")
+    except OSError:
+        yield _system_folder() if IS_WINDOWS else "/"
+        return
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -394,7 +461,7 @@ def _kill_group(proc: subprocess.Popen) -> None:
         # /T kills the tree, /F forces it. Spawned with CREATE_NEW_PROCESS_GROUP
         # so the child is the root of its own tree rather than ours.
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            subprocess.run([_system_folder() + "\\taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
             # Fall back to direct proc.kill() below if taskkill fails or times out.
@@ -451,7 +518,7 @@ def _reap_group(proc: subprocess.Popen) -> None:
     """
     if IS_WINDOWS:
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            subprocess.run([_system_folder() + "\\taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
             # Tree reap after exit is best-effort; child already terminated.
@@ -722,8 +789,6 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         # without CREATE_NEW_PROCESS_GROUP here the payload was never
         # actually made the root of its own process tree there at all.
         popen_kwargs: dict = {
-            "cwd": cwd,
-            "env": _env(pythonpath, extra_env),
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
@@ -733,7 +798,8 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             popen_kwargs["start_new_session"] = True
-        proc = subprocess.Popen(argv, **popen_kwargs)
+        proc = subprocess.Popen(**startable(argv, cwd, _env(pythonpath, extra_env)),
+                                **popen_kwargs)
         out_reader = _BoundedDrain(proc.stdout, max_output_bytes)
         err_reader = _BoundedDrain(proc.stderr, max_output_bytes)
         # The two drain threads are held separately as well as in `threads`.

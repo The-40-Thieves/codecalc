@@ -3376,7 +3376,6 @@ def _doctor(as_json: bool = False, deep: bool = False) -> int:
     is the MCP transport, so anything printed during a normal run corrupts the
     protocol stream. This path never starts the server.
     """
-    import shutil
     import sys
 
     rep = doctor.report(deep=deep)
@@ -3578,8 +3577,8 @@ def _doctor(as_json: bool = False, deep: bool = False) -> int:
     # Absolute paths, because the whole point is that it can be pasted. A
     # relative one resolves against the CLIENT's working directory, which is
     # not something the person pasting it controls or can easily predict.
-    exe = shutil.which("codecalc") or sys.executable
-    args = [] if shutil.which("codecalc") else ["-m", "codecalc"]
+    exe = registry.server_which("codecalc") or sys.executable
+    args = [] if registry.server_which("codecalc") else ["-m", "codecalc"]
     print("\n  MCP client config (copy into your client's JSON):")
     print(json.dumps({"mcpServers": {"codecalc": {"command": exe, "args": args}}},
                      indent=2))
