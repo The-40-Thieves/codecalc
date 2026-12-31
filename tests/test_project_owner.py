@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import uuid
+from typing import ClassVar
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO_ROOT / "tests"), str(REPO_ROOT)]
@@ -195,7 +196,7 @@ for command in ("judge", "record"):
 def saves_first(exc: BaseException):
     def work(_: object) -> int:
         with owner._saving("the verdicts"):
-            pass
+            owner._saved.append("the verdicts")
         raise exc
     return work
 
@@ -205,6 +206,39 @@ for exc in (KeyboardInterrupt(), Unavailable("the connection was lost"), Runtime
         code = owner.main(["judge"])
     check(f"stopped after it saved, by {type(exc).__name__}: it does not deny that", code == 1 and "the verdicts had been saved" in said.getvalue()
           and "saved nothing" not in said.getvalue() and "Nothing was saved" not in said.getvalue(), said.getvalue())
+
+
+def refused_and_stopped(*results: object) -> str:
+    """What `judge` says that gets these answers from the record, and is stopped at the first line about them."""
+    works = [owner._Work(waiting("in/port.py"), {"name": f"f{n}", "file_path": "f.py"}, None, "ann") for n in range(len(results))]
+    answers = iter([(uuid.uuid4(), works, [], 0), list(results)])
+
+    class Fake:
+        languages: ClassVar = {"node": "22"}
+
+        def run(self, _: object) -> object:
+            return next(answers)
+
+        def disconnect(self) -> None:
+            pass
+
+    def say(text: str) -> None:
+        if not text.startswith("Nothing is saved"):
+            raise KeyboardInterrupt
+    with swapped(owner, "_judge_one", lambda *_: (owner.Judged("passed", 1, 1, 0, True, False, None, False), "", None)), \
+            swapped(owner, "_until_full", lambda _: 0), \
+            swapped(owner, "_main_judge", lambda _: owner.judge(Fake(), Fake(), folder, say=say)), \
+            contextlib.redirect_stderr(io.StringIO()) as said:  # fmt: skip
+        owner.main(["judge"])
+    return said.getvalue()
+
+
+MATCHED = claims.CheckResult("settled", "matched")
+for results, wanted in (((MATCHED, MATCHED), "the verdicts had been saved"), ((MATCHED, "no such job"), "1 of 2 verdicts had been saved"),
+                        (("no such job", "no such job"), "saved nothing")):  # fmt: skip
+    said = refused_and_stopped(*results)
+    check(f"stopped after the record took {sum(r is MATCHED for r in results)} of 2 runs: {wanted}", wanted in said
+          and ("had been saved" in said) == ("saved nothing" not in said), said)
 check("... and the next command starts afresh", "saved nothing" in said_by_main("judge", KeyboardInterrupt()))
 
 
@@ -445,18 +479,6 @@ check("recording again keeps what it calls, its position and its rule for floats
 code, said = at_terminal([*RECORD, "--replace", "--no-calls", "--position", "0", "--ulps", "0"], [(ASKED, KEY), (SAVE, "drop 1"), (SAVE, "yes")])
 check("... unless it is told otherwise", code == 0 and settings() == [(0, "0", 0)], (settings(), said[-2000:]))
 query(url, "delete from codecalc.units where name = 'helper' returning 1")
-# A path that somebody else's program wrote with another spelling.
-query(url, "update codecalc.units set file_path = './src//twice.py' returning 1")
-code, said = at_terminal([*RECORD, "--replace"], [(ASKED, KEY), (SAVE, "drop 1"), (SAVE, "yes")])
-check("a function whose path is spelled in another way is the same one", code == 0
-      and query(url, "select id, file_path from codecalc.units") == [(main_unit, "./src//twice.py")], said[-2000:])
-with db.transaction() as tx:
-    record.put_unit(tx, project, name="twice_or_zero", params=["int"], returns="int", float_rule=FloatRule(), file_path="src/./twice.py",
-                    git_commit="a" * 40, source_hash="sha256:" + "1" * 64)
-code, said = at_terminal(RECORD, [(ASKED, KEY)])
-check("... and if there are two, it says so and touches neither", code == 1 and "several times for one file" in said, said[-2000:])
-query(url, "delete from codecalc.units where file_path = 'src/./twice.py' returning 1")
-query(url, "update codecalc.units set file_path = 'src/twice.py' returning 1")
 visible, hidden = tables()
 cases = query(url, "select input, expected from codecalc.cases union all select input, expected from codecalc.hidden_cases where origin <> 'trap'")
 again = ["./src//twice.py" if part == "src/twice.py" else part for part in RECORD]

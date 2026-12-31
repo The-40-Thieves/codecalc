@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from decimal import Decimal
+from pathlib import PurePosixPath
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -146,6 +147,11 @@ def seen(tx: Tx, member_id: UUID) -> None:
         raise NotFound("this machine is no longer a member of the project; join again")
 
 
+def tidy_path(path: str) -> str:
+    """The one spelling of a path that `put_unit` takes: ./a//b.py is a/b.py."""
+    return str(PurePosixPath(path)) if path else path
+
+
 def put_unit(tx: Tx, project_id: UUID, *, name: str, params: Iterable[str], returns: str,
              float_rule: FloatRule, file_path: str, git_commit: str, source_hash: str, position: int = 0,
              depends_on: Iterable[UUID] = ()) -> UUID:
@@ -154,7 +160,14 @@ def put_unit(tx: Tx, project_id: UUID, *, name: str, params: Iterable[str], retu
     replaces the list. For an owner, through OwnerDatabase.run: it writes to the
     unit's jobs, and a guest may hold one of them locked. A changed source also clears not_recordable_reason and
     unexercised, which were measured on the old one. Its cases stay, but nothing
-    of the unit is handed out or matched until they are recorded again."""
+    of the unit is handed out or matched until they are recorded again.
+
+    The path is part of what a unit is known by, so there is one spelling for each:
+    ValueError for any that is not `tidy_path`, or not a path from the repository's folder on."""
+    if file_path in ("", ".") or file_path.startswith("/") or ".." in PurePosixPath(file_path).parts:
+        raise ValueError(f"file_path has to lead from the repository's folder to a file, without ..: not {file_path!r:.200}")
+    if file_path != (tidy := tidy_path(file_path)):
+        raise ValueError(f"file_path has to be written {tidy!r:.200}, not {file_path!r:.200}")
     wanted = list(dict.fromkeys(depends_on))
     # The project first, as in claims._lock: one match or change of calls at a time.
     tx.execute("select 1 from codecalc.projects where id = %s for no key update", project_id)

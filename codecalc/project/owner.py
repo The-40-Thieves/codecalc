@@ -280,7 +280,7 @@ class _Work:
     calls: tuple[str, ...] = ()
 
     def fits(self, only: str | None, language: str | None) -> bool:
-        place = f"{_tidy(self.unit['file_path'])}:{self.unit['name']}"
+        place = f"{self.unit['file_path']}:{self.unit['name']}"
         return only in (None, place) and language in (None, self.check.language)
 
     def __str__(self) -> str:
@@ -384,6 +384,8 @@ def judge(db: keys.OwnerDatabase, runner: confined.Runner, repository: Path, *, 
         time.sleep(_until_full(time.monotonic() - began))
         with _saving("the verdicts"):
             saved = db.run(lambda tx: _save_all(tx, project_id, runner.languages, done))
+            if kept := sum(not isinstance(result, str) for result in saved):
+                _saved.append("the verdicts" if kept == len(saved) else f"{kept} of {len(saved)} verdicts")
         for (work, judged, *_), result in zip(done, saved, strict=True):
             if isinstance(result, str):
                 left.append((work, result))
@@ -410,9 +412,10 @@ def _saving(what: str) -> Iterator[None]:
     try:
         yield
     except KeyboardInterrupt:
+        if _saved:
+            raise
         raise TimedOut(f"stopped while it saved, so {what} may be saved or not, all or none. Give the command again to "
                        "see") from None
-    _saved.append(what)
 
 
 def _until_full(passed: float) -> float:
@@ -537,27 +540,11 @@ def _depends_on(tx: Tx, project_id: UUID, names: Iterable[str]) -> tuple[UUID, .
     for name in names:
         path, _, function = name.rpartition(":")
         found = tx.value("select id from codecalc.units where project_id = %s and file_path = %s and name = %s",
-                         project_id, _as_recorded(tx, project_id, _tidy(path), function), function)
+                         project_id, record.tidy_path(path), function)
         if found is None:
             raise NotFound(f"the project has no function {_plain(name)}. Record it first, as path:name")
         out.append(found)
     return tuple(out)
-
-
-def _tidy(path: str) -> str:
-    """One spelling for each file, since the path is part of what a function is known by: ./a//b.py is a/b.py."""
-    return str(PurePosixPath(path)) if path else path
-
-
-def _as_recorded(tx: Tx, project_id: UUID, path: str, function: str) -> str:
-    """`path` (_tidy) in the spelling that this function has in the project. These
-    commands write only tidy ones, but record.put_unit takes any."""
-    found = [row["file_path"] for row in tx.rows("select file_path from codecalc.units where project_id = %s and name = %s "
-                                                 "order by file_path", project_id, function) if _tidy(row["file_path"]) == path]
-    if len(found) > 1:
-        raise ChooseOne(f"the project has {_plain(function)} several times for one file: {', '.join(map(_plain, found))}. "
-                        "Only one of them can be meant, so remove the others first")
-    return found[0] if found else path
 
 
 _HELP = ("yes: save exactly this. no: save nothing. drop 3 5: leave out these cases. "
@@ -703,7 +690,7 @@ def _place(name: str | None) -> str | None:
     if name is None:
         return None
     path, _, function = name.rpartition(":")
-    return f"{_tidy(path)}:{function}"
+    return f"{record.tidy_path(path)}:{function}"
 
 
 def _say_languages(runner: confined.Runner) -> None:
@@ -715,7 +702,7 @@ def _main_record(args: argparse.Namespace) -> int:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise NotHere("this command shows cases that agents must not see, so it works only at a terminal")
     repository = args.repo.resolve(strict=True)
-    args.file = _tidy(args.file)
+    args.file = record.tidy_path(args.file)
     data = _read_inside(repository, args.file)
     if data is None:
         raise CodeNotHere(f"{_plain(args.file)} is not a file inside {repository}. Give its path from that folder on, not "
@@ -729,9 +716,8 @@ def _main_record(args: argparse.Namespace) -> int:
     with _opened(language=args.language) as (db, _):
         def begin(tx: Tx) -> tuple[recording.Unit, recording.SavedSplit, recording.Recorded]:
             project_id = record.project(tx, args.project)["id"]
-            path = _as_recorded(tx, project_id, args.file, args.function)
-            seen = recording.recorded(tx, project_id, path, args.function)
-            unit = recording.Unit(project_id, spec, path, commit, record.source_hash(text),
+            seen = recording.recorded(tx, project_id, args.file, args.function)
+            unit = recording.Unit(project_id, spec, args.file, commit, record.source_hash(text),
                                   seen.position if args.position is None else args.position,
                                   seen.depends_on if args.calls is None else _depends_on(tx, project_id, args.calls))
             return unit, recording.saved_split(tx, unit), seen
@@ -748,6 +734,7 @@ def _main_record(args: argparse.Namespace) -> int:
         try:
             with _saving("the cases"):
                 done = db.run(lambda tx: recording.save(tx, confirmed, replace_existing=args.replace, seen=seen))
+                _saved.append("the cases")
         except recording.ExistingCases as exc:
             raise CodeNotHere(f"{exc.count} recorded case(s) are not in this list. Nothing was saved. "
                               "Give the command with --replace to remove them") from None
