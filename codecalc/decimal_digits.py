@@ -18,7 +18,8 @@ digits, and as a whole number it could not be written down. Such a value is
 `_LOST`: never computed, and taken to have no last digit.
 
 Not noticed: digits lost where a symbol cancels first, as in
-`(10.0**30 + x - x + 1 - 10.0**30) % 7`, because a symbol has no exact value.
+`(10.0**30 + x - x + 1 - 10.0**30) % 7`, because a symbol has no exact value; and a difference of irrational values past
+their 400th digit, as in `(sqrt(2.0) + 10**-410 - sqrt(2.0))*10**420 % 7`.
 """
 
 from __future__ import annotations
@@ -229,7 +230,7 @@ _KNOWN = {
     "gamma": _on_whole_numbers(lambda n: _factorial(n - 1)),
     "sign": lambda a: Fraction((_real(a) > 0) - (_real(a) < 0)), "re": lambda a: a,
     "root": lambda a, n: _power(a, _divide(Fraction(1), n)),
-    "Abs": lambda a: abs(a), "Min": lambda *a: min(a, key=_real), "Max": lambda *a: max(a, key=_real),
+    "Abs": abs, "Min": lambda *a: min(a, key=_real), "Max": lambda *a: max(a, key=_real),
     # The digits asked for do not change which number was meant.
     "N": lambda a, digits=None: a, "Float": lambda a, digits=None: a,
     "ln": _through("log"),
@@ -346,8 +347,8 @@ class Watch:
             self._walk(self._tree)
         except Exception:
             return _sentence(["an operation here"], sure=False)
-        found = list(dict.fromkeys(self._wrong or self._unsure))
-        return _sentence(found, sure=bool(self._wrong)) if found else None
+        found = list(dict.fromkeys(self._wrong + self._unsure))
+        return _sentence(found, sure=not self._unsure) if found else None
 
     def _walk(self, node) -> tuple:
         """`(exact value, whether a decimal went into it)`, checking every

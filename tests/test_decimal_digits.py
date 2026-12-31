@@ -92,6 +92,8 @@ for expr in ("floor(8.2*100/(1+x-x))", "floor(diff(0.29*x*100,x))", "floor(Sum(0
 # Its digits take SymPy most of a second for each term. The check must not work
 # them out again: that is what the time limit then ended.
 integral = "Integral(gamma(x+1)*sin(x**3),(x,0,3))"
+r = ev(f"floor(0.29*100) + floor(0.1+{integral})")
+check("one wrong and one not checked: the note does not call both wrong", noted(r) and SAYS in r["note"], f"-> {r}")
 asked = []
 held = decimal_digits._worked_out
 decimal_digits._worked_out = lambda value: asked.append(value) or held(value)
