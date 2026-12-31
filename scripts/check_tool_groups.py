@@ -147,13 +147,14 @@ print(f"ok   groups: all {len(declared)} declared tool(s) name one of the {len(g
 # ── live check: the DEFAULT (unset CODECALC_TOOLS) registers every declared tool ────────────
 env = dict(os.environ)
 env.pop("CODECALC_TOOLS", None)
+env["PYTHONIOENCODING"] = "utf-8"  # read back as such below
 _PROBE = (
     "from codecalc import server\n"
     "print(f'REGISTERED {len(server.mcp._tool_manager._tools)}')"
 )
 proc = subprocess.run(
     [sys.executable, "-c", _PROBE],
-    cwd=REPO, env=env, capture_output=True, text=True, timeout=180,
+    cwd=REPO, env=env, capture_output=True, encoding="utf-8", timeout=180,
 )
 if proc.returncode != 0:
     fail(
