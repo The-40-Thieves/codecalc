@@ -469,8 +469,6 @@ def run_guarded(fn, *args, cpu_seconds: int = DEFAULT_CPU_SECONDS,
     limits = rlimits.ChildLimits(**wanted)
     outcome = _run_forked(fn, args, kwargs, limits, cpu_seconds, memory_mb, wall_seconds)
     notes = limits.unenforced()
-    if memory_mb > 0 and sys.platform == "darwin":
-        notes.append(rlimits.MEMORY_NOT_ENFORCED_ON_MACOS)
     return {**outcome, "unenforced": notes} if notes else outcome
 
 

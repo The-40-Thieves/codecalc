@@ -37,9 +37,11 @@ class ChildLimits:
     def __init__(self, **wanted: int) -> None:
         self._limits: list[tuple[int, int, str]] = []
         self._lowered: list[str] = []
+        self._skipped: list[str] = []
         for name, value in wanted.items():
             constant, label = _KINDS[name]
             if name == "memory_bytes" and sys.platform == "darwin":
+                self._skipped.append(MEMORY_NOT_ENFORCED_ON_MACOS)
                 continue
             kind = getattr(resource, "RLIMIT_" + constant)
             hard = resource.getrlimit(kind)[1]
@@ -63,4 +65,5 @@ class ChildLimits:
         """What to put in a result's `unenforced`. Empty where all were set."""
         failed = [label for i, (_, _, label) in enumerate(self._limits) if self._failed[i]]
         return ([f"{label}_not_set" for label in failed]
-                + [f"{label}_clamped_to_hard_rlimit" for label in self._lowered if label not in failed])
+                + [f"{label}_clamped_to_hard_rlimit" for label in self._lowered if label not in failed]
+                + self._skipped)

@@ -372,6 +372,18 @@ if executor._rust:
 else:
     skip("workspace-session ceilings", "no native executor built")
 
+# ═══ 4b. the Node worker's output cap counts bytes, as the others do ═══════
+if "node" in WORKER_LANGS:
+    s = sessions.start("node")["session_id"]
+    try:
+        r = sessions.execute(s, "process.stdout.write('a' + '\\u{1F600}'.repeat(32768))", timeout=20)
+        kept = (r.get("stdout") or "").removesuffix("\n...[truncated]")
+        check("Node output of 128 KiB in few characters is cut at 64 KiB, between characters",
+              r.get("output_truncated") is True and kept == "a" + "\U0001f600" * 16383,
+              f"-> {len(kept.encode())} bytes, {kept[-3:]!a}, {r.get('verdict')}")
+    finally:
+        sessions.stop(s)
+
 # ═══ 5. a session worker runs under the same rlimits as the sandbox ═══════
 # Measured before the fix: RLIMIT_AS, RLIMIT_CPU and RLIMIT_FSIZE all unlimited
 # and RLIMIT_NPROC at the system default of 95498, against 1559 sandboxed.
@@ -383,7 +395,11 @@ if os.name != "nt" and "python3" in WORKER_LANGS:
                                 "    print(n, resource.getrlimit(getattr(resource,n))[0])\n")
         out = r.get("stdout") or ""
         vals = dict(line.split() for line in out.strip().splitlines() if line)
-        for name in ("RLIMIT_AS", "RLIMIT_NPROC", "RLIMIT_FSIZE"):
+        # macOS ignores RLIMIT_AS, so it is not set there and the result says so.
+        memory = "memory_limit_not_enforced_on_macos" in r.get("unenforced", [])
+        check("a session names the memory limit only where there is none",
+              memory is (sys.platform == "darwin"), f"-> {r.get('unenforced')}")
+        for name in ("RLIMIT_NPROC", "RLIMIT_FSIZE") + (() if memory else ("RLIMIT_AS",)):
             check(f"session worker has a real {name}",
                   vals.get(name, "-1") != "-1", f"-> {vals.get(name)}")
         # NOT equality with a freshly computed nproc_limit(): that measures the
