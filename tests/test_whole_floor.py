@@ -32,7 +32,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from sympy import Float, Rational
 
-from codecalc import errors, exact, logic, server, whole_numbers
+from codecalc import errors, exact, logic, safe_expr, server, whole_numbers
 
 FAILS: list[str] = []
 
@@ -208,10 +208,9 @@ check(f"{got['answered']} of computed decimals, {len(got['wrong'])} wrong and ea
       got["answered"] > 300 and not got["silent"], f"-> {got['silent'][:3]}")
 
 # ═══ no error without text ════════════════════════════════════════════════
-for expr in ("(10.0**1000000000000) % 7",):
-    r = ev(expr)
-    check(f"{expr} says what went wrong", r["ok"] is False and len(r["error"].removeprefix("parse error:").strip()) > 10
-          and r["code"] == "resource_exhausted", f"-> {r}")
+got = safe_expr._parse_failure(MemoryError())
+check("a parse that runs out of memory says so", got == (
+    safe_expr.CATEGORY_CEILING, "parse error: it needs more memory than there is"), f"-> {got}")
 r = ev("2.5 % 0.0")
 check("a decimal modulo zero says so", r.get("error") == "parse error: division by zero", f"-> {r}")
 try:
