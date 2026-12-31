@@ -146,7 +146,13 @@ def tag_version() -> str | None:
     ref = os.environ.get("GITHUB_REF", "")
     if not ref.startswith("refs/tags/"):
         return None
-    return ref.removeprefix("refs/tags/").lstrip("v")
+    tag = ref.removeprefix("refs/tags/")
+    # Exactly one `v`. `lstrip("v")` took all of them, or none: `vv0.13.0` and
+    # `0.13.0` both read as 0.13.0.
+    if not tag.startswith("v"):
+        fail(f"the tag is {tag!r}; a release tag is v<version>")
+        return None
+    return tag.removeprefix("v")
 
 
 def init_version() -> str | None:
@@ -292,7 +298,7 @@ sources: dict[str, str | None] = {
 tag = tag_version()
 if tag is not None:
     sources["git tag"] = tag
-else:
+elif not os.environ.get("GITHUB_REF", "").startswith("refs/tags/"):
     print("note not running on a tag; the tag/manifest comparison is skipped "
           "(GITHUB_REF is not refs/tags/*)")
 
