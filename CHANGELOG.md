@@ -87,6 +87,12 @@ behind it.
 
 ### Security
 
+- **The secret scan covers the history as well as the tree (`.github/workflows/ci-security.yml`):** a credential that was committed and removed again is found too.
+
+- **The base images of the strict executor image are pinned by digest (`docker/executor.Dockerfile`):** both `FROM` lines name the multi-architecture index they were read from, so a build uses the bases that were reviewed.
+
+- **Uploads to PyPI and crates.io run from a version tag only (`.github/workflows/release.yml`):** a dispatch from a branch skips them, and each first checks that the tag names the version in the tree. An update of the MCP Registry, alone too, also needs the tag. The TestPyPI rehearsal runs from any ref.
+
 - **OAuth JWKS outage backoff & fresh strict executor image lock (`codecalc/auth/oauth_verifier.py`, `docker/executor-image.lock`, THE-1503):**
   - Added application-level failure backoff (`jwks_failure_backoff_s = 30.0`) and shorter outbound fetch timeout (`jwks_timeout_s = 10.0`) in `JWTTokenVerifier` (`_backoff_client`) so unknown-`kid` floods cannot hammer an unreachable JWKS endpoint while cached known-`kid` tokens continue verifying offline.
   - Pinned the rebuilt multi-arch `ghcr.io/the-40-thieves/codecalc-exec` digest (`sha256:57c02206385826ed99b5c8c940b34457f82287b06d8340c598f6c66c0e0fbbdb`) in `docker/executor-image.lock`.
@@ -151,6 +157,7 @@ behind it.
 
 ### Fixed
 
+- **Bash and Python loops without a grammar (THE-2221):** where no tree-sitter grammar is installed, `analyze_complexity` now counts loops in these two languages by following the code instead of by patterns. A `#` inside a Bash word or expansion no longer hides the loops after it; loop words in arguments, here-documents, arrays and `case` patterns are not counted; loops one after another on a line are not nested. In Python, every clause of a comprehension nests whatever its line layout, and two comprehensions on one line do not. Recursion is no longer guessed for Bash.
 - **Line breaks on Windows (THE-2234):** a program run by the native executor now reads stdin with the line breaks the caller gave. Every LF used to arrive as CR LF, and CR LF as CR CR LF. This applies to `execute_code`, `execute_code_stream` and every tool that passes stdin. The Python fallback now also writes the program's source with the caller's line breaks.
 - **Recovery removes only the dependency folders that codecalc makes (`codecalc/run_supervisor.py`, THE-2224):** a run record that names any other folder is reported once and the folder is left. Left-over folders of older versions are still removed.
 - **`verify_optimization` shows the run that differed (THE-2222):** where the original does not repeat its own output at a timed size, the case shows its first run and the one that differed, with that run's own status. It showed the candidate's run, which can look the same. Both sides show the part around the first difference, and the reason says where that is and how the run ended. Verdicts do not change. `min_inputs` is described as counting different inputs.
