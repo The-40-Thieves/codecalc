@@ -963,6 +963,29 @@ finally:
         del doctor._PROBE_TIMEOUT_S["lua"]
     else:
         doctor._PROBE_TIMEOUT_S["lua"] = _saved_limit
+# Output without end is not kept until the time limit, and only the beginning is read.
+(_there / "much").write_text(("y" * 99 + "\n") * 5000, encoding="utf-8")
+if os.name == "nt":
+    _show = f'@type "{_there}\\much"\r\n'
+    _checks = {"ends": f"@echo version 7\r\n{_show}", "does not": f":again\r\n{_show}@goto again\r\n"}
+else:
+    _show = f'{shutil.which("cat", path=os.defpath + os.pathsep + "/usr/bin")} "{_there}/much"\n'
+    _checks = {"ends": f"#!/bin/sh\necho version 7\n{_show}",
+               "does not": f"#!/bin/sh\nwhile :; do {_show}done\n"}
+for _how, _text in _checks.items():
+    (_there / "lua.bat").write_bytes(_text.encode())
+    _t0 = time.monotonic()
+    _got = doctor._probe_version("lua", str(_there / "lua.bat"))
+    _t0 = time.monotonic() - _t0
+    check(f"a version check of a program that writes much and {_how}: "
+          + ("its first line counts" if _how == "ends" else "ended early, and no evidence"),
+          _got[0] == "version 7" if _how == "ends"
+          else _t0 < 4 and "more than 1 MiB" in (_got[1] or "") and _got[2:4] == (False, True),
+          f"-> {_t0:.1f}s {_got}")
+(_there / "lua.bat").write_bytes(_checks["ends"].encode())
+_got = len(doctor._run_check([str(_there / "lua.bat")], 30).stdout)
+check("...and only the beginning is read", 0 < _got <= 65536, f"-> {_got}")
+(_there / "much").unlink()
 _got = set(pathlib.Path(tempfile.gettempdir()).glob("codecalc-probe-*")) - _probe_folders
 check("...and its folder is removed", not _got, f"-> {_got}")
 _saved_tmp = tempfile.tempdir
@@ -1047,13 +1070,16 @@ if os.name == "nt":
         check("...and an install, from the path of a run",
               packages._manager("uv") == str(_then / "uv.exe"), f"-> {packages._manager('uv')}")
         # The direct start by name finds a .exe whatever PATHEXT says.
-        _saved_pathext = os.environ["PATHEXT"]
+        _saved_pathext = os.environ.get("PATHEXT")
         os.environ["PATHEXT"] = ".CMD;.BAT"
         try:
             _got = (runtimes._run(["mise"]).spawned, runtimes._on_path("mise"),
                     packages._manager("uv"), registry.which("uv"))
         finally:
-            os.environ["PATHEXT"] = _saved_pathext
+            if _saved_pathext is None:
+                del os.environ["PATHEXT"]
+            else:
+                os.environ["PATHEXT"] = _saved_pathext
         check("...and each of them when PATHEXT names no .EXE",
               _got == (True, True, str(_then / "uv.exe"), str(_first / "uv.cmd")), f"-> {_got}")
         os.environ["CODECALC_RUNTIME_PATH"] = str(_first)

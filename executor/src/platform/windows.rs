@@ -905,7 +905,8 @@ fn rights_given(sid: PSID, path: &Path) -> io::Result<(u32, u32)> {
             continue;
         };
         // From the pointer: the SID is longer than the struct says.
-        let ace_sid = unsafe { &raw const (*ace).SidStart } as PSID;
+        let sid_at = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        let ace_sid = ace.wrapping_byte_add(sid_at) as PSID;
         if unsafe { EqualSid(ace_sid, sid) } == 0 {
             continue;
         }
