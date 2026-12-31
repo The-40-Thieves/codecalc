@@ -27,6 +27,7 @@ import json
 import math
 import os
 import platform
+import select
 import shutil
 import signal
 import stat
@@ -452,8 +453,111 @@ def startable(argv: list[str], cwd: str, env: dict) -> dict:
             "cwd": cwd, "env": {**env, "COMSPEC": shell}}
 
 
+def has_exited(proc: subprocess.Popen, timeout: float | None = None) -> bool:
+    """Whether the child has ended, waiting up to `timeout` seconds for that
+    (None: however long it takes), WITHOUT collecting it.
+
+    Collecting a child frees its number, which is also its group's. Once the
+    group is empty the system may give that number to another process, so a
+    group is signalled between this and `proc.wait()`, never after. Where the
+    child cannot be watched, or something else collects it, `returncode` is set
+    on return and what it left running has been ended here. On Windows the open
+    handle keeps the number, so there it may be collected here.
+    """
+    if IS_WINDOWS or proc.returncode is not None:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+    try:
+        if hasattr(select, "kqueue"):
+            return _exit_seen_by_kqueue(proc.pid, timeout)
+        if hasattr(os, "waitid"):
+            return _exit_seen_by_waitid(proc.pid, timeout)
+    except ChildProcessError:
+        # The system collected it, as where SIGCHLD is ignored, or the program
+        # that uses this package did.
+        _kill_leftovers(proc.pid)
+        proc.poll()  # notes that it is gone, so nothing signals the number later
+        return True
+    except OSError:
+        pass  # no watch to be had, as on a Python that has neither
+    # Collecting it is the only other way to know.
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    _kill_leftovers(proc.pid)
+    return True
+
+
+def _kill_leftovers(pgid: int) -> None:
+    """SIGKILL what is left of a group whose first process is already collected.
+
+    The system gives no process a number that a group still uses. So while no
+    process has it, a group that does is the one the collected child left. One
+    case remains: a host program that collects children itself, and a new group
+    with this number whose own first process has ended too.
+    """
+    try:
+        os.kill(pgid, 0)
+    except ProcessLookupError:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
+    except PermissionError:
+        pass  # somebody else's process has it by now
+
+
+def _exit_seen_by_waitid(pid: int, timeout: float | None) -> bool:
+    options = os.WEXITED | os.WNOWAIT
+    if timeout is None:
+        os.waitid(os.P_PID, pid, options)
+        return True
+    deadline, nap = time.monotonic() + timeout, 0.0005
+    while os.waitid(os.P_PID, pid, options | os.WNOHANG) is None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        nap = min(nap * 2, left, 0.05)
+        time.sleep(nap)
+    return True
+
+
+def _still_uncollected(pid: int) -> None:
+    """kqueue says ESRCH both for a child that has ended and for a number that
+    nobody has. Only the first answers signal 0."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        raise ChildProcessError(errno.ECHILD, os.strerror(errno.ECHILD)) from None
+
+
+def _exit_seen_by_kqueue(pid: int, timeout: float | None) -> bool:
+    """For macOS, where Python has no `os.waitid` before 3.13. Raises
+    ChildProcessError, as `waitid` does, if the child was collected."""
+    watch = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                          flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                          fflags=select.KQ_NOTE_EXIT)
+    with contextlib.closing(select.kqueue()) as queue:
+        try:
+            events = queue.control([watch], 1, timeout)
+        except ProcessLookupError:
+            _still_uncollected(pid)
+            return True
+    for event in events:
+        if event.flags & select.KQ_EV_ERROR and event.data == errno.ESRCH:
+            _still_uncollected(pid)
+        elif event.flags & select.KQ_EV_ERROR and event.data:
+            raise OSError(event.data, os.strerror(event.data))
+    return bool(events)
+
+
 def _kill_group(proc: subprocess.Popen) -> None:
     """Kill the child AND anything it spawned.
+
+    Leaves the child uncollected on POSIX, so that `_reap_group` may follow:
+    the caller collects it. Does nothing there to one already collected.
 
     Killing only the direct child orphans its tree, which is how a "timed out"
     run leaves work running on the host. There is no portable primitive for
@@ -465,13 +569,14 @@ def _kill_group(proc: subprocess.Popen) -> None:
     # SIGKILL follows as the backstop, and PR_SET_PDEATHSIG covers the child
     # itself if we never get to send anything.
     if not IS_WINDOWS:
+        ended = has_exited(proc, 0)
+        if proc.returncode is not None:
+            return
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            try:
-                proc.wait(timeout=3)
-                return
-            except subprocess.TimeoutExpired:
-                pass
+            if not ended:  # else what it left running gets SIGKILL at once
+                os.killpg(proc.pid, signal.SIGTERM)
+                if has_exited(proc, 3):
+                    return
         except (ProcessLookupError, PermissionError, OSError):
             # Group may already have exited; fall through to unconditional SIGKILL below.
             pass
@@ -496,9 +601,8 @@ def _kill_group(proc: subprocess.Popen) -> None:
         # Nothing in the group to signal; the process itself is signalled below.
         pass
     try:
-        # By its own pid as well. `kill()` polls first, so it never signals a
-        # pid that has already been reaped.
-        proc.kill()
+        # By its own pid as well. Not `proc.kill()`, which may collect it.
+        os.kill(proc.pid, signal.SIGKILL)
     except OSError:
         # Process already terminated.
         pass
@@ -518,21 +622,15 @@ def _reap_group(proc: subprocess.Popen) -> None:
     process it wants to shut down cleanly. By the time THIS runs there is
     nothing left to be graceful with — proc has already exited — so it goes
     straight to SIGKILL rather than reusing `_kill_group`'s TERM-then-wait
-    dance: `proc.wait()` on an already-reaped child returns immediately
-    regardless of whether the signal reached anything, so that escalation
-    logic can never actually reach its own SIGKILL fallback here, and a
-    descendant that ignored SIGTERM would survive. Calling this after
-    `_kill_group` already ran (the timeout path) is a harmless
-    no-op: the group is already empty, and killpg on an empty group just
-    raises ProcessLookupError, caught below.
+    dance, which ends as soon as proc has exited: a descendant that ignored
+    SIGTERM would survive. After `_kill_group` (the timeout path) it is needed
+    for the same reason, and harmless where nothing is left.
 
     `proc.pid` IS the process group id: `start_new_session=True` at spawn (or
     `CREATE_NEW_PROCESS_GROUP` on Windows) makes this child a new session/job
-    leader, so pgid == pid by construction. That is what makes this safe to
-    call after `proc.wait()` has already reaped the leader on the normal-exit
-    path — `os.getpgid(proc.pid)` would raise ProcessLookupError on an
-    already-reaped pid before the signal was ever sent; the numeric id needs
-    no live process to look up.
+    leader, so pgid == pid by construction. The number is only ours until the
+    leader is collected, so call this BEFORE `proc.wait()`, once `has_exited`
+    says that it has ended. After it, this does nothing on POSIX.
     """
     if IS_WINDOWS:
         try:
@@ -542,10 +640,12 @@ def _reap_group(proc: subprocess.Popen) -> None:
             # Tree reap after exit is best-effort; child already terminated.
             pass
         return
+    if proc.returncode is not None:
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
-        # Empty process group raises ProcessLookupError once already reaped.
+        # Nothing left in the group; macOS says so with PermissionError.
         pass
 
 
@@ -839,7 +939,8 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         # loop, which rounded every short run up to the next tick, and
         # `proc.wait(timeout=...)` is itself a polling loop on POSIX before
         # Python 3.15. The only kill here is still the wall-clock timeout.
-        waiter = threading.Thread(target=proc.wait, daemon=True)
+        # It does not collect the child: the group is signalled first, below.
+        waiter = threading.Thread(target=has_exited, args=(proc,), daemon=True)
         try:
             for t in (*threads, waiter):
                 t.start()
@@ -878,6 +979,12 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         # printed something, because the buffered read that would have
         # returned it was still blocked when the 5s cap gave up on it.
         _reap_group(proc)
+        # Only now is it collected, which ends our claim to its number.
+        try:
+            proc.wait(timeout=5 if timed_out else None)
+        except subprocess.TimeoutExpired:
+            # Killed but not gone yet; the caller is not kept waiting.
+            pass
 
         # After a timeout the output is dropped and only its size is reported,
         # so the caller waits less for it: 2 seconds in all.
