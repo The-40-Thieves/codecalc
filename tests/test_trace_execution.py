@@ -12,8 +12,12 @@ this suite actually exercised the native executor, not just the fallback.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
+import tempfile
+import textwrap
+import threading
 import time
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -821,6 +825,39 @@ try:
               f"output_truncated={_fallback_ole.get('output_truncated')}")
 finally:
     executor._rust = _saved_ole
+
+# ── the trace is read from a plain file only, without following or waiting ──
+if os.name == "nt":
+    print("SKIP trace file replaced by a link or a pipe: needs POSIX file types")
+else:
+    _r = tracing.execute_trace("python3", textwrap.dedent("""
+        import json, os, sys
+        sys.settrace(None)
+        trace = os.path.join(".codecalc-run", next(
+            n for n in os.listdir(".codecalc-run") if "trace" in n))
+        with open("elsewhere", "w") as fh:
+            for step in (1, 2):
+                fh.write(json.dumps({"step": step, "line": 1, "event": "line",
+                                     "func": "<module>", "locals": {}}) + "\\n")
+        os.unlink(trace)
+        os.symlink(os.path.abspath("elsewhere"), trace)
+        print("linked")
+    """))
+    check("a link in place of the trace file is not followed",
+          _r.get("stdout") == "linked\n" and _r.get("events") == []
+          and _r.get("events_consistent") is False,
+          f"-> stdout={_r.get('stdout')!r} events={_r.get('event_count')} {_r.get('stderr')!r}")
+
+    with tempfile.TemporaryDirectory() as _d:
+        _pipe = pathlib.Path(_d, "trace")
+        os.mkfifo(_pipe)
+        _read: list = []
+        _t = threading.Thread(target=lambda: _read.append(tracing._bounded_read(_pipe, 10)),
+                              daemon=True)
+        _t.start()
+        _t.join(3)
+        check("a named pipe in place of the trace file is refused at once",
+              _read == [None], f"-> {_read or 'still waiting'}")
 
 
 print(f"\n=== {len(FAILS)} FAILURES ===" if FAILS else
