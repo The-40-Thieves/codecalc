@@ -93,7 +93,13 @@ for expr in ("floor(8.2*100/(1+x-x))", "floor(diff(0.29*x*100,x))", "floor(Sum(0
 # them out again: that is what the time limit then ended.
 integral = "Integral(gamma(x+1)*sin(x**3),(x,0,3))"
 r = ev(f"floor(0.29*100) + floor(0.1+{integral})")
-check("one wrong and one not checked: the note does not call both wrong", noted(r) and SAYS in r["note"], f"-> {r}")
+check("one wrong and another of its kind not checked: the note says both",
+      r["note"].startswith("floor() needs") and "its result is NOT exact" in r["note"]
+      and r["note"].endswith("; could not be checked: another floor()"), f"-> {r}")
+r = ev("(10.0**30) % 7 + floor(8.2*100/(1+x-x))")
+check("one wrong and another kind not checked: only the first is called wrong",
+      r["note"].startswith("% needs") and "its result is NOT exact" in r["note"]
+      and r["note"].endswith("; could not be checked: floor()"), f"-> {r}")
 asked = []
 held = decimal_digits._worked_out
 decimal_digits._worked_out = lambda value: asked.append(value) or held(value)
