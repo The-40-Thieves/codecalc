@@ -760,7 +760,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Said before the live calls are paid for, not after.
     if not args.no_baseline and (moved := corpus_changed(args.baseline, prompt_set_sha256)):
-        print(f"::{'error' if args.strict else 'warning'}::{moved}")
+        print(f"::{'error' if args.strict else 'warning'}::{moved}", flush=True)
         if args.strict:
             return 1
 
