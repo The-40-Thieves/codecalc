@@ -579,7 +579,7 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
         if contained_batch and listed is None and not _budget_spent(deadline):
             # Once for the whole report: one answer covers every language.
             listed = executor.probe(timeout=15 if deadline is None else
-                                    min(15, max(0.1, deadline - time.monotonic())),
+                                    min(15, max(0.001, deadline - time.monotonic())),
                                     fallback=False)
         if contained_batch and not (listed or {}).get(name, True):
             # Known for Kotlin alone. Any other "no" is a runtime that the binary did
@@ -597,11 +597,11 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
                "tier": tier, "version": version}
         if path_detail:
             row["detail"] = path_detail
-        elif contained_batch and not _open_to_containers(path):
+        elif contained_batch and (not listed or not _open_to_containers(path)):
             row["detail"] = (_BATCH_IN_APPCONTAINER if name in (listed or {})
                              else _CONTAINER_NOT_CHECKED)
         if (probe_error and _BUDGET_TAG in probe_error) or (
-                contained_batch and listed is None and not probe_error
+                contained_batch and not listed and _budget_spent(deadline) and not probe_error
                 and name not in _HELLO):  # those are counted below
             budget_skipped += 1
         if second_detail:
@@ -1107,14 +1107,13 @@ def _wait_for_check(child: subprocess.Popen, timeout: float, files: tuple) -> No
     end = time.monotonic() + timeout
     while True:
         left = end - time.monotonic()
-        try:
-            child.wait(max(0, min(left, 0.02)))
+        # Not `child.wait`: that collects it, and then its group can no longer be ended.
+        if executor.has_exited(child, max(0, min(left, 0.02))):
             return
-        except subprocess.TimeoutExpired:
-            if any(os.fstat(file.fileno()).st_size > _CHECK_WRITES for file in files):
-                raise _NotChecked("it wrote more than 1 MiB instead of a version") from None
-            if left <= 0:
-                raise subprocess.TimeoutExpired(child.args, timeout) from None
+        if any(os.fstat(file.fileno()).st_size > _CHECK_WRITES for file in files):
+            raise _NotChecked("it wrote more than 1 MiB instead of a version")
+        if left <= 0:
+            raise subprocess.TimeoutExpired(child.args, timeout)
 
 
 #: The flag of CreateProcess, which `subprocess` does not name.
