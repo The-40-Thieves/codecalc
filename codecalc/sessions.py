@@ -4255,7 +4255,8 @@ rl.on('line', (line) => {
     vm.runInContext(req.code, context, { timeout: Math.max(1, (req.timeout_ms | 0) || 30000) });
   } catch (e) {
     ok = false;
-    err = (e && e.stack) ? e.stack : String(e);
+    // The code may have set any `stack`, also one that is no text or throws.
+    try { err = String((e && e.stack) || e); } catch { err = 'an error that cannot be shown as text'; }
   }
   const [out, outTrunc] = cap(holder.stdout);
   const [errOut, errTrunc] = cap(holder.stderr || err);
