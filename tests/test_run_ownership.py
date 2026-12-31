@@ -1626,6 +1626,29 @@ def test_a_folder_in_another_temporary_directory_waits() -> None:
                   and _load(path).get("workdir_cleaned") is True, _load(path))
 
 
+def test_only_a_real_folder_waits_for_its_temporary_directory() -> None:
+    for what in ("a file", "a symbolic link"):
+        with _tmp() as root, _tmp() as mine, _tmp() as theirs:
+            path = Path(theirs) / "codecalc-deps-a"
+            if what == "a file":
+                path.write_text("kept", encoding="utf-8")
+            else:
+                (Path(theirs) / "data").mkdir()
+                try:
+                    path.symlink_to(Path(theirs) / "data", target_is_directory=True)
+                except OSError:
+                    print("SKIP no symbolic links here")
+                    continue
+            lock = _owned(root, "dead", "r1")
+            record = _put(root, "r1", owner="dead", workdir=str(path),
+                          workdir_identity=[1, 1], workdir_cleaned=False)
+            with _temp_dir(mine):
+                said = _recover_saying(root)[1]
+            check(f"{what} with a dependency folder's name is left, and does not keep the record",
+                  os.path.lexists(path) and _load(record).get("workdir_cleaned") is True
+                  and not lock.exists() and len(said.splitlines()) == 1, said)
+
+
 def test_recovery_without_a_temporary_directory() -> None:
     def none() -> str:
         raise FileNotFoundError(2, "No usable temporary directory found")
@@ -2008,6 +2031,7 @@ if __name__ == "__main__":
             test_recovery_removes_only_folders_that_codecalc_makes,
             test_recovery_removes_a_left_over_dependency_folder,
             test_a_folder_in_another_temporary_directory_waits,
+            test_only_a_real_folder_waits_for_its_temporary_directory,
             test_recovery_without_a_temporary_directory,
             test_one_reap_waits_once_however_many_runs_finished,
             test_one_unwritable_record_does_not_hold_back_the_others,
