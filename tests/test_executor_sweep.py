@@ -974,6 +974,27 @@ finally:
 check("a version check with no folder to run in is no evidence against the runtime",
       _got[0] is None and "not probed" in (_got[1] or "") and _got[2:4] == (False, True),
       f"-> {_got}")
+# Nor is anything else that keeps the check itself from starting.
+import errno
+
+_unfit = [("a full host", doctor.subprocess, "Popen", OSError(errno.EMFILE, "too many files"))]
+if os.name == "nt":
+    _startable = executor.startable
+    _unfit += [("a temporary folder on the network", executor, "startable",
+                lambda argv, _cwd, env: _startable(argv, "\\\\host\\share\\tmp", env)),
+               ("a program that stays suspended", doctor, "_resume", lambda _child: False)]
+for _label, _owner, _name, _instead in _unfit:
+    def _raise(*_a, _exc=_instead, **_k):
+        raise _exc
+    _saved = getattr(_owner, _name)
+    setattr(_owner, _name, _raise if isinstance(_instead, Exception) else _instead)
+    try:
+        _got = doctor._probe_version("lua", str(_there / "lua.bat"))
+    finally:
+        setattr(_owner, _name, _saved)
+    check(f"...nor {_label}",
+          _got[0] is None and "not probed" in (_got[1] or "") and _got[2:4] == (False, True),
+          f"-> {_got}")
 # Outside its job object a program could not be ended with what it started.
 if os.name == "nt":
     (_there / "lua.bat").write_text(f'@echo ran>"{_there}\\ran"\r\n@echo version 7\r\n',
@@ -1025,6 +1046,16 @@ if os.name == "nt":
               and runtimes._run(["mise"]).spawned is True, f"-> {runtimes._run(['mise'])}")
         check("...and an install, from the path of a run",
               packages._manager("uv") == str(_then / "uv.exe"), f"-> {packages._manager('uv')}")
+        # The direct start by name finds a .exe whatever PATHEXT says.
+        _saved_pathext = os.environ["PATHEXT"]
+        os.environ["PATHEXT"] = ".CMD;.BAT"
+        try:
+            _got = (runtimes._run(["mise"]).spawned, runtimes._on_path("mise"),
+                    packages._manager("uv"), registry.which("uv"))
+        finally:
+            os.environ["PATHEXT"] = _saved_pathext
+        check("...and each of them when PATHEXT names no .EXE",
+              _got == (True, True, str(_then / "uv.exe"), str(_first / "uv.cmd")), f"-> {_got}")
         os.environ["CODECALC_RUNTIME_PATH"] = str(_first)
         check("...or from the server's, when the other has the batch file only",
               packages._manager("uv") == str(_then / "uv.exe"), f"-> {packages._manager('uv')}")
@@ -1128,11 +1159,14 @@ else:
         for _part in ("bin", "lib"):
             (_dist / _part).mkdir()
         (_dist / "bin" / "kotlinc.bat").write_bytes(
-            b'@copy /y "%~dp0..\\lib\\kotlin-compiler.jar" "%~4"\r\n')
+            # Opens the file and nothing else, as Java does; `copy` looks in the folder.
+            b'@set /p _a=<"%~dp0..\\lib\\kotlin-compiler.jar" || exit /b 1\r\n'
+            b'@echo %_a%>"%~4"\r\n')
         (_dist / "bin" / "java.bat").write_bytes(b'@type "%~2"\r\n')
         (_dist / "bin" / "lua.bat").write_bytes(b'@type "%~dp0own.txt"\r\n')
         (_dist / "bin" / "own.txt").write_text("from its own folder")
         (_dist / "lib" / "kotlin-compiler.jar").write_text("from lib")
+        _jar = _dist / "lib" / "kotlin-compiler.jar"
         _every_app = "*S-1-15-2-1"
         for _nr, (_label, _bin, _setting, _token) in enumerate(_routes):
             executor._rust = _bin
@@ -1163,8 +1197,12 @@ else:
                     # Windows passes over a deny entry for app containers.
                     ("open to them, with a deny entry",
                      [(_dist / "lib", "/deny", _every_app + ":(OI)(CI)R")], True),
-                    ("closed to app containers",
-                     [(_dist / "lib", "/remove", _every_app), (_dist, "/remove", _every_app)], False)):
+                    ("open to them, and the compiler in it not",
+                     [(_dist / "lib", "/remove", _every_app), (_jar, "/inheritance:d"),
+                      (_jar, "/remove", _every_app)], False),
+                    ("closed to them, and the compiler in it open to be read",
+                     [(_dist, "/remove", _every_app), (_jar, "/grant", _every_app + ":R")], True),
+                    ("closed to app containers", [(_jar, "/reset")], False)):
                 for _target, *_change in _args:
                     subprocess.run([str(_system / "icacls.exe"), str(_target), *_change],
                                    capture_output=True, check=True)

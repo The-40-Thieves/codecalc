@@ -191,7 +191,8 @@ def which(cmd: str, *, batch: bool = True) -> str | None:
     A `cmd` that names its folder, as a program just compiled does, is taken as
     it stands: it needs no search, and no extension from PATHEXT.
 
-    `batch=False` passes over batch files on Windows, for a caller that starts none.
+    `batch=False` passes over batch files on Windows, for a caller that starts none,
+    and finds a `.exe` whether or not PATHEXT names it, as starting it by name does.
     """
     if Path(cmd).name != cmd:
         return cmd if _is_file(cmd) and os.access(cmd, os.X_OK) else None
@@ -201,7 +202,10 @@ def which(cmd: str, *, batch: bool = True) -> str | None:
 def _find(cmd: str, folders: list[str], batch: bool) -> str | None:
     for directory in folders:
         if os.name == "nt":
-            found = [str(Path(directory) / name) for name in _windows_names(cmd)]
+            names = _windows_names(cmd)
+            if not batch and not cmd.lower().endswith(_STARTABLE) and cmd + ".exe" not in names:
+                names.append(cmd + ".exe")
+            found = [str(Path(directory) / name) for name in names]
         else:
             found = [shutil.which(cmd, path=directory)]
         for path in found:

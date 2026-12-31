@@ -561,9 +561,9 @@ fn relaunch(cmd: &Command, launch: &Launch, stdio: super::RawStdio) -> io::Resul
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_EXECUTE: u32 = 0x2000_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
-/// FILE_GENERIC_READ | FILE_GENERIC_EXECUTE: what the two generic rights above
-/// become on a file.
-const FILE_READ_AND_RUN: u32 = 0x0012_00A9;
+/// FILE_GENERIC_READ and FILE_GENERIC_EXECUTE: what the first two become on a file.
+const FILE_READ: u32 = 0x0012_0089;
+const FILE_RUN: u32 = 0x0012_00A0;
 
 /// HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): the profile name is already
 /// registered, which is not an error — we derive its SID and reuse it.
@@ -865,10 +865,10 @@ fn resume_or_end(process: HANDLE, thread: HANDLE) -> io::Result<()> {
     Err(err)
 }
 
-/// `(on this object, handed on to files and folders in it)`: does `path` allow
-/// `sid` to read and run? Only entries that allow count: in the AppContainer Windows
-/// passes over one that denies `sid` (measured on Server 2025).
-fn read_permission(sid: PSID, path: &Path) -> io::Result<(bool, bool)> {
+/// `(on this object, handed on to files and folders in it)`: the rights that `path`
+/// gives `sid`. Only entries that allow count: in the AppContainer Windows passes
+/// over one that denies `sid` (measured on Server 2025).
+fn rights_given(sid: PSID, path: &Path) -> io::Result<(u32, u32)> {
     let path_w = to_wide(&path.to_string_lossy());
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -888,37 +888,58 @@ fn read_permission(sid: PSID, path: &Path) -> io::Result<(bool, bool)> {
         return Err(io::Error::from_raw_os_error(rc as i32));
     }
     let _sd = SidBox(sd); // from LocalAlloc, like the SIDs that SidBox is for
-    let (mut here, mut handed_on) = (false, false);
-    if dacl.is_null() {
+    let (mut here, mut handed_on) = (0, 0);
+    let Some(acl) = (unsafe { dacl.as_ref() }) else {
         return Ok((here, handed_on));
-    }
-    for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
+    };
+    for index in 0..u32::from(acl.AceCount) {
         let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
             continue;
         }
         let ace = ace as *const ACCESS_ALLOWED_ACE;
-        let header = unsafe { (*ace).Header };
+        // Only ACCESS_ALLOWED_ACE_TYPE, which is 0, has this layout here.
+        let Some(entry) = (unsafe { ace.as_ref() }).filter(|ace| ace.Header.AceType == 0) else {
+            continue;
+        };
+        // From the pointer: the SID is longer than the struct says.
         let ace_sid = unsafe { &raw const (*ace).SidStart } as PSID;
-        // Type 0 is ACCESS_ALLOWED_ACE_TYPE; only that type has this layout here.
-        if header.AceType != 0 || unsafe { EqualSid(ace_sid, sid) } == 0 {
+        if unsafe { EqualSid(ace_sid, sid) } == 0 {
             continue;
         }
-        let mask = unsafe { (*ace).Mask };
-        let generic = GENERIC_READ | GENERIC_EXECUTE;
-        if mask & GENERIC_ALL == 0
-            && mask & generic != generic
-            && mask & FILE_READ_AND_RUN != FILE_READ_AND_RUN
-        {
-            continue;
+        let mut rights = entry.Mask;
+        for (generic, stands_for) in [
+            (GENERIC_READ, FILE_READ),
+            (GENERIC_EXECUTE, FILE_RUN),
+            (GENERIC_ALL, FILE_READ | FILE_RUN),
+        ] {
+            if rights & generic != 0 {
+                rights |= stands_for;
+            }
         }
-        let flags = u32::from(header.AceFlags);
-        here |= flags & INHERIT_ONLY_ACE == 0;
-        handed_on |=
-            flags & SUB_CONTAINERS_AND_OBJECTS_INHERIT == SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+        let flags = u32::from(entry.Header.AceFlags);
+        if flags & INHERIT_ONLY_ACE == 0 {
+            here |= rights;
+        }
+        if flags & SUB_CONTAINERS_AND_OBJECTS_INHERIT == SUB_CONTAINERS_AND_OBJECTS_INHERIT {
+            handed_on |= rights;
+        }
     }
     Ok((here, handed_on))
 }
+
+/// What Kotlin's compiler opens in its `lib` folder to compile a program: with any
+/// one of them closed it fails, and with the others closed it does not (measured
+/// with 2.5.0). The folder itself need not be open.
+const KOTLIN_OPENS: [&str; 7] = [
+    "kotlin-preloader.jar",
+    "kotlin-compiler.jar",
+    "kotlin-stdlib.jar",
+    "kotlin-reflect.jar",
+    "kotlin-script-runtime.jar",
+    "kotlinx-coroutines-core-jvm.jar",
+    "annotations-13.0.jar",
+];
 
 /// Is `program` a batch file that cannot do its work in the AppContainer?
 ///
@@ -928,17 +949,29 @@ fn read_permission(sid: PSID, path: &Path) -> io::Result<(bool, bool)> {
 /// another batch file needs is not known, so it stays listed and doctor says what to
 /// look for. The language list asks this; always false without the container.
 pub fn cut_off_in_container(program: &Path) -> bool {
-    let bin = program.parent().unwrap_or(Path::new(""));
-    let lib = bin.parent().unwrap_or(Path::new("")).join("lib");
-    appcontainer_requested()
-        && super::is_batch_file(&program.to_string_lossy())
-        && program
+    if !appcontainer_requested()
+        || !super::is_batch_file(&program.to_string_lossy())
+        || !program
             .file_stem()
             .is_some_and(|name| name.eq_ignore_ascii_case("kotlinc"))
-        && lib.join("kotlin-compiler.jar").is_file()
-        && !all_application_packages_sid()
-            .and_then(|sid| read_permission(sid.0, &lib))
-            .is_ok_and(|(here, _)| here)
+    {
+        return false;
+    }
+    let bin = program.parent().unwrap_or(Path::new(""));
+    let lib = bin.parent().unwrap_or(Path::new("")).join("lib");
+    if !lib.join("kotlin-compiler.jar").is_file() {
+        return false; // another layout, of which nothing is known
+    }
+    let Ok(sid) = all_application_packages_sid() else {
+        return true;
+    };
+    KOTLIN_OPENS
+        .iter()
+        .map(|name| lib.join(name))
+        .filter(|file| file.is_file())
+        .any(|file| {
+            !rights_given(sid.0, &file).is_ok_and(|(here, _)| here & FILE_READ == FILE_READ)
+        })
 }
 
 fn appcontainer_requested() -> bool {
