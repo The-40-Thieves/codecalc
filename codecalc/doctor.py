@@ -103,6 +103,7 @@ just left in the JSON row for a caller to notice on their own.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import stat
@@ -116,6 +117,7 @@ from . import (
     __version__,
     contract,
     executor,
+    guarded,
     landlock,
     optional,
     prefetch,
@@ -264,12 +266,20 @@ def _runtime_status(cmd: str) -> tuple[str, str | None, str | None]:
     return "supported", None, None
 
 
-#: Measured with Kotlin 2.5.0: `kotlinc.bat` starts, and its compiler in the
-#: `lib` folder beside `bin` cannot be read (THE-2217).
+#: For a batch file outside the folders that every app container can read. What it
+#: starts is not known here; the one layout that is (`bin` beside `lib`, measured
+#: with Kotlin 2.5.0) gets an answer of its own in `report`.
 _BATCH_IN_APPCONTAINER = (
-    "a batch file: the AppContainer can read its own folder, but the program it starts "
-    "is often in another one. A run works only if Windows lets app containers read that "
+    "a batch file: the AppContainer can read its own folder. If the program it starts "
+    "is in another one, a run works only if Windows lets app containers read that "
     "folder too, as it does under Program Files")
+
+
+def _open_to_containers(path: str) -> bool:
+    """Is `path` where Windows lets every app container read?"""
+    return any(Path(path).is_relative_to(folder) for folder in map(
+        os.environ.get, ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot"))
+        if folder)
 
 
 def _windows_isolation() -> dict:
@@ -291,7 +301,7 @@ def _windows_isolation() -> dict:
     discoverable from the machine-readable report, not just the prose docs.
     """
     on_windows = sys.platform.startswith("win")
-    requested = os.environ.get("CODECALC_WIN_APPCONTAINER", "") in {"1", "true", "True"}
+    requested = executor._appcontainer_flag()
     return {
         "applies": on_windows,
         "job_object_resource_limits": (
@@ -555,6 +565,15 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
         # `status: available` (this host ran it fine under --deep) while
         # `tier: best_effort` (no CI job checks it) — that combination is
         # exactly "works here, but nothing stops it silently breaking".
+        # The binary is asked: whether the container can read the folders a batch
+        # file needs is a question about permissions, which it answers for the list.
+        contained_batch = (status == "installed" and registry.is_batch_file(path or "")
+                           and executor._strict_profile_requested() and executor._rust)
+        if contained_batch and not executor.probe().get(name, True):
+            status, path_detail = "unhealthy", (
+                f"{_NOT_A_FILE}: in the AppContainer {_shown(Path(path))} cannot read the "
+                "folders beside its own. Install it under Program Files, where Windows "
+                "lets app containers read")
         version, probe_error, probe_hard_failure, probe_timed_out, probe_ms = (
             _probe_version(cmd, path, deadline=deadline) if deep and status == "installed"
             else (None, None, False, False, None))
@@ -562,7 +581,7 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
                "tier": tier, "version": version}
         if path_detail:
             row["detail"] = path_detail
-        elif path and registry.is_batch_file(path) and executor._strict_profile_requested():
+        elif contained_batch and not _open_to_containers(path):
             row["detail"] = _BATCH_IN_APPCONTAINER
         if probe_error and _BUDGET_TAG in probe_error:
             budget_skipped += 1
@@ -985,6 +1004,69 @@ _PROBE_TIMEOUT_S: dict[str, float] = {
 }
 
 
+class _NoPlace(Exception):
+    """There is no folder for a version check to run in."""
+
+
+def _remove_folder(folder: str) -> None:
+    """Windows ends the programs of a job a moment after it is told to, and the
+    folder that one of them runs in cannot be removed before. So for a second."""
+    for _ in range(20):
+        shutil.rmtree(folder, ignore_errors=True)
+        if not Path(folder).exists():
+            return
+        time.sleep(0.05)
+
+
+def _run_check(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+    """`subprocess.run` for a version check, which it ends in `timeout` seconds.
+
+    With what it started: `run` ends only the first program, and waits for every
+    other one that holds the output open. The output goes to files, so nothing
+    waits for a program that outlives the first. All of them end by one signal to
+    their group, or on Windows with the job they are in from the start.
+
+    In an empty folder of its own: a runtime check does not look in the current
+    folder."""
+    with contextlib.ExitStack() as cleanup:
+        try:
+            folder = tempfile.mkdtemp(prefix="codecalc-probe-")
+            cleanup.callback(_remove_folder, folder)
+            out = cleanup.enter_context(tempfile.TemporaryFile())
+            err = cleanup.enter_context(tempfile.TemporaryFile())
+        except OSError as exc:
+            raise _NoPlace(str(exc)) from exc
+        windows = os.name == "nt"
+        # Suspended, so that it is in the job before it can start anything.
+        group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED}
+                 if windows else {"start_new_session": True})
+        how = executor.startable(argv, folder, executor._env())
+        job = guarded._create_windows_job(0)
+        child = None
+        try:
+            child = subprocess.Popen(**how, **group, stdin=subprocess.DEVNULL,
+                                     stdout=out, stderr=err)
+            if windows:
+                import ctypes
+                guarded._assign_windows_job(job, child)
+                ctypes.windll.ntdll.NtResumeProcess(ctypes.c_void_p(int(child._handle)))
+            child.wait(timeout)
+        finally:
+            guarded._terminate_windows_job(job)
+            if child is not None:
+                if not windows:
+                    executor._reap_group(child)
+                child.kill()
+                child.wait()
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(argv, child.returncode, out.read(), err.read())
+
+
+#: The flag of CreateProcess, which `subprocess` does not name.
+_CREATE_SUSPENDED = 0x4
+
+
 def _probe_version(command: str, path: str | None, deadline: float | None = None) -> (
         tuple[str | None, str | None, bool, bool, float | None]):
     """`(version, probe_error, hard_failure, timed_out, probe_ms)`.
@@ -1079,17 +1161,11 @@ def _probe_version(command: str, path: str | None, deadline: float | None = None
         attempt_timeout = timeout_s if left is None else min(timeout_s, left)
         attempts += 1
         try:
-            with executor.empty_folder() as folder:
-                how = executor.startable([path, flag], folder, executor._env())
-                with executor._popen_group(how.pop("args"), **how) as child:
-                    try:
-                        out, err = child.communicate(timeout=attempt_timeout)
-                    except subprocess.TimeoutExpired:
-                        # With what it started: that holds the output open.
-                        executor._kill_group(child)
-                        raise
-                proc = subprocess.CompletedProcess(path, child.returncode, out, err)
+            proc = _run_check([path, flag], attempt_timeout)
             break
+        except _NoPlace as exc:
+            # Says nothing about the runtime, so like a timeout it is no evidence.
+            return None, f"{command} {flag}: not probed, {exc}", False, True, None
         except subprocess.TimeoutExpired:
             left = None if deadline is None else deadline - time.monotonic()
             # One retry only, and only with a second of budget to spend on it:
