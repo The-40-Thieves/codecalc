@@ -136,10 +136,11 @@ Measured numbers belong in the document with the method next to them. "Faster" w
 
 One dispatch, one commit, every registry — so two registries cannot end up
 carrying different code under the same version. `release.yml` builds and
-verifies on any `v*` tag; publishing is opt-in per registry:
+verifies on any `v*` tag; publishing is opt-in per registry, and PyPI and
+crates.io accept a dispatch from a `v*` tag only:
 
 ```
-gh workflow run release.yml -f publish_to_pypi=true -f publish_to_crates=true
+gh workflow run release.yml --ref vX.Y.Z -f publish_to_pypi=true -f publish_to_crates=true
 ```
 
 **Rehearse the upload first.** Every step before the upload has been exercised

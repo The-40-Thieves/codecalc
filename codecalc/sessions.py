@@ -820,7 +820,7 @@ def _disk_quota_refusal(session_id: str, incoming_bytes: int, *,
             usage_bytes=global_usage, quota_bytes=global_quota, scope="global",
         )
     try:
-        SESSION_ROOT.mkdir(parents=True, exist_ok=True)
+        executor.make_private_dir(SESSION_ROOT)
         free = shutil.disk_usage(SESSION_ROOT).free
     except OSError:
         # Cannot even measure the host — do not block on a check that could
@@ -1559,7 +1559,7 @@ def start(language: str = "python3", name: str | None = None) -> dict:
         # workspace-only session (no stateful worker)
         session_id = f"{name}-{uuid.uuid4().hex[:8]}"
         d = _session_dir(session_id)
-        d.mkdir(parents=True, exist_ok=True)
+        executor.make_private_dir(d)
         # Recorded immediately after creation, before any code ever runs with
         # this directory as its cwd — see _SESSION_DIR_IDENTITY.
         with _lock:
@@ -1570,7 +1570,7 @@ def start(language: str = "python3", name: str | None = None) -> dict:
         }
     session_id = f"{name}-{uuid.uuid4().hex[:8]}"
     d = _session_dir(session_id)
-    d.mkdir(parents=True, exist_ok=True)
+    executor.make_private_dir(d)
     with _lock:
         _SESSION_DIR_IDENTITY[session_id] = executor._dir_identity(d)
     w, why = _spawn_worker(name, d)
@@ -1837,7 +1837,7 @@ def snapshot_save(session_id: str, *, label: str | None = None) -> dict:
                 remedy=("delete an old snapshot first (session_snapshot "
                         f"action=\"delete\"), or raise {MAX_SNAPSHOTS_PER_SESSION_ENV}"),
                 snapshot_count=len(existing), max_snapshots=max_count)
-        snap_dir.mkdir(parents=True, exist_ok=True)
+        executor.make_private_dir(snap_dir)
         snapshot_id = uuid.uuid4().hex
         tar_path, meta_path = _snapshot_paths(session_id, snapshot_id)
         tmp_path = tar_path.with_suffix(tar_path.suffix + ".tmp")
@@ -2279,7 +2279,7 @@ def _materialize_tar_plan(archive_path: Path, plan: dict, base_dir: Path) -> Pat
     the temp directory already removed.
     """
     temp_dir = base_dir / f"{_RESTORE_TMP_PREFIX}{uuid.uuid4().hex}"
-    temp_dir.mkdir(parents=True)
+    executor.make_private_dir(temp_dir, exist_ok=False)
     failure = _extract_planned_tar(archive_path, plan["members"], temp_dir)
     if failure is not None:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -4088,6 +4088,7 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
+                umask=executor.program_umask,
                 preexec_fn=_worker_preexec(workdir, proto_file, limits),
             )
             if proto_file is not None:
@@ -4124,6 +4125,7 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
+                umask=executor.program_umask,
                 **extra,
             )
             if pipe is not None:

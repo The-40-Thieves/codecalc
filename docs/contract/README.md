@@ -1181,7 +1181,8 @@ stream leaves unused goes to the other, so a stream that prints a lot cannot
 push a short stderr traceback out of the result. A cut stream ends in a marker
 that sits outside the cap, one per stream that was cut: `\n…[truncated]`
 (horizontal ellipsis) from the Python backends, the fallback and Piston, and
-`\n...[truncated]` (three dots) from the Rust executor. The two spellings are not
+`\n...[truncated]` (three dots) from the Rust executor, whose `streamed_partial`
+is cut and marked the same way, for stdout alone. The two spellings are not
 unified, so a client that matches on the marker must accept both.
 
 Without the counts, "printed 9 KiB" and "printed 4 MB" were the same answer, and
