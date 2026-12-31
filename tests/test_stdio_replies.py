@@ -109,6 +109,7 @@ UNREADABLE = [  # name, line, the id that the reply must carry
      -int("9" * 4300)),
     ("an id that is a lone surrogate", b'{"jsonrpc":"2.0","id":' + LONE + b',"method":"ping"}', None),
     ("an id of 5,001 digits", b'{"jsonrpc":"2.0","id":' + b"9" * 5001 + b',"method":"ping"}', None),
+    ("a brace in a text that has no end", b'{"jsonrpc":"2.0","method":"ping","params":{"a":"b}}', None),
     ("half a message", b'{"jsonrpc":"2.0","id":7,"method":"pi', None),
     ("no JSON at all", b"hello", None),
 ]

@@ -110,8 +110,9 @@ class _Fails(BaseModel):
 
 _MESSAGE = TypeAdapter(_Asks | _Answers | _Fails)
 
-#: A text, or a character that gives an object its structure.
-_PART = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"|[\[\]{},:]', re.DOTALL)
+#: A text, or a character that gives an object its structure, or the start of a text
+#: that has no end.
+_PART = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"|[\[\]{},:"]', re.DOTALL)
 
 
 def _fields(line: str) -> dict[Any, str]:
@@ -122,6 +123,8 @@ def _fields(line: str) -> dict[Any, str]:
     key, start, depth = None, 0, 0
     for part in _PART.finditer(line):
         mark = part[0]
+        if mark == '"':
+            break
         if mark in "[{":
             depth += 1
             if depth == 1:
