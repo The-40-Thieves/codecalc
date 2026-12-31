@@ -1,30 +1,33 @@
 """What codecalc adds to the MCP SDK's stdio transport: every request gets a reply.
 
-The SDK reads a line of stdin, and when it cannot parse it, passes the exception
-on to a dispatcher that logs it at debug level and drops it. With `mcp` 2.3 the
-client never hears about that request and waits until its own limit; the HTTP
-transport does answer. A lone surrogate (`"\\ud800"`, which Python's own
-`json.dumps` writes) or a number of 5,001 digits is enough.
+The SDK parses a line of stdin, and what it cannot parse it drops or, from `mcp` 2.4
+on, partly answers. A client that gets no reply waits until its own limit. A lone
+surrogate (`"\\ud800"`, which Python's own `json.dumps` writes) or a number of 5,001
+digits is enough.
 
-`mcp` 2.4 answers most of these itself. It stays silent on a line that is no JSON,
-a batch, or a message without a method, and it leaves out the id when a number is
-too long, so its client goes on waiting. Those are still answered here, and what
-the SDK answered is not answered twice: tests/test_stdio_replies.py passes on both
-and fails when a later SDK changes this.
+So `_lines` looks at each line before the SDK does. A message that the SDK can read
+goes on as it came. Any other is dealt with here, where it can still be told whether
+it had an id: a request gets an error, a notification gets nothing, and an answer to
+a question of ours never gets one back. That makes it the same on every version.
 
-The seam is public: `stdio_server()` yields the two streams, and the exceptions
-come through the first one. So this wraps both and leaves reading, writing and the
-guarding of the file descriptors to the SDK.
+The seam is public: `stdio_server()` takes the stdin to read from. It guards file
+descriptor 0 only when it opens stdin itself, so `_stdin` does that here. Stdout and
+its guard stay with the SDK.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
-from importlib.metadata import version
-from typing import Any
+import os
+import re
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from typing import Any, BinaryIO, Literal
 
 import anyio
+from mcp.os.win32.utilities import rebind_std_handle_to_fd
 from mcp.server import MCPServer
 from mcp.server.stdio import stdio_server
 from mcp.shared.message import SessionMessage
@@ -36,18 +39,11 @@ from mcp.types import (
     JSONRPCError,
     JSONRPCNotification,
     JSONRPCRequest,
-    methods,
+    RequestId,
 )
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 _log = logging.getLogger(__name__)
-
-#: From 2.4 on, the SDK answers an unreadable request itself.
-SDK_ANSWERS = tuple(int(n) for n in version("mcp").split(".")[:2]) >= (2, 4)
-
-#: The longest whole number the SDK's own parser takes, which is Python's default too.
-_MAX_DIGITS = 4300
-
 
 #: What `_log_first` has logged as a warning in this process.
 _logged: set[str] = set()
@@ -63,12 +59,18 @@ def _log_first(text: str, *args: Any) -> None:
 def encodable(value: Any) -> Any:
     """`value` with each lone surrogate in its texts written out, as `\\ud800`.
 
-    UTF-8 has no form for one. Two keys that are the same once written out become one.
+    UTF-8 has no form for one. A key that is then the same as one before it gets a `_`.
     """
     if isinstance(value, str):
         return value.encode("utf-8", "backslashreplace").decode("utf-8")
     if type(value) is dict:
-        return {encodable(k): encodable(v) for k, v in value.items()}
+        written: dict = {}
+        for key, item in value.items():
+            name = encodable(key)
+            while name in written:
+                name += "_"
+            written[name] = encodable(item)
+        return written
     if type(value) in (list, tuple):
         return type(value)(encodable(v) for v in value)
     if isinstance(value, BaseModel):  # a content block; only the fields it was given
@@ -76,70 +78,91 @@ def encodable(value: Any) -> Any:
     return value
 
 
-def _usable_id(message: dict) -> int | str | None:
-    """The message's id, or None when a reply could not carry it."""
-    id_ = message.get("id")
-    if type(id_) is int or (isinstance(id_, str) and encodable(id_) == id_):
-        return id_
-    return None
+# The messages of JSON-RPC as the SDK reads them, but for two things: an id that is there
+# has to be usable, and what an object holds is parsed without being built.
+class _Object(BaseModel):
+    pass
 
 
-def _unread(exc: Exception) -> tuple[dict, ErrorData, bool] | None:
-    """What can still be told of a line the SDK could not read, the error to answer it
-    with, and whether an SDK that answers did so. None for an empty line, which asks nothing."""
-    message: Any = None
-    answered = False
-    long_numbers: list[None] = []
-    code, text = PARSE_ERROR, "Parse error: this line could not be read as JSON"
-    problems = exc.errors(include_url=False) if isinstance(exc, ValidationError) else []
-    if problems and problems[0]["type"] == "json_invalid":
-        line = problems[0]["input"]
-        if not line.strip():
-            return None
-        text = (f"Parse error: {problems[0]['ctx']['error']}. Nothing was run. A message cannot hold a lone "
-                f"surrogate (such as \\ud800), a number of more than {_MAX_DIGITS} digits, or very deep nesting.")
-        try:  # Python's parser takes the first two, which is enough to find the id
-            message = json.loads(
-                line, parse_int=lambda n: int(n) if len(n) <= _MAX_DIGITS else long_numbers.append(None))
-        except RecursionError:
-            answered = True
-        except ValueError:
-            pass
-    elif problems:
-        code = INVALID_REQUEST
-        text = ("Invalid request: this is not a JSON-RPC 2.0 message. Nothing was run. It must be one object "
-                '(not a batch) with "jsonrpc": "2.0", a "method", and an "id" that is a text or a whole number.')
-        # A field that a message lacks is reported with the whole message.
-        message = next((p["input"] for p in problems if p["type"] == "missing" and len(p["loc"]) == 2), None)
-        # No such field: the SDK looked at the id by itself, and answered.
-        answered = message is None and problems[0]["type"] != "model_type"
-    if isinstance(message, dict):
-        # With a long number the SDK's answer has no id. One that has it is still due.
-        answered = "id" in message and "method" in message and not (long_numbers and _usable_id(message) is not None)
-    else:
-        message = {}
-    return message, ErrorData(code=code, message=text), answered
+class _Asks(BaseModel):  # a request, or a notification when it has no id
+    jsonrpc: Literal["2.0"]
+    method: str
+    id: RequestId = 0
+    params: _Object | None = None
 
 
-class _Wrapped:
-    """A stream of the SDK's, passed through but for what a subclass changes."""
+class _Answers(BaseModel):
+    jsonrpc: Literal["2.0"]
+    id: RequestId
+    result: _Object
+
+
+class _Problem(BaseModel):
+    code: int
+    message: str
+
+
+class _Fails(BaseModel):
+    jsonrpc: Literal["2.0"]
+    id: RequestId | None
+    error: _Problem
+
+
+_MESSAGE = TypeAdapter(_Asks | _Answers | _Fails)
+
+#: A text, or a character that gives an object its structure.
+_PART = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"|[\[\]{},:]', re.DOTALL)
+
+
+def _fields(line: str) -> dict[Any, str]:
+    """The fields of the object in `line`, each as the text it was sent as; empty when
+    `line` is no whole object. Nothing in a field is read, so it can hold what no
+    parser takes, at any depth."""
+    fields: dict[Any, str] = {}
+    key, start, depth = None, 0, 0
+    for part in _PART.finditer(line):
+        mark = part[0]
+        if mark in "[{":
+            depth += 1
+            if depth == 1:
+                if mark == "[" or line[:part.start()].strip():
+                    break
+                start = part.end()
+        elif mark in "]}":
+            depth -= 1
+        if depth == 1 and mark == ":":
+            key, start = _value(line[start:part.start()]), part.end()
+        elif depth == 0 or (depth == 1 and mark == ","):
+            fields[key], start = line[start:part.start()], part.end()
+            if depth == 0:
+                return {} if line[start:].strip() else fields
+    return {}
+
+
+def _value(text: str | None) -> int | str | None:
+    """The text or whole number that `text` stands for, or None."""
+    try:
+        value = json.loads(text or "null")
+    except (ValueError, RecursionError):  # also a number longer than Python converts
+        return None
+    return value if type(value) in (int, str) else None
+
+
+class _Replies:
+    """The SDK's outgoing stream. A reply that cannot be written becomes an error reply."""
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
 
-    def __getattr__(self, name: str) -> Any:  # aclose, and last_context on the way in
+    def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> _Replies:
         await self._inner.__aenter__()
         return self
 
     async def __aexit__(self, *exc: Any) -> bool | None:
         return await self._inner.__aexit__(*exc)
-
-
-class _Replies(_Wrapped):
-    """The outgoing stream. A reply that cannot be written becomes an error reply."""
 
     async def send(self, item: SessionMessage) -> None:
         message = item.message
@@ -155,61 +178,94 @@ class _Replies(_Wrapped):
         await self._inner.send(item)
 
 
-class _Requests(_Wrapped):
-    """The incoming stream, without the messages that this class answers itself."""
-
-    def __init__(self, inner: Any, replies: _Replies) -> None:
-        super().__init__(inner)
-        self._replies = replies
-
-    def __aiter__(self) -> _Requests:
-        return self
-
-    async def __anext__(self) -> SessionMessage:
-        try:
-            return await self.receive()
-        except anyio.EndOfStream:
-            raise StopAsyncIteration from None
-
-    async def receive(self) -> SessionMessage:
-        while True:
-            item = await self._inner.receive()
-            if not isinstance(item, Exception):
-                message = item.message
-                # `mcp` 2.3 takes a request whose id is null, a fraction or a list for a
-                # notification, and the id is gone. Only the method can still tell the two
-                # apart, so a method that MCP does not define is left alone. 2.4 checks the id.
-                if (SDK_ANSWERS or not isinstance(message, JSONRPCNotification)
-                        or message.method not in methods.SPEC_CLIENT_METHODS):
-                    return item
-                await self._replies.send(_error(None, ErrorData(
-                    code=INVALID_REQUEST, message='Invalid request: "id" must be a text or a whole number. '
-                                                  "Nothing was run.")))
-                continue
-            unread = _unread(item)
-            if unread is None:
-                continue
-            message, error, answered = unread
-            if SDK_ANSWERS and answered:
-                continue
-            id_ = _usable_id(message)
-            if "method" not in message and ("result" in message or "error" in message) and id_ is not None:
-                # The client's answer to a question of ours. Its id is ours too, so an
-                # error goes to the tool that waits, not to the client.
-                return _error(id_, error)
-            if "method" in message and "id" not in message:
-                _log_first("dropped a notification: %s", error.message)
-                continue
-            await self._replies.send(_error(id_, error))
-
-
 def _error(id_: int | str | None, error: ErrorData) -> SessionMessage:
     return SessionMessage(JSONRPCError(jsonrpc="2.0", id=id_, error=error))
 
 
+async def _lines(stdin: BinaryIO, reply: Callable[[SessionMessage], Awaitable[None]]) -> AsyncIterator[str]:
+    """The lines of stdin, for the SDK to read, without those that are dealt with here."""
+    async for sent in anyio.wrap_file(stdin):
+        line = sent.decode("utf-8", "replace")
+        try:
+            _MESSAGE.validate_json(line)
+        except ValidationError as exc:
+            problem = exc.errors(include_url=False, include_input=False)[0]
+        else:
+            yield line
+            continue
+        if not line.strip():
+            continue
+        if problem["type"] == "json_invalid":
+            error = ErrorData(code=PARSE_ERROR, message=(
+                f"Parse error: {problem['ctx']['error']}. Nothing was run. A message cannot hold a lone "
+                "surrogate (such as \\ud800), a number of more than 4300 digits, or very deep nesting."))
+        else:
+            error = ErrorData(code=INVALID_REQUEST, message=(
+                "Invalid request: this is not a JSON-RPC 2.0 message. Nothing was run. It must be one object "
+                '(not a batch) with "jsonrpc": "2.0", a "method", and an "id" that is a text or a whole number.'))
+        fields = _fields(line)
+        id_ = _value(fields.get("id"))
+        if encodable(id_) != id_:
+            id_ = None  # no reply could carry it
+        if isinstance(_value(fields.get("method")), str):
+            if "id" not in fields:
+                _log_first("dropped a notification: %s", error.message)
+                continue
+        elif "result" in fields or "error" in fields:
+            # The client's answer to a question of ours. The error is for the tool
+            # that waits, not for the client.
+            if id_ is not None:
+                yield _error(id_, error).message.model_dump_json(by_alias=True, exclude_unset=True)
+            else:
+                _log_first("dropped an answer without a usable id: %s", error.message)
+            continue
+        # As in the SDK: go on reading when nobody takes replies any more.
+        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+            await reply(_error(id_, error))
+
+
+@contextlib.contextmanager
+def _stdin() -> Iterator[BinaryIO]:
+    """Stdin, out of the reach of what the server starts.
+
+    As `stdio_server` does for a stdin that it opens: descriptor 0 is the null device
+    meanwhile, so a child process that inherits it reads no message. Where that cannot
+    be done, stdin is read as it is.
+    """
+    try:
+        private = os.dup(0) if sys.stdin.buffer.fileno() == 0 else 0
+    except (OSError, ValueError):
+        private = 0
+    if private <= 2:  # not descriptor 0, or another standard one was closed
+        if private:
+            os.close(private)
+        yield sys.stdin.buffer
+        return
+    try:
+        null = os.open(os.devnull, os.O_RDONLY)
+        try:
+            _point_stdin_at(null)
+        finally:
+            os.close(null)
+        # Not closed: a thread can still wait on it when the server has ended.
+        yield os.fdopen(private, "rb", closefd=False)
+    finally:
+        _point_stdin_at(private)
+
+
+def _point_stdin_at(fd: int) -> None:
+    os.dup2(fd, 0)
+    with contextlib.suppress(OSError):
+        rebind_std_handle_to_fd(0)  # Windows keeps a second record; nothing elsewhere
+
+
 class Server(MCPServer):
     async def run_stdio_async(self) -> None:
-        async with stdio_server() as (incoming, outgoing):
-            replies = _Replies(outgoing)
-            server = self._lowlevel_server
-            await server.run(_Requests(incoming, replies), replies, server.create_initialization_options())
+        async def reply(message: SessionMessage) -> None:
+            await replies.send(message)
+
+        with _stdin() as stdin:
+            async with stdio_server(stdin=_lines(stdin, reply)) as (incoming, outgoing):
+                replies = _Replies(outgoing)  # no line is read before this
+                server = self._lowlevel_server
+                await server.run(incoming, replies, server.create_initialization_options())
