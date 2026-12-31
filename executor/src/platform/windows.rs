@@ -866,7 +866,8 @@ fn resume_or_end(process: HANDLE, thread: HANDLE) -> io::Result<()> {
 }
 
 /// `(on this object, handed on to files and folders in it)`: does `path` allow
-/// `sid` to read and run?
+/// `sid` to read and run? Only entries that allow count: in the AppContainer Windows
+/// passes over one that denies `sid` (measured on Server 2025).
 fn read_permission(sid: PSID, path: &Path) -> io::Result<(bool, bool)> {
     let path_w = to_wide(&path.to_string_lossy());
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -893,7 +894,7 @@ fn read_permission(sid: PSID, path: &Path) -> io::Result<(bool, bool)> {
     }
     for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
         let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
             continue;
         }
         let ace = ace as *const ACCESS_ALLOWED_ACE;
@@ -921,19 +922,20 @@ fn read_permission(sid: PSID, path: &Path) -> io::Result<(bool, bool)> {
 
 /// Is `program` a batch file that cannot do its work in the AppContainer?
 ///
-/// Measured with Kotlin: `bin\kotlinc.bat` starts, and the compiler in the `lib`
-/// folder beside `bin` cannot be read there, unless Windows gives app containers
-/// that permission, as it does under Program Files. The language list asks this;
-/// always false without the container.
+/// Known for Kotlin alone, where it was measured: `kotlinc.bat` starts, and the
+/// compiler in the `lib` folder beside its own cannot be read there, unless Windows
+/// gives app containers that permission, as it does under Program Files. What
+/// another batch file needs is not known, so it stays listed and doctor says what to
+/// look for. The language list asks this; always false without the container.
 pub fn cut_off_in_container(program: &Path) -> bool {
     let bin = program.parent().unwrap_or(Path::new(""));
     let lib = bin.parent().unwrap_or(Path::new("")).join("lib");
     appcontainer_requested()
         && super::is_batch_file(&program.to_string_lossy())
-        && bin
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
-        && lib.is_dir()
+        && program
+            .file_stem()
+            .is_some_and(|name| name.eq_ignore_ascii_case("kotlinc"))
+        && lib.join("kotlin-compiler.jar").is_file()
         && !all_application_packages_sid()
             .and_then(|sid| read_permission(sid.0, &lib))
             .is_ok_and(|(here, _)| here)
