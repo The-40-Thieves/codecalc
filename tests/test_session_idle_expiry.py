@@ -528,6 +528,77 @@ try:
 except RuntimeError as _exc:
     check("close() does not raise when no thread can be started", False, f"-> {_exc}")
 
+
+_ended: list[str] = []
+_worker = object.__new__(sessions.Worker)
+_worker._close_lock, _worker._closed, _worker._proto = threading.Lock(), False, None
+_worker.proc = types.SimpleNamespace(stdin=None, stdout=None, stderr=None,
+                                     wait=lambda timeout=None: 0, kill=lambda: None)
+for _windows, _expected in ((True, ["kill"]), (False, ["kill", "reap"])):
+    _saved = (sessions.executor.IS_WINDOWS, sessions.executor._kill_group,
+              sessions.executor._reap_group)
+    sessions.executor.IS_WINDOWS = _windows
+    sessions.executor._kill_group = lambda _proc: _ended.append("kill")
+    sessions.executor._reap_group = lambda _proc: _ended.append("reap")
+    try:
+        _worker._closed = False
+        _ended.clear()
+        _worker.close()
+    finally:
+        (sessions.executor.IS_WINDOWS, sessions.executor._kill_group,
+         sessions.executor._reap_group) = _saved
+    check(f"closing a worker ends its tree {'once on Windows' if _windows else 'and then its group on POSIX'}",
+          _ended == _expected, f"-> {_ended}")
+
+
+# ── What a worker started ends with it, on every way a worker ends ──────────
+def _child_pid_gone(pid: int) -> bool:
+    """Whether it ended within 5 seconds; if not, it is ended here."""
+    until = time.monotonic() + 5
+    while time.monotonic() < until:
+        try:
+            os.kill(pid, 0)
+            stat = pathlib.Path(f"/proc/{pid}/stat")
+            if stat.exists() and stat.read_text().rpartition(")")[2].split()[0] == "Z":
+                return True
+        except OSError:
+            return True
+        time.sleep(0.02)
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:  # it ended since the last look
+        return True
+    return False
+
+
+if os.name != "nt" and "python3" in WORKER_LANGS:
+    # Ignores SIGTERM, and holds none of the worker's streams.
+    _start_child = (
+        "import subprocess, sys, os, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print(1, flush=True); time.sleep(60)'], stdout=subprocess.PIPE, "
+        "stdin=subprocess.PIPE, stderr=subprocess.PIPE)\n"  # /dev/null is refused to a session
+        "child.stdout.readline()\n"
+        "open('child', 'w').write(str(child.pid))\n")
+    for _how, _then, _limit in (("session_stop", "", 20), ("a timeout", "time.sleep(60)", 3),
+                                ("a worker that ends during a call", "os._exit(3)", 20)):
+        _sid = sessions.start("python3")["session_id"]
+        _worker = sessions._workers[_sid]
+        _pid_file = sessions._session_dir(_sid) / "child"
+        _reply = sessions.execute(_sid, _start_child + _then, timeout=_limit)
+        _pid = int(_pid_file.read_text())
+        if not _then:
+            sessions.stop(_sid)
+        _gone = _child_pid_gone(_pid)
+        check(f"{_how}: a child that ignores SIGTERM ends with its worker", _gone,
+              f"-> {str(_reply)[:160]}")
+        check(f"{_how}: the worker is collected and its streams are closed",
+              _worker.proc.returncode is not None and _worker.proc.stdin.closed,
+              f"-> {_worker.proc.returncode}")
+        if _then:
+            sessions.stop(_sid)
+
 print(f"\n=== {len(FAILS)} FAILURE(S) ===" if FAILS else
       "\n=== SESSION IDLE-EXPIRY REAPS THE WORKER, NOT JUST THE BOOKKEEPING ===")
 sys.exit(1 if FAILS else 0)

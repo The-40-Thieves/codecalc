@@ -1177,7 +1177,7 @@ def _remove_lock_file(session_id: str) -> None:
 def _is_pid_alive(pid: int) -> bool:
     """Cross-platform "is this pid CURRENTLY a live process" check.
 
-    Distinct from `Worker.alive()` (`Popen.poll()`) on purpose: `poll()`
+    Distinct from `Worker.alive()` (`executor.has_exited()`) on purpose: that
     only works on a handle THIS process itself spawned, and a lockfile's pid
     was written by a DIFFERENT process (a server that may or may not still
     be running) that the reader here never spawned and holds no handle for.
@@ -3742,7 +3742,16 @@ class Worker:
         return "\n".join(self._stderr_log[-n:])
 
     def alive(self) -> bool:
-        return self.proc.poll() is None
+        if not executor.has_exited(self.proc, 0):
+            return True
+        # Seen dead: end what it left running, then collect it, in that order
+        # (see `executor.has_exited`). `close()` does both by itself.
+        with self._close_lock:
+            if not self._closed and self.proc.returncode is None:
+                executor._reap_group(self.proc)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.proc.wait(timeout=3)
+        return False
 
     def run(self, code: str, stdin: str = "", timeout: int = 30) -> dict:
         if not self.alive():
@@ -3763,6 +3772,7 @@ class Worker:
                     return {"ok": False, "error": f"{self.language} worker timed out",
                             "verdict": "TLE"}
                 if line == "":
+                    self.close()  # it ended, or can never answer again
                     return {"ok": False, "error": "worker closed", "verdict": "RTE"}
                 out = json.loads(line)
             except (OSError, json.JSONDecodeError, ValueError) as exc:
@@ -3819,6 +3829,11 @@ class Worker:
             self._closed = True
         try:
             executor._kill_group(self.proc)
+            # That returns as soon as the worker has ended. What it started may
+            # still be there, for example because it ignores SIGTERM. On Windows
+            # it has ended the whole tree already.
+            if not executor.IS_WINDOWS:
+                executor._reap_group(self.proc)
         except Exception:
             with contextlib.suppress(Exception):
                 self.proc.kill()
@@ -3874,6 +3889,8 @@ class _TailReader:
         import time as _time
 
         while True:
+            # Asked before the read: what it wrote last is then in the file.
+            gone = executor.has_exited(self._proc, 0)
             try:
                 with self._path.open("rb") as fh:
                     fh.seek(self._offset)
@@ -3886,7 +3903,7 @@ class _TailReader:
             if b"\n" in self._buf:
                 line, self._buf = self._buf.split(b"\n", 1)
                 return line + b"\n"
-            if self._proc.poll() is not None and not chunk:
+            if gone and not chunk:
                 return b""          # worker exited and wrote nothing more
             _time.sleep(0.005)
 

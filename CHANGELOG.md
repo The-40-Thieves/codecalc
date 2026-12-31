@@ -213,6 +213,16 @@ behind it.
 
 - **A timeout ends the run's first process directly as well as its group (`executor/src/platform/unix.rs`, `codecalc/executor.py`, `codecalc/sessions.py`):** the same holds for the compile step, a stop request and the Python fallback. The executor waits at most 2 seconds for an ended process, and a timed-out call on the fallback or in a session no longer waits long for its output streams to close.
 
+- **The result of a slow strict run is kept (THE-2233):** the client waits as long as the strict service may take, including starting and removing the container. It used to give up 5 seconds after the run's own timeout.
+- **`serve-strict` starts without a `docker` program (THE-2233):** it says so and reports `ready: false`, as it does when Docker is down. It used to end with a traceback.
+- **What a run leaves running is ended while its group number is still the run's (THE-2233):** this applies to the Python fallback and to session workers, also where the system or a host program collects child processes by itself.
+- **The server resets an ignored SIGCHLD at start (THE-2233):** a launcher that ignores it no longer costs runs their exit codes.
+- **Cancelling a strict run while Docker does not answer answers 503 in plain words (THE-2233).**
+- **Ending a session ends all that its worker started (THE-2233):** also a process that ignores SIGTERM, and also when the worker ends by itself during a call.
+- **A strict run that waits for a free worker keeps its result (THE-2233):** its time counts from when it starts.
+- **`serve-strict` looks for left-over containers again once Docker is back (THE-2233):** before it reports ready and before the first run. This goes on beside the requests: until it is done, health says not ready and a run gets 503, both at once.
+- **Cancelling through the remote strict provider says when the service could not use Docker (THE-2233):** a 503 of the service itself carries `reason: docker_unavailable`, also in the header `X-Codecalc-Reason`.
+
 - **Kotlin is no longer listed as available without its compiler (`codecalc/executor.py`, `executor/src/main.rs`, THE-2162):** `list_languages` and `--probe` now need `kotlinc` as well as `java`.
 
 - **`verify_optimization` compares the output at every size it times (`codecalc/optimization.py`, THE-2128):** it compared outputs only on the small test inputs, so a candidate that was wrong only at larger sizes was accepted as "verified faster". It is now rejected, and `reason` names the sizes. Output that was cut, or empty on both sides, at a timed size is not accepted either, and a candidate that crashes there is said to have crashed. An accepted result says up to which size the outputs were compared (`outputs_compared`), and a candidate too fast to time is judged on its runs at the original's sizes. Sizes that end up equal after scaling, such as 1000 and 10000 for a fast program, count as one, and the answer then suggests other steps. Result contract 1.23.0.
