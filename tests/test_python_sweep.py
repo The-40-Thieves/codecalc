@@ -381,6 +381,13 @@ if "node" in WORKER_LANGS:
         check("Node output of 128 KiB in few characters is cut at 64 KiB, between characters",
               r.get("output_truncated") is True and kept == "a" + "\U0001f600" * 16383,
               f"-> {len(kept.encode())} bytes, {kept[-3:]!a}, {r.get('verdict')}")
+        r = sessions.execute(s, "process.stdout.write('a'.repeat(65533) + '\\uFFFDb')", timeout=20)
+        kept = (r.get("stdout") or "").removesuffix("\n...[truncated]")
+        check("a replacement character that was printed and fits is kept",
+              kept == "a" * 65533 + "\ufffd", f"-> {len(kept.encode())} bytes, {kept[-3:]!a}")
+        r = sessions.execute(s, "process.stdout.write('a'.repeat(65536))", timeout=20)
+        check("exactly 64 KiB is not cut",
+              r.get("stdout") == "a" * 65536 and not r.get("output_truncated"), f"-> {r.get('verdict')}")
     finally:
         sessions.stop(s)
 

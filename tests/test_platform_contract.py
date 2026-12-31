@@ -229,6 +229,8 @@ KNOWN_FALLBACK_UNENFORCED = {
     # raises and the ceiling looks applied. The Rust backend has carried
     # `memory_limit_not_enforced_on_macos` for this; the fallback did not.
     "max_memory_mb: setrlimit(RLIMIT_AS) is accepted and then ignored on macOS",
+    # The default ceiling, where the caller asked for none.
+    "memory_limit_not_enforced_on_macos",
     "strict_profile_not_requested",
 }
 
@@ -255,6 +257,12 @@ if not executor._rust:
     check("everything it reports is from the documented vocabulary",
           set(clean.get("unenforced") or []) <= KNOWN_FALLBACK_UNENFORCED,
           f"-> {sorted(set(clean.get('unenforced') or []) - KNOWN_FALLBACK_UNENFORCED)}")
+    check("a default run names the missing memory ceiling on macOS, and only there",
+          ("memory_limit_not_enforced_on_macos" in (clean.get("unenforced") or []))
+          is (sys.platform == "darwin"), f"-> {clean.get('unenforced')}")
+    asked = executor.execute("python3", "print(1)", timeout=15, max_memory_mb=512).get("unenforced") or []
+    check("a run with a ceiling of its own names it once",
+          "memory_limit_not_enforced_on_macos" not in asked, f"-> {asked}")
     check("fallback run discloses strict_profile_not_requested",
           "strict_profile_not_requested" in (clean.get("unenforced") or []),
           f"-> {clean.get('unenforced')}")
