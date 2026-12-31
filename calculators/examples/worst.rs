@@ -65,11 +65,11 @@ fn main() {
     for (label, call) in [
         (
             "radix, long fraction",
-            &(|| codecalc_calculators::radix_convert(&long(36, 200_000), 36, 2))
+            &(|| codecalc_calculators::radix_convert(&long(36, 9_998), 36, 2))
                 as &dyn Fn() -> codecalc_calculators::Object,
         ),
         ("radix, longest reduced", &|| {
-            codecalc_calculators::radix_convert(&long(10, 180_000), 10, 16)
+            codecalc_calculators::radix_convert(&long(10, 9_998), 10, 16)
         }),
         ("truth table, long names", &|| {
             codecalc_calculators::truth_table(&names.join(" or "))

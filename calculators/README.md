@@ -115,11 +115,9 @@ of its two sides that amount, so it can take twice as long. The count depends on
 input, so every machine refuses the same expressions. `cargo run --release
 --example worst` times the expensive ones.
 
-`radix_convert` counts the same way. It refuses a fraction of much more than
-100,000 digits, which Python converts however long it takes.
-
 Sizes are limited too:
 
+- `radix_convert` takes at most 10,000 characters, as in Python.
 - `calc_stats` and `percentiles` take at most 1,000,000 numbers.
 - `truth_table` refuses a table of more than 32 MiB of JSON. Only long variable
   names reach that. The size is worked out before the table is built, so a mostly

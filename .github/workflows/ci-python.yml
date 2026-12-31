@@ -554,7 +554,7 @@ jobs:
       # than in the sandbox job.
       - name: absent-input regressions
         run: uv run --no-sync --no-build python tests/test_absent_input_sweep.py
-      - name: wired unit & regression suites (bits/symbolic, reachability, confirmation, deps, matrix, mcpb, snapshot, setup, trace)
+      - name: wired unit & regression suites (bits/symbolic, reachability, confirmation, deps, guarded worker, matrix, mcpb, snapshot, setup, trace)
         shell: bash
         run: |
           set -euo pipefail
@@ -566,6 +566,7 @@ jobs:
             tests/test_confirmation_gate.py \
             tests/test_decimal_digits.py \
             tests/test_dependencies.py \
+            tests/test_guarded_worker.py \
             tests/test_matrix.py \
             tests/test_mcpb_manifest.py \
             tests/test_plan_order.py \
