@@ -1344,7 +1344,7 @@ _real = {(o, n): getattr(o, n) for o, n in (
     (executor, "_rust"), (executor, "_strict_profile_requested"))}
 doctor._runtime_status = lambda cmd: ("installed", f"/nowhere/{cmd}.bat", None)
 doctor._probe_version = lambda *_a, **_k: (None, "a stand-in", True, False, 0.0)
-_answer = {"lua": False}
+_answer = {"lua": False, "kotlin": False}
 executor.probe = lambda timeout=15, *, fallback=True: _asked.append(timeout) or (
     {"lua": True} if fallback else _answer)
 executor._rust = "codecalc-exec"
@@ -1354,9 +1354,15 @@ try:
     for _how, _kw in (("plain", {}), ("deep", {"deep": True, "deep_budget_s": 5.0}),
                       ("spent", {"deep": True, "deep_budget_s": 0.0})):
         _asked.clear()
-        _lua = next(r for r in doctor.report(**_kw)["runtimes"] if r["name"] == "lua")
-        _rows[_how] = (list(_asked), _lua["status"], "cannot read" in (_lua.get("detail") or ""))
-    _spent = _lua.get("detail") or ""
+        _full_report = doctor.report(**_kw)
+        _by_name = {r["name"]: r for r in _full_report["runtimes"]}
+        _kotlin = _by_name["kotlin"]
+        _rows[_how] = (list(_asked), _kotlin["status"], "cannot read" in (_kotlin.get("detail") or ""))
+        if _how == "plain":
+            _lua = _by_name["lua"]
+    _spent = _by_name["lua"].get("detail") or ""
+    doctor._probe_version = lambda *_a, **_k: (None, None, False, False, None)
+    _skipped = doctor.report(deep=True, deep_budget_s=0.0)
     _answer = {}
     _asked.clear()
     _report = doctor.report()
@@ -1367,12 +1373,18 @@ finally:
         setattr(_o, _n, _value)
 check("one report asks the binary once about all batch files",
       _rows["plain"] == ([15], "unhealthy", True), f"-> {_rows['plain']}")
+check("any other batch file that the binary does not list was not found by it",
+      _lua["status"] == "unhealthy" and "does not find" in _lua["detail"] and "lib" not in _lua["detail"],
+      f"-> {_lua}")
 check("...within the budget of a deep report",
       len(_rows["deep"][0]) == 1 and 0 < _rows["deep"][0][0] <= 5 and _rows["deep"][2],
       f"-> {_rows['deep']}")
 check("...and not once it is spent, which the row says",
       _rows["spent"][0] == [] and not _rows["spent"][2] and "was not checked" in _spent,
       f"-> {_rows['spent']} {_spent!r}")
+check("a check of the AppContainer that the budget left out counts as skipped",
+      _skipped["deep_budget_exhausted"] is True and _skipped["deep_skipped"] > len(doctor._HELLO),
+      f"-> {_skipped['deep_budget_exhausted']} {_skipped['deep_skipped']}")
 check("a binary that gives no answer is asked once, and the row says it was not checked",
       _silent_asked == 1 and _silent["status"] == "installed"
       and "was not checked" in (_silent.get("detail") or "")

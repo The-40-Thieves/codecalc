@@ -582,7 +582,11 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
                                     min(15, max(0.1, deadline - time.monotonic())),
                                     fallback=False)
         if contained_batch and not (listed or {}).get(name, True):
+            # Known for Kotlin alone. Any other "no" is a runtime that the binary did
+            # not find, such as one installed since it was asked.
             status, path_detail = "unhealthy", (
+                f"{_NOT_A_FILE}: the executor does not find {_shown(Path(path))}. Run doctor again"
+                if Path(path).stem.lower() != "kotlinc" else
                 f"{_NOT_A_FILE}: in the AppContainer {_shown(Path(path))} cannot read the "
                 "compiler in the `lib` folder beside its own. Install it under Program Files, where Windows "
                 "lets app containers read")
@@ -596,7 +600,9 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
         elif contained_batch and not _open_to_containers(path):
             row["detail"] = (_BATCH_IN_APPCONTAINER if name in (listed or {})
                              else _CONTAINER_NOT_CHECKED)
-        if probe_error and _BUDGET_TAG in probe_error:
+        if (probe_error and _BUDGET_TAG in probe_error) or (
+                contained_batch and listed is None and not probe_error
+                and name not in _HELLO):  # those are counted below
             budget_skipped += 1
         if second_detail:
             row["detail"] = second_detail
