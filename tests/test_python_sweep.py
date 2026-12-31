@@ -196,6 +196,28 @@ for _forced_lang in ("python3", "node"):
     finally:
         sessions._FORCE_FILE_PROTOCOL = False
 
+# A worker can write its answer and end just before its reader looks whether it is
+# still there. The answer counts.
+_proto = pathlib.Path(tempfile.mkdtemp()) / "proto"
+_proto.write_bytes(b"")
+
+
+def _answers_and_ends(_proc, _wait):
+    if not _proto.stat().st_size:
+        _proto.write_bytes(b"answer\n")
+    return True
+
+
+_has_exited = executor.has_exited
+executor.has_exited = _answers_and_ends
+try:
+    _line = sessions._TailReader(_proto, None).readline()
+finally:
+    executor.has_exited = _has_exited
+    shutil.rmtree(_proto.parent)
+check("file-backed protocol: an answer written just before the worker ends is read",
+      _line == b"answer\n", f"-> {_line!r}")
+
 # ═══ 3. a stateful session is not exempt from the output cap ═══════════════
 # It returned a 20 MB string whole, built three times over in memory on the way
 # out through JSON, while the sandboxed path capped at 64 KiB and said OLE.
