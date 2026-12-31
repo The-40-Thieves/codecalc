@@ -4240,6 +4240,18 @@ function cap(s) {
   return kept.length === s.length ? [s, false] : [kept + '\n...[truncated]', true];
 }
 
+// The text of what a program threw. Reading `stack` and making a text of it can
+// run code of the program, so this has a time limit, which also ends such code.
+const ERROR_TEXT_MS = 200;
+const limited = vm.createContext({ run: null });
+function textOf(thrown) {
+  let text;
+  limited.run = () => { text = String((thrown && thrown.stack) || thrown); };
+  try { vm.runInContext('run()', limited, { timeout: ERROR_TEXT_MS }); } catch { text = undefined; }
+  limited.run = null;
+  return text === undefined ? 'an error that cannot be shown as text' : text;
+}
+
 rl.on('line', (line) => {
   line = line.trim();
   if (!line) return;
@@ -4255,8 +4267,7 @@ rl.on('line', (line) => {
     vm.runInContext(req.code, context, { timeout: Math.max(1, (req.timeout_ms | 0) || 30000) });
   } catch (e) {
     ok = false;
-    // The code may have set any `stack`, also one that is no text or throws.
-    try { err = String((e && e.stack) || e); } catch { err = 'an error that cannot be shown as text'; }
+    if (!holder.stderr) err = textOf(e);
   }
   const [out, outTrunc] = cap(holder.stdout);
   const [errOut, errTrunc] = cap(holder.stderr || err);

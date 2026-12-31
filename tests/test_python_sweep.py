@@ -221,7 +221,9 @@ FULL = {
 LONG_ERROR = {"python3": "raise ValueError('x' * 3_000_000)", "node": "throw new Error('x'.repeat(3000000))"}
 #: What a program may throw: a stack that is no plain text, or cannot be read.
 ODD_STACKS = (("{stack: new String('boxed')}", "boxed"), ("{stack: 7}", "7"), ("null", "null"),
-              ("{get stack() { throw 1; }}", "cannot be shown"), ("{stack: {toString: null}}", "cannot be shown"))
+              ("{get stack() { throw 1; }}", "cannot be shown"), ("{stack: {toString: null}}", "cannot be shown"),
+              ("{stack: {toString() { for (;;); }}}", "cannot be shown"),
+              ("(console.error('said before'), {stack: {toString() { for (;;); }}})", "said before"))
 #: Lines without an end on the streams that nothing reads for a call.
 NO_NEWLINE = {
     "python3": "",
