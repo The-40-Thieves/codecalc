@@ -469,13 +469,13 @@ def run_canaries() -> dict:
     in-process against the same functions the MCP tools call — proof the
     connection would actually work, not just that the process starts.
 
-    Deliberately calls `executor.execute`/`logic.evaluate_expression`
+    Deliberately calls `executor.execute_own`/`logic.evaluate_expression`
     directly rather than spawning `codecalc.server` and speaking MCP over a
     pipe to itself: this needs to know THIS process's backend/extras worked,
     which a subprocess round-trip would only re-measure indirectly and much
     more slowly.
     """
-    exec_result = executor.execute("python3", 'print("codecalc-setup-canary")', timeout=10)
+    exec_result = executor.execute_own("python3", 'print("codecalc-setup-canary")', timeout=10)
     exec_ok = bool(exec_result.get("ok")) and "codecalc-setup-canary" in (exec_result.get("stdout") or "")
 
     expr_result = logic.evaluate_expression("sqrt(144) + 2**10")

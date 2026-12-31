@@ -584,7 +584,7 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
                 budget_skipped += 1
                 row.setdefault("probe_error", f"{name} hello-world run: not run, {_BUDGET_TAG}")
             elif name in _HELLO:
-                probe = executor.execute(name, _HELLO[name], timeout=_hello_timeout(deadline))
+                probe = executor.execute_own(name, _HELLO[name], timeout=_hello_timeout(deadline))
                 ran = probe.get("ok") is True and "codecalc" in (probe.get("stdout") or "")
                 row["status"] = "available" if ran else "unhealthy"
                 if not ran:

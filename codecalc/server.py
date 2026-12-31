@@ -69,6 +69,7 @@ from . import (
     run_supervisor,
     runtimes,
     sessions,
+    tool_policy,
     tools,
     tracing,
     translation,
@@ -1184,6 +1185,7 @@ def _tool(*d_args, **d_kwargs):
     def deco(fn):
         name = d_kwargs.get("name", fn.__name__)
         TOOL_GROUPS[name] = group
+        fn = tool_policy.gate(name, fn, lambda: _audit_log)
         if group not in _ACTIVE_GROUPS:
             # Recorded above for doctor's benefit, never registered: this is
             # the whole of the enforcement. No entry in `_tool_manager`
@@ -2001,7 +2003,8 @@ def run_submit(
         return dep_parse_error
 
     run_spec, decision, rejection = execution_service.broker_run(
-        spec, provider_obj, policy=capabilities.policy_from_env(), audit=_audit_log)
+        spec, provider_obj, policy=capabilities.policy_from_env(), audit=_audit_log,
+        installs=bool(dep_specs))
     if rejection is not None:
         return rejection
 
@@ -3786,6 +3789,12 @@ def main() -> None:
         # above; it does its own bearer-required / non-loopback handling.
         from . import strict_service
         raise SystemExit(strict_service.main(sys.argv[2:]))
+    # Before either server starts, and on stderr: stdout belongs to the protocol.
+    try:
+        capabilities.policy_from_env()
+    except ValueError as exc:
+        print(f"codecalc: {exc}. Fix the value, or unset it to run without a policy.", file=sys.stderr)
+        raise SystemExit(2) from exc
     if len(sys.argv) > 1 and sys.argv[1] == "serve-http":
         rest = sys.argv[2:]
         host = (rest[rest.index("--host") + 1]

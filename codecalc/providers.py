@@ -19,7 +19,7 @@ from typing import Protocol, runtime_checkable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
-from . import __version__, contract, errors, executor, spec_identity
+from . import __version__, capabilities, contract, errors, executor, spec_identity
 from .provider_adapters.piston import PistonHTTPTransport
 from .strict_runtime import ENFORCEMENT_CONTROLS, ISOLATION_PROFILE
 
@@ -328,10 +328,32 @@ def attach_receipt(spec: ComputationSpec, provider: ExecutionProvider,
     session it happened in. Keyword-only and defaulting to None, so every
     session-less caller (execute/execute_stream, run_supervisor) is unchanged.
     """
+    # A denial that nothing enforced is said in the result itself, for every
+    # provider, before the receipt copies `unenforced`. Also for a run that broke
+    # off and has no verdict: its program may have started.
+    if capabilities.network_left_open(capability_decision):
+        capabilities.disclose_open_network(result)
     result["provider"] = _execution_receipt(spec, provider.describe(), result,
                                              session_id=session_id,
                                              capability_decision=capability_decision)
     return result
+
+
+def raised_result(exc: Exception, provider_id: str, capability_decision: object | None,
+                  *, what: str = "run", **fields) -> dict:
+    """The coded failure of a run whose provider raised.
+
+    `provider_error` carries the exception's own stable `code` where it has one
+    (UnsupportedCapability, ProviderOperationFailure) and its type name otherwise.
+    Its program may have run, so this too says that the network was open.
+    """
+    result = errors.error_result(
+        errors.INTERNAL, f"{what} failed: {exc}",
+        provider_error=getattr(exc, "code", None) or type(exc).__name__,
+        requested_provider=provider_id, **fields)
+    if capabilities.network_left_open(capability_decision):
+        capabilities.disclose_open_network(result)
+    return contract.stamp(result)
 
 
 class UnsupportedCapability(RuntimeError):

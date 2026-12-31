@@ -38,7 +38,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from . import contract, errors, registry
+from . import capabilities, contract, errors, registry
 
 #: POSIX-only stdlib. `resource` does not exist on Windows at all, so importing
 #: it unconditionally made `import codecalc` fail there before any code ran.
@@ -1907,6 +1907,14 @@ def no_net_kernel_enforcement_available() -> bool:
         return _NO_NET_KERNEL_ENFORCEMENT
 
 
+def network_can_be_blocked() -> bool:
+    """Whether `no_net` holds for a local run on this host, and is not best effort.
+
+    The answer that the local provider gives as `network_control`.
+    """
+    return _rust is not None and no_net_kernel_enforcement_available()
+
+
 def _name_the_failure(result: dict) -> None:
     """Give a native result that says nothing was started its `error`, for a
     binary older than this package. Both native paths use it.
@@ -2159,11 +2167,31 @@ def execute(language: str, code: str, stdin: str = "", timeout: int = 10,
     is the one place that can make them agree. Doing it inside either backend
     would put the version on one of them and leave `check_parity`'s key-set
     diff to discover the asymmetry later.
+
+    The capability policy is asked here as well as in the tools, so that no local
+    run is started past it: where it withholds the network, the program runs with
+    `no_net`. On a host that cannot enforce that, the result says so, or with
+    `strict` nothing runs.
     """
-    return contract.stamp(_execute_uncontracted(
+    policy = capabilities.policy_from_env()
+    withheld = policy is not None and capabilities.network_withheld(policy)
+    can_block = withheld and network_can_be_blocked()
+    if withheld and policy.strict and not can_block:
+        return contract.stamp(capabilities.unenforceable_result(
+            policy, "strict policy: the network is withheld, and this host cannot keep a run from it"))
+    result = contract.stamp(_execute_uncontracted(
         language, code, stdin=stdin, timeout=timeout, workdir=workdir,
         max_memory_mb=max_memory_mb, max_output_kb=max_output_kb,
-        max_cpu=max_cpu, no_net=no_net))
+        max_cpu=max_cpu, no_net=no_net or can_block))
+    if withheld and not can_block and "verdict" in result:
+        capabilities.disclose_open_network(result)
+    return result
+
+
+def execute_own(language: str, code: str, timeout: int) -> dict:
+    """Run a fixed program of codecalc's own, for `doctor` and `setup`. The policy
+    is about programs that a caller sends, so it is not asked."""
+    return contract.stamp(_execute_uncontracted(language, code, timeout=timeout))
 
 
 def _open_to_read(path: Path) -> int:

@@ -105,6 +105,13 @@ check("strict rejects a denial the provider cannot enforce",
       _unenf.rejected is True
       and _unenf.provider_error == capabilities.CAPABILITY_UNENFORCEABLE)
 _enf = capabilities.broker(frozenset({NET}), policy=_strict, provider_supported=_SUPPORTS_NET)
+check("strict rejects it also for a job that set no_net itself",
+      capabilities.broker(frozenset(), policy=_strict, provider_supported=_NO_SUPPORT).provider_error
+      == capabilities.CAPABILITY_UNENFORCEABLE)
+_only = capabilities.broker(frozenset({NET}), provider_supported=_NO_SUPPORT,
+                            policy=capabilities.CapabilityPolicy(strict=True, source="strict"))
+check("strict alone denies nothing to a run",
+      _only.rejected is False and _only.approved == frozenset({NET}))
 check("strict does NOT reject when the denial IS enforceable",
       _enf.rejected is False and _enf.denied == frozenset({NET}))
 

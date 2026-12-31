@@ -44,7 +44,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path, PurePath
 
-from . import errors, executor, landlock, registry
+from . import capabilities, errors, executor, landlock, registry
 
 SESSION_ROOT = Path(os.environ.get("CODECALC_SESSION_ROOT", "~/.codecalc/sessions")).expanduser()
 
@@ -2570,7 +2570,12 @@ def _session_unenforced(w: Worker | None) -> list[str]:
     """
     if w is None:
         return []
-    out = [f"{k}: {v}" for k, v in _SESSION_STRUCTURAL_GAPS.items()]
+    gaps = dict(_SESSION_STRUCTURAL_GAPS)
+    refused = _worker_refused(w.language)
+    if refused is not None:
+        # Said when the session starts, so that nobody learns it from the first call.
+        gaps["no_net"] = f"execute_code in this session is refused: {refused[1]}"
+    out = [f"{k}: {v}" for k, v in gaps.items()]
     if not w.confined:
         abi = landlock.abi_version()
         why = "kernel reports Landlock ABI 0" if abi == 0 else f"ABI {abi}"
@@ -2581,6 +2586,26 @@ def _session_unenforced(w: Worker | None) -> list[str]:
         # saying "confined" without that reads as more than it is.
         out.extend(landlock.unenforced_reasons(scope="session"))
     return out
+
+
+def _worker_refused(language: str) -> tuple[capabilities.CapabilityPolicy, str] | None:
+    """The policy that refuses code for a session's worker, and why; or None.
+
+    A worker cannot be kept from the network. Where another way can be blocked,
+    that is the one to use. Where nothing can, the worker is no different from any
+    other run: it goes on and `unenforced` names `no_net`, unless `strict`.
+    """
+    policy = capabilities.policy_from_env()
+    if policy is None or not capabilities.network_withheld(policy):
+        return None
+    if executor.network_can_be_blocked():
+        return policy, (f"the capability policy withholds the network, and the {language} "
+                        "worker of a session cannot be kept from it. Write the code to a file "
+                        "of the session and use session_run, or run it without a session")
+    if policy.strict:
+        return policy, ("strict policy: the network is withheld, and this host cannot keep a "
+                        "session's worker from it")
+    return None
 
 
 def execute(session_id: str, code: str, language: str | None = None,
@@ -2637,6 +2662,9 @@ def execute(session_id: str, code: str, language: str | None = None,
     if w is not None:
         if language and registry.canonical(language) != w.language:
             return {"ok": False, "error": f"session is {w.language}, not {language}"}
+        refused = _worker_refused(w.language)
+        if refused is not None:
+            return capabilities.unenforceable_result(*refused)
         asked = {"max_memory_mb": max_memory_mb, "max_cpu": max_cpu,
                  "no_net": no_net, "max_output_kb": max_output_kb}
         out = w.run(code, stdin=stdin, timeout=timeout)

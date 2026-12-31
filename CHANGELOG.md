@@ -50,6 +50,13 @@ behind it.
 
 ### Changed
 
+- **The network policy holds for every tool (`CODECALC_CAPABILITY_POLICY`; `codecalc/tool_policy.py`, `codecalc/capabilities.py`, `codecalc/executor.py`, `codecalc/sessions.py`, THE-2250):**
+  - Under `deny-network` every tool that runs code runs it without the network.
+  - What cannot do that on a host that can block the network is refused with `permission_denied` / `capability_unenforceable`: the worker of a `python3` or `node` session, and a provider without control over the network.
+  - On a host that cannot block the network at all (Windows, macOS, no native executor, no kernel filter) the code runs and `unenforced` has a `no_net` entry. With `deny-network,strict` it is refused.
+  - `install_package`, `runtimes_status` and `update_runtimes` are refused with `permission_denied` / `capability_not_requested` under `deny-network` or `strict`, as a run with declared `dependencies` is.
+  - `session_start` and a restored session say in `unenforced` when code for their worker will be refused.
+  - The server does not start with an unknown directive in the variable, and names it on stderr.
 - **Results of `%`, `//`, `floor` and similar on decimals say when they are not exact (`codecalc/decimal_digits.py`, THE-2225):** a decimal keeps about 15 digits, so `(10.0**30) % 7` is 5 where whole numbers give 1. The value is unchanged; `note` now names the operation and says to write whole numbers without a decimal point. Applies to `%`, `//`, `Mod`, `floor`, `ceiling`, `frac`, `Integer`, `gcd`, `lcm`, `nextprime` and `prevprime` in `evaluate_expression`, `symbolic`, `algebraic_equiv` and `matrix`. Results that agree with the exact ones, such as `5.5 % 2`, have no note. Digits lost where a symbol cancels first are not noticed.
 
 - **What codecalc connects to is written down (`SECURITY.md`):** it works offline and connects only when asked, and each part that can connect is named with what turns it on.
@@ -208,6 +215,7 @@ behind it.
 - **Streamed output keeps to the cap (`codecalc/executor.py`, THE-2236):** `streamed_partial` holds at most `max_output_kb` (64 KiB by default) and ends in the marker `stdout` has, `\n...[truncated]`, when it was cut; progress still counts everything printed. It includes what was printed just before the end, and characters written in two parts are read whole.
 - **A run's output is what the program printed (`executor/src/main.rs`, `codecalc/executor.py`, `codecalc/tracing.py`, THE-2236):** output, partial output and the trace of `trace_execution` are read from files opened once, and only from plain files. A trace file that is not a plain file gives an empty trace with `events_consistent: false`.
 - **Folders of runs and sessions are private (`executor/src/main.rs`, `codecalc/sessions.py`, `codecalc/run_supervisor.py`, THE-2236):** on Linux and macOS new folders for runs, sessions, snapshots and run records, and the folders made above them, have rights for the current user only, whatever the umask. Folders that exist already keep their rights.
+- **`run_inspect` returns the failure of a run whose provider raised `TimeoutError` (`codecalc/run_supervisor.py`, THE-2250):** it answered that the result was not yet collectible.
 - **A cancelled stream ends everything its program started (`codecalc/executor.py`, THE-2236):** the executor is now asked to stop first, and ends the program's whole process group; before, programs that it had started went on running on Linux and macOS.
 
 - **A timeout ends the run's first process directly as well as its group (`executor/src/platform/unix.rs`, `codecalc/executor.py`, `codecalc/sessions.py`):** the same holds for the compile step, a stop request and the Python fallback. The executor waits at most 2 seconds for an ended process, and a timed-out call on the fallback or in a session no longer waits long for its output streams to close.

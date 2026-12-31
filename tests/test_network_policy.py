@@ -86,34 +86,47 @@ check("the receipt shows network requested but denied",
 check("an ENFORCED denial leaves network out of the effective set",
       caps_a["effective"] == [])
 
-# ── B. NON-strict policy ON + a provider that cannot control the network ───
-# no_net is NOT forced onto a provider that cannot enforce it. Forcing a
-# `no_net` the provider will ignore is dishonest, and against a provider that
-# RAISES on `no_net` (section B2, the real Piston shape) it turns a disclosable
-# leak into a hard `validation` error. The non-strict contract is DISCLOSE: run
-# the request AS-ASKED and surface the leak in the capabilities block (network
-# stays `effective`). This is the branch the CI python-fallback matrix exercises.
+# ── B. NON-strict policy + a provider that cannot control the network ──────
+# Where a local run could be blocked, this provider is refused. Where nothing
+# here can block, the run goes on as asked and `unenforced` says so. `no_net` is
+# never forced on such a provider: one that ignores it would seem to have kept
+# it, and one like Piston (section B2) raises on it.
+_real_can = executor.network_can_be_blocked
+
+
+def _under_deny(provider, *, host_can_block, no_net=False):
+    executor.network_can_be_blocked = lambda: host_can_block
+    try:
+        return _service(provider, _DENY).execute(
+            providers.ComputationSpec(language="python3", code="print(1)", no_net=no_net))
+    finally:
+        executor.network_can_be_blocked = _real_can
+
+
 prov_b = RecordingProvider(network_control=False)
-res_b = _service(prov_b, _DENY).execute(
-    providers.ComputationSpec(language="python3", code="print(1)", no_net=False))
+res_b = _under_deny(prov_b, host_can_block=False)
 check("non-strict deny-network does NOT force no_net a provider cannot enforce",
       prov_b.captured is not None and prov_b.captured.no_net is False)
 check("the unenforceable non-strict run completes (no hard-error)",
       res_b["ok"] is True)
+check("  ...and `unenforced` names the network, in the result and in the receipt",
+      any(e.startswith("no_net:") for e in res_b["unenforced"])
+      and res_b["provider"]["limits"]["unenforced"] == res_b["unenforced"], f"-> {res_b['unenforced']}")
 caps_b = res_b["provider"]["capabilities"]
 check("the receipt shows network requested and denied-by-policy",
       caps_b["requested"] == ["network"] and caps_b["denied"] == ["network"]
       and caps_b["approved"] == [])
-check("an UNENFORCEABLE denial discloses network as still effective (leak, disclosed)",
+check("an UNENFORCEABLE denial discloses network as still effective",
       caps_b["effective"] == ["network"] and caps_b["provider_supported"] == [])
+for _no_net in (False, True):
+    prov_b = RecordingProvider(network_control=False)
+    res_b = _under_deny(prov_b, host_can_block=True, no_net=_no_net)
+    check(f"where the host can block it, such a provider is refused (no_net={_no_net})",
+          res_b["ok"] is False and res_b.get("code") == "permission_denied"
+          and res_b.get("provider_error") == capabilities.CAPABILITY_UNENFORCEABLE
+          and "local provider" in res_b["error"] and prov_b.captured is None, f"-> {res_b}")
 
-# ── B2. NON-strict policy ON + a provider that RAISES on no_net (Piston shape)
-# This is the exact bug fixes: PistonExecutionProvider raises
-# UnsupportedCapability on no_net=True (network is a server-side setting, not a
-# per-request control). Before the fix the broker forced no_net onto it and
-# `execute` raised, so a network-requesting job hard-errored with a `validation`
-# result instead of running-with-disclosure. After the fix the request runs
-# as-asked and the leak is disclosed, identically to section B.
+# ── B2. the same + a provider that RAISES on no_net (Piston shape) ─────────
 class PistonShapedProvider(providers.LocalExecutionProvider):
     """A provider that, like the real Piston adapter, cannot enforce no_net and
     RAISES rather than silently ignoring it."""
@@ -137,16 +150,32 @@ class PistonShapedProvider(providers.LocalExecutionProvider):
                                "stderr": "", "exit_code": 0, "unenforced": []})
 
 prov_b2 = PistonShapedProvider()
-res_b2 = _service(prov_b2, _DENY).execute(
-    providers.ComputationSpec(language="python3", code="print(1)", no_net=False))
+res_b2 = _under_deny(prov_b2, host_can_block=False)
 check("non-strict deny-network on a RAISING provider RUNS (not a hard-error)",
       res_b2["ok"] is True and prov_b2.reached is True)
-check("the raising provider was reached with network left as-asked (no forced no_net)",
-      res_b2.get("error") is None and res_b2.get("provider_error") is None)
+check("  ...and says in `unenforced` that the network is open",
+      any(e.startswith("no_net:") for e in res_b2["unenforced"]), f"-> {res_b2['unenforced']}")
+
+
+class BrokenOffProvider(PistonShapedProvider):
+    """Its run breaks off, as a stream does whose executor is gone."""
+
+    def execute(self, spec: providers.ComputationSpec) -> dict:
+        return contract.stamp({"ok": False, "error": "stream failed: gone"})
+
+
+_broken = _under_deny(BrokenOffProvider(), host_can_block=False)
+check("  ...also when the run broke off and has no verdict",
+      _broken["ok"] is False and any(e.startswith("no_net:") for e in _broken.get("unenforced") or []),
+      f"-> {_broken.get('unenforced')}")
 caps_b2 = res_b2["provider"]["capabilities"]
 check("the raising-provider receipt discloses the unenforced denial as effective",
       caps_b2["requested"] == ["network"] and caps_b2["denied"] == ["network"]
       and caps_b2["approved"] == [] and caps_b2["effective"] == ["network"])
+prov_b2 = PistonShapedProvider()
+res_b2 = _under_deny(prov_b2, host_can_block=True)
+check("where the host can block it, the raising provider is refused by the policy",
+      res_b2.get("provider_error") == capabilities.CAPABILITY_UNENFORCEABLE and not prov_b2.reached)
 
 # ── C. strict + unenforceable denial: REJECTED, nothing runs ───────────────
 prov_c = RecordingProvider(network_control=False)
@@ -183,9 +212,17 @@ check("  ...with nothing requested, nothing is denied",
 
 # ── E. env parsing: the directives map to a policy ─────────────────────────
 pol_env = capabilities.policy_from_env(
-    {capabilities.POLICY_ENV: "deny-network, strict, bogus-token"})
+    {capabilities.POLICY_ENV: "deny-network, strict, "})
 check("CODECALC_CAPABILITY_POLICY=deny-network,strict parses to the right policy",
       pol_env is not None and NET in pol_env.default_deny and pol_env.strict is True)
+try:
+    _said = str(capabilities.policy_from_env({capabilities.POLICY_ENV: "strict, bogus-token"}))
+except ValueError as _exc:
+    _said = f"ValueError: {_exc}"
+check("an unknown directive is a ValueError that names it and the known ones",
+      _said.startswith("ValueError") and all(
+          word in _said for word in ("bogus-token", "deny-network", "allow-network", "strict")),
+      f"-> {_said}")
 pol_allow = capabilities.policy_from_env(
     {capabilities.POLICY_ENV: "deny-network,allow-network"})
 check("allow-network parses to an explicit grant",
