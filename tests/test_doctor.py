@@ -1406,11 +1406,30 @@ for _number, _winerror in ((errno.ENOMEM, None), (errno.EINVAL, 1450), (errno.EI
     except doctor._NotChecked:
         _full.append(_winerror or "errno")
     except OSError:
-        pass
+        pass  # any other error is about the runtime, so it is not counted
     finally:
         subprocess.Popen = _popen
 check("a full host is `not checked`, on Windows by its own error numbers",
       _full == ["errno", 1450, 1455, 1816], f"-> {_full}")
+
+# What a version check leaves running ends with it, also when the check itself was done at once.
+_pid_file = pathlib.Path(_d) / "helper.pid"
+_helper = ("import pathlib, subprocess, sys; h = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+           f"pathlib.Path({str(_pid_file)!r}).write_text(str(h.pid)); print('1.2')")
+_done = doctor._run_check([sys.executable, "-c", _helper], 20)
+if os.name != "nt":  # there the job object ends it, and a number can be in use again
+    _pid, _gone, _until = int(_pid_file.read_text()), False, time.monotonic() + 5
+    while not _gone and time.monotonic() < _until:
+        try:
+            os.kill(_pid, 0)
+            # Where nothing collects orphans, it stays listed as a zombie.
+            _stat = pathlib.Path(f"/proc/{_pid}/stat")
+            _gone = _stat.exists() and _stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+        except ProcessLookupError:
+            _gone = True
+        time.sleep(0.02)
+    check("a helper that a version check leaves running ends with the check",
+          _gone and _done.returncode == 0 and _done.stdout.strip() == b"1.2", f"-> {_done}")
 
 import shutil as _shutil
 
