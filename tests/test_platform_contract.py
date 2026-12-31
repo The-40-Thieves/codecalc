@@ -35,7 +35,7 @@ import tempfile
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from codecalc import executor
+from codecalc import executor, rlimits
 
 FAILS: list[str] = []
 SKIPS: list[str] = []
@@ -89,7 +89,8 @@ check(
 )
 check(
     "the raw Windows spawn resolves the executable from the command PATH",
-    "resolve_command_program(cmd)" in creation_time_job_path
+    "to_wide(&launch.program" in creation_time_job_path
+    and "resolve_command_program(cmd)?" in WINDOWS_RS.split("fn launch(", 1)[1][:200]
     and "CreateProcessW(\n            program_w.as_ptr()" in creation_time_job_path,
     "-> a child environment block cannot control CreateProcessW executable lookup",
 )
@@ -229,8 +230,13 @@ KNOWN_FALLBACK_UNENFORCED = {
     # raises and the ceiling looks applied. The Rust backend has carried
     # `memory_limit_not_enforced_on_macos` for this; the fallback did not.
     "max_memory_mb: setrlimit(RLIMIT_AS) is accepted and then ignored on macOS",
+    # The default ceiling, where the caller asked for none.
+    "memory_limit_not_enforced_on_macos",
     "strict_profile_not_requested",
 }
+# A host whose own hard limit is lower, or that refuses to set one, says so in every run.
+KNOWN_FALLBACK_UNENFORCED |= {f"{label}_{what}" for _, label in rlimits._KINDS.values()
+                              for what in ("not_set", "clamped_to_hard_rlimit")}
 
 if not executor._rust:
     # NOT a skip. This whole file used to be `if _rust: <everything>`, so on a
@@ -255,6 +261,12 @@ if not executor._rust:
     check("everything it reports is from the documented vocabulary",
           set(clean.get("unenforced") or []) <= KNOWN_FALLBACK_UNENFORCED,
           f"-> {sorted(set(clean.get('unenforced') or []) - KNOWN_FALLBACK_UNENFORCED)}")
+    check("a default run names the missing memory ceiling on macOS, and only there",
+          ("memory_limit_not_enforced_on_macos" in (clean.get("unenforced") or []))
+          is (sys.platform == "darwin"), f"-> {clean.get('unenforced')}")
+    asked = executor.execute("python3", "print(1)", timeout=15, max_memory_mb=512).get("unenforced") or []
+    check("a run with a ceiling of its own names it once",
+          "memory_limit_not_enforced_on_macos" not in asked, f"-> {asked}")
     check("fallback run discloses strict_profile_not_requested",
           "strict_profile_not_requested" in (clean.get("unenforced") or []),
           f"-> {clean.get('unenforced')}")

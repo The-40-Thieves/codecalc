@@ -31,6 +31,7 @@ import os
 import shlex
 import shutil
 import stat
+import unicodedata
 from pathlib import Path
 
 #: Env var an operator sets to pin the PATH executed code resolves runtimes on.
@@ -99,12 +100,39 @@ def search_path() -> str:
     ) or os.devnull
 
 
+#: Programs are found on PATH, not in the current folder. Set on every run, not
+#: copied through the allowlist. Mirrored in executor/src/platform/windows.rs.
+NO_CURRENT_FOLDER = "NoDefaultCurrentDirectoryInExePath"
+
+#: The file types Windows starts: programs, and batch files through cmd.exe.
+#: PATHEXT also names scripts (.JS, .VBS) that need a program of their own.
+_STARTABLE = (".com", ".exe", ".bat", ".cmd")
+
+#: What is refused in an argument for a batch file, with control characters:
+#: these cannot be passed as plain text. Paths inside the work folder are passed
+#: relative to it (executor.batch_command), so its name does not matter here.
+_BATCH_UNSAFE = frozenset('"%!^&|<>')
+
+
 def _windows_names(cmd: str) -> list[str]:
-    """The file names `cmd` stands for on Windows, by PATHEXT."""
-    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
-    if any(cmd.lower().endswith(e.lower()) for e in exts):
+    """The file names `cmd` stands for on Windows, in PATHEXT's order. Mirrored
+    in the binary (platform/mod.rs, `windows_names`), as are the next two."""
+    if cmd.lower().endswith(_STARTABLE):
         return [cmd]
-    return [cmd + e.lower() for e in exts]
+    exts = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").lower().split(";")
+    return [cmd + e for e in exts if e in _STARTABLE]
+
+
+def is_batch_file(path: str) -> bool:
+    """Windows drops dots and spaces from the end of a file name, so they do not
+    hide the extension here either."""
+    return path.rstrip(". ").lower().endswith((".bat", ".cmd"))
+
+
+def unsafe_for_batch(text: str) -> str | None:
+    """The first character of `text` that must not reach a batch file, or None."""
+    return next((c for c in text
+                 if c in _BATCH_UNSAFE or unicodedata.category(c) == "Cc"), None)
 
 
 def _is_file(path: str) -> bool:
@@ -116,7 +144,43 @@ def _is_file(path: str) -> bool:
         return False
 
 
-def which(cmd: str) -> str | None:
+def batch_path_problem(path: str) -> str | None:
+    """Why the batch file at `path` cannot be started, or None. cmd.exe takes no
+    path written as `\\\\?\\C:\\...`, with either kind of slash."""
+    if path.replace("/", "\\").startswith(("\\\\?\\", "\\\\.\\")):
+        return f"starts with {path[:4]!r}"
+    bad = unsafe_for_batch(path)
+    return f"contains {bad!r}" if bad else None
+
+
+def server_which(cmd: str, *, batch: bool = True) -> str | None:
+    """`cmd` on the server's OWN PATH, for a tool that is not a runtime. On PATH
+    only, so not `shutil.which` on Windows (see `which`)."""
+    if os.name != "nt":
+        return shutil.which(cmd)
+    return _find(cmd, [d for d in _split_path(os.environ.get("PATH", ""))
+                       if Path(d).is_absolute()], batch)
+
+
+def program(cmd: str, find) -> str:
+    """What to start for `cmd`, where a batch file is not started. `find` is
+    `which` or `server_which`.
+
+    On Windows its whole path, so that the file that was found is the one that
+    starts. A batch file is passed over for a program further on the path, and
+    named only when there is none."""
+    if os.name != "nt":
+        return cmd
+    path = find(cmd, batch=False)
+    if path is None:
+        other = find(cmd)
+        raise FileNotFoundError(
+            2, f"{other} is a batch file, which is not started here" if other
+            else "No such program", cmd)
+    return path
+
+
+def which(cmd: str, *, batch: bool = True) -> str | None:
     """`cmd` as a run finds it: the first executable FILE in search_folders().
 
     One folder at a time, because `shutil.which` also accepts an executable
@@ -126,17 +190,31 @@ def which(cmd: str) -> str | None:
 
     A `cmd` that names its folder, as a program just compiled does, is taken as
     it stands: it needs no search, and no extension from PATHEXT.
+
+    `batch=False` passes over batch files on Windows, for a caller that starts none,
+    and finds a `.exe` whether or not PATHEXT names it, as starting it by name does.
     """
     if Path(cmd).name != cmd:
         return cmd if _is_file(cmd) and os.access(cmd, os.X_OK) else None
-    for directory in search_folders():
+    return _find(cmd, search_folders(), batch)
+
+
+def _find(cmd: str, folders: list[str], batch: bool) -> str | None:
+    for directory in folders:
         if os.name == "nt":
-            found = [str(Path(directory) / name) for name in _windows_names(cmd)]
+            names = _windows_names(cmd)
+            if not batch and not cmd.lower().endswith(_STARTABLE) and cmd + ".exe" not in names:
+                names.append(cmd + ".exe")
+            found = [str(Path(directory) / name) for name in names]
         else:
             found = [shutil.which(cmd, path=directory)]
         for path in found:
-            if path is not None and _is_file(path):
-                return path
+            if path is None or not _is_file(path):
+                continue
+            if os.name == "nt" and is_batch_file(path) and (
+                    not batch or batch_path_problem(path)):
+                continue
+            return path
     return None
 
 

@@ -386,6 +386,16 @@ def _disclosure(approx_consts: list[str], float_funcs: list[str]) -> dict:
     return {"approximated": [*float_funcs, *approx_consts], "note": f"{note}, so this result is NOT exact"}
 
 
+def _too_long_to_print(value: Fraction, code: str = errors.RESOURCE_EXHAUSTED) -> dict:
+    """The refusal of a result past Python's digit limit. The count comes from
+    `.bit_length()`, never from `str()`, the conversion that just failed."""
+    bits = max(abs(value.numerator).bit_length(), abs(value.denominator).bit_length())
+    digits = int(bits * 0.301029995663981) + 1  # log10(2)
+    return errors.error_result(
+        code, f"the result has about {digits} digits and is too large to "
+              "format as a decimal string; reduce the size of the operands")
+
+
 def _eval_exact(expr: str) -> dict:
     """The evaluation itself. Runs inside the guard, never called directly."""
     if len(expr) > _MAX_EXPR_LEN:
@@ -468,17 +478,8 @@ def _eval_exact(expr: str) -> dict:
             # wrong code besides -- even after the generic catch-all below
             # this one was fixed to route through classify() (GH #326,
             # THE-1091 follow-up, cross-vendor review of 0f276a9 — this
-            # specific site was missed the first time). The digit count in
-            # the message comes from `.bit_length()` on the already-
-            # computed numerator/denominator, never from `str()` — the
-            # exact conversion that just failed.
-            _bits = max(abs(result.numerator).bit_length(),
-                        abs(result.denominator).bit_length())
-            _digits = int(_bits * 0.301029995663981) + 1  # log10(2)
-            return errors.error_result(
-                errors.classify(exc),
-                f"the result has about {_digits} digits and is too large to "
-                "format as a decimal string; reduce the size of the operands")
+            # specific site was missed the first time).
+            return _too_long_to_print(result, errors.classify(exc))
         out = {"ok": True, "value": exact, "approx": approx,
                # `exact` previously meant "the exact form differs from the
                # 12-dp decimal", which is a different claim from the one the
@@ -520,18 +521,23 @@ def compare_threshold(a: str, op: str, b: str) -> dict:
         return {"ok": False, "error": f"bad operator {op!r}; use ==, !=, >, >=, <, <="}
     ra = eval_exact(a)
     rb = eval_exact(b)
+    notes = list(dict.fromkeys(ra.get("unenforced", []) + rb.get("unenforced", [])))
+    limits = {"unenforced": notes} if notes else {}
     if not (ra.get("ok") and rb.get("ok")):
-        return {"ok": False, "error": f"left: {ra.get('error')}; right: {rb.get('error')}"}
+        return {"ok": False, "error": f"left: {ra.get('error')}; right: {rb.get('error')}", **limits}
     try:
         fa = Fraction(ra["value"] if ra["type"] == "rational" else str(ra["value"]))
         fb = Fraction(rb["value"] if rb["type"] == "rational" else str(rb["value"]))
     except (ValueError, ZeroDivisionError):
-        return {"ok": False, "error": "operands must be numeric"}
+        return {"ok": False, "error": "operands must be numeric", **limits}
     holds = _CMP_SYMS[op](fa, fb)
     diff = fa - fb
-    out = {"ok": True, "a": str(fa), "b": str(fb), "op": op,
-           "holds": bool(holds), "difference": str(diff),
-           "shortfall": None if holds else str(-diff)}
+    try:
+        out = {"ok": True, "a": str(fa), "b": str(fb), "op": op,
+               "holds": bool(holds), "difference": str(diff),
+               "shortfall": None if holds else str(-diff), **limits}
+    except ValueError:  # each side can be printed, their difference cannot
+        return {**_too_long_to_print(diff), **limits}
     # A verdict on an approximated side is approximate too (THE-2231).
     names = {*ra.get("approximated", ()), *rb.get("approximated", ())}
     if names:
@@ -553,22 +559,75 @@ def compare_threshold(a: str, op: str, b: str) -> dict:
 ROUND_DIGITS = 6
 
 
+#: The largest power of ten `percentage` reads, past any number that could still
+#: be printed. `MAX_PARSE_EXPONENT` in calculators/src/ratio.rs is the same.
+_MAX_PARSE_EXPONENT = 10_000
+#: Room for a fraction of two numbers that can just be printed. `MAX_NUMBER_LEN`
+#: in calculators/src/percent.rs is the same.
+_MAX_NUMBER_LEN = 10_000
+_EXPONENT_RE = re.compile(r"[eE]([+-]?\d+(?:_\d+)*)\s*$")
+
+
+def _read_number(text: str) -> Fraction | None:
+    """`Fraction(text)`, or None if that is not a number. Raises
+    `_CeilingExceeded` for a text or a power of ten past its limit, before
+    building the number."""
+    if len(text) > _MAX_NUMBER_LEN:
+        raise _CeilingExceeded(f"a number is too long (max {_MAX_NUMBER_LEN} chars)")
+    try:
+        found = _EXPONENT_RE.search(text)
+        if found is None:
+            return Fraction(text)
+        # The same text times 10**0: checks the spelling and reads the digits.
+        head = text[:found.start()]
+        mantissa = Fraction(head + "e0")
+        # `int`, which reads digits exactly as `Fraction` does, in any script, and
+        # refuses more than 4300 of them.
+        power = int(found[1])
+        if mantissa == 0:
+            return mantissa  # whatever power of ten it is times
+        places = sum(c.isdigit() for c in head.partition(".")[2])
+        if abs(power - places) > _MAX_PARSE_EXPONENT:
+            raise _CeilingExceeded(f"an exponent over the limit of {_MAX_PARSE_EXPONENT} "
+                                   "is too large to write out")
+        return Fraction(text)
+    except _CeilingExceeded:
+        raise
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
 def percentage(part: str, total: str) -> dict:
     """Exact share and percentage of PART / TOTAL."""
-    try:
-        p, t = Fraction(part), Fraction(total)
-    except (ValueError, ZeroDivisionError):
+    values: list[Fraction | None] = []
+    refusal = None
+    for text in (part, total):
+        try:
+            values.append(_read_number(text))
+        except _CeilingExceeded as exc:
+            refusal = refusal or errors.error_result(errors.RESOURCE_EXHAUSTED, str(exc))
+    if None in values:
         return {"ok": False, "error": "part and total must be numbers"}
+    if refusal is not None:
+        return refusal
+    p, t = values
     if t == 0:
         return {"ok": False, "error": "total is zero"}
     share = p / t
-    d = Decimal(share.numerator) / Decimal(share.denominator)
-    return {"ok": True, "part": str(p), "total": str(t),
-            # `share` is the exact fraction; `percent` is a rounded float
-            # derived from it — `rounding` says which of the two is which.
-            "share": f"{share.numerator}/{share.denominator}",
-            "percent": round(float(d) * 100, ROUND_DIGITS),
-            "rounding": {"percent": ROUND_DIGITS}}
+    percent = round(float(Decimal(share.numerator) / Decimal(share.denominator)) * 100, ROUND_DIGITS)
+    try:
+        out = {"ok": True, "part": str(p), "total": str(t),
+               # `share` is the exact fraction; `percent` is a rounded float
+               # derived from it — `rounding` says which of the two is which.
+               "share": f"{share.numerator}/{share.denominator}",
+               "percent": percent if math.isfinite(percent) else None,
+               "rounding": {"percent": ROUND_DIGITS}}
+    except ValueError as exc:  # more digits than Python prints
+        return errors.error_result(errors.RESOURCE_EXHAUSTED, str(exc))
+    if out["percent"] is None:
+        out["note"] = ("percent has no finite float representation and is reported as null; "
+                       "share still carries the exact value")
+    return out
 
 
 #: GH #329: `percentage` answers PART/TOTAL, never "what changed between two
@@ -833,8 +892,15 @@ def collision_prob(items: int, bits: int) -> dict:
         return {"ok": False, "error": "items >= 0 and bits >= 1"}
     if n < 2:
         return {"ok": True, "probability": 0.0, "items": n, "bits": b}
+    if b > 2 * n.bit_length() + 1100:
+        x = 0.0  # below the smallest double, whatever the width
+    else:
+        try:
+            x = n * n / 2 ** (b + 1)
+        except OverflowError:  # past the largest double
+            x = math.inf
     # expm1, not 1 - exp: exp(-x) rounds to 1.0 for small x (#351).
-    p = -math.expm1(-(n * n) / (2.0 * (2 ** b)))
+    p = -math.expm1(-x)
     # `probability` is the full, unrounded float; `percent` is derived and
     # rounded for display — `rounding` says which (#213c).
     return {"ok": True, "items": n, "bits": b, "probability": p,
@@ -856,11 +922,15 @@ def data_sizes(n: int) -> dict:
         # classifies it VALIDATION, same as every other bad-argument
         # rejection in this module.
         return {"ok": False, "error": f"n = {n} is negative; byte counts are >= 0"}
-    return {"ok": True, "bytes": n,
-            "binary": {"KiB": n / 1024, "MiB": n / 1024 ** 2,
-                       "GiB": n / 1024 ** 3, "TiB": n / 1024 ** 4},
-            "decimal": {"KB": n / 1000, "MB": n / 1000 ** 2,
-                        "GB": n / 1000 ** 3, "TB": n / 1000 ** 4}}
+    try:
+        return {"ok": True, "bytes": n,
+                "binary": {"KiB": n / 1024, "MiB": n / 1024 ** 2,
+                           "GiB": n / 1024 ** 3, "TiB": n / 1024 ** 4},
+                "decimal": {"KB": n / 1000, "MB": n / 1000 ** 2,
+                            "GB": n / 1000 ** 3, "TB": n / 1000 ** 4}}
+    except OverflowError:
+        return errors.error_result(errors.RESOURCE_EXHAUSTED,
+                                   "n is too large: its size in KB is past the largest double")
 
 
 #: Largest integer a float64 still represents exactly. Past this, int(s) is
@@ -963,6 +1033,11 @@ def epoch_time(n: str) -> dict:
 
 # ────────────────────────────── base / radix ───────────────────────────────
 
+#: The widest two's complement `base_repr` writes out. `MAX_REPR_WIDTH` in
+#: calculators/src/bits.rs is the same. Python cannot print much wider numbers.
+_MAX_REPR_WIDTH = 14_000
+
+
 def base_repr(n: int, width: int | None = None) -> dict:
     """hex/oct/bin, two's complement at WIDTH, and signed-overflow detection."""
     n = int(n)
@@ -973,6 +1048,9 @@ def base_repr(n: int, width: int | None = None) -> dict:
         w = int(w)
         if w <= 0:
             return {"ok": False, "error": "width must be positive"}
+        if w > _MAX_REPR_WIDTH:
+            return errors.error_result(errors.RESOURCE_EXHAUSTED,
+                                       f"width is over the limit of {_MAX_REPR_WIDTH} bits")
         lo, hi = -(2 ** (w - 1)), 2 ** (w - 1) - 1
         uhi = 2 ** w - 1
         if not (lo <= n <= uhi):
@@ -992,6 +1070,9 @@ def base_repr(n: int, width: int | None = None) -> dict:
     return out
 
 
+#: The longest `value` for `radix_convert`, whose time grows with the square of
+#: it: about a second. `MAX_LENGTH` in calculators/src/radix.rs is the same.
+_MAX_RADIX_LEN = 10_000
 _RADIX_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
@@ -1003,6 +1084,9 @@ def radix_convert(value: str, from_base: int = 10, to_base: int = 10) -> dict:
     fb, tb = int(from_base), int(to_base)
     if not (2 <= fb <= 36 and 2 <= tb <= 36):
         return {"ok": False, "error": "bases must be 2..36"}
+    if len(value) > _MAX_RADIX_LEN:
+        return errors.error_result(errors.RESOURCE_EXHAUSTED,
+                                   f"value is too long (max {_MAX_RADIX_LEN} chars)")
     s = value.strip().lower()
     neg = s.startswith("-")
     if neg:

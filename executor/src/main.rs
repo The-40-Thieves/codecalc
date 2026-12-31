@@ -16,12 +16,12 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use codecalc_exec::args::{Args, Limits, parse_args};
+use codecalc_exec::args::{Args, Limits, parse_with_others, unicode_args};
 use codecalc_exec::bounds::{keep_stream, remaining_run_timeout_secs, split_output_budget};
 use serde_json::json;
 
@@ -456,9 +456,13 @@ fn canonical(name: &str) -> Option<&'static Lang> {
 /// this process's own PATH: with CODECALC_RUNTIME_PATH set the two differ, and
 /// the probe then offered tools a run could not find and hid the ones it could.
 fn on_path(cmd: &str) -> bool {
+    find_on_path(cmd).is_some()
+}
+
+fn find_on_path(cmd: &str) -> Option<PathBuf> {
     // absolute or contains a separator: just check it exists
     if cmd.contains('/') || cmd.contains('\\') {
-        return Path::new(cmd).is_file();
+        return Some(PathBuf::from(cmd)).filter(|p| p.is_file());
     }
     let path_var = search_path();
     // split_paths, NOT split(':'). Windows separates with ';' and its entries
@@ -469,11 +473,11 @@ fn on_path(cmd: &str) -> bool {
         for candidate in executable_names(cmd) {
             let p = dir.join(&candidate);
             if p.is_file() && is_executable(&p) {
-                return true;
+                return Some(p);
             }
         }
     }
-    false
+    None
 }
 
 /// Names to try for `cmd` on this platform. Unix uses the bare name; Windows
@@ -482,12 +486,8 @@ fn executable_names(cmd: &str) -> Vec<String> {
     if !cfg!(windows) {
         return vec![cmd.to_string()];
     }
-    let mut names = vec![cmd.to_string()];
     let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-    for ext in pathext.split(';').filter(|e| !e.is_empty()) {
-        names.push(format!("{cmd}{}", ext.to_lowercase()));
-    }
-    names
+    platform::windows_names(cmd, &pathext)
 }
 
 /// Is this file executable? Windows has no execute bit — presence on PATH with
@@ -503,7 +503,7 @@ fn is_executable(p: &Path) -> bool {
 
 #[cfg(windows)]
 fn is_executable(p: &Path) -> bool {
-    p.is_file()
+    platform::is_startable_file(p)
 }
 
 /// First non-placeholder command in a run/compile template (the runtime binary).
@@ -565,6 +565,9 @@ fn probe() -> serde_json::Value {
             // `java`) resolves too — see `secondary_cmd`'s doc comment.
             primary_available && secondary_cmd(lang).is_none_or(on_path)
         };
+        #[cfg(windows)]
+        let available = available
+            && !find_on_path(probe_cmd(lang)).is_some_and(|p| platform::cut_off_in_container(&p));
         out.insert(lang.name.to_string(), json!(available));
     }
     serde_json::Value::Object(out)
@@ -1134,8 +1137,14 @@ fn run_step(
             // fact a caller needs to act on. Mirrors the Python fallback's
             // `_runtime_unavailable_result` phrasing (`executor.py`), which
             // already names both.
+            // InvalidInput: it was found, and starting it safely is not possible.
+            let what = if e.kind() == std::io::ErrorKind::InvalidInput {
+                "cannot be started"
+            } else {
+                "not found"
+            };
             let detail =
-                format!("runtime unavailable for the {tag} phase: {missing:?} not found ({e})");
+                format!("runtime unavailable for the {tag} phase: {missing:?} {what} ({e})");
             return StepResult {
                 exit_code: -2,
                 signal: None,
@@ -1996,14 +2005,26 @@ fn execute(
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args = match unicode_args(env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(error) => {
+            // The answer first: a caller may wait for it with stdin still open.
+            // Then what it sends is read, so that it is not cut off as it writes.
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "{}", json!({"ok": false, "error": error}));
+            let _ = out.flush();
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            return;
+        }
+    };
+    let (parsed, others) = parse_with_others(&args);
 
     // --probe: report runtime availability, no execution
-    if args.iter().any(|a| a == "--probe") {
+    if others.contains(&"--probe") {
         println!("{}", probe());
         return;
     }
-    if args.iter().any(|a| a == "--languages") {
+    if others.contains(&"--languages") {
         let names: Vec<&str> = LANGS.iter().map(|l| l.name).collect();
         println!("{}", json!(names));
         return;
@@ -2016,7 +2037,7 @@ fn main() {
     // every rust-backend host enforces it (a Linux kernel without seccomp, or
     // macOS, only has the bypassable symbol shim; Windows has no `no_net`
     // mechanism at all).
-    if args.iter().any(|a| a == "--capabilities") {
+    if others.contains(&"--capabilities") {
         println!(
             "{}",
             json!({
@@ -2032,7 +2053,7 @@ fn main() {
         stdin_file,
         workdir,
         limits,
-    } = parse_args(&args);
+    } = parsed;
 
     let stdin = match stdin_file {
         Some(path) => {

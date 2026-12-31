@@ -25,6 +25,7 @@ languages than the registry defines is a failure, not a quiet skip.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import pathlib
@@ -41,7 +42,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from _helpers import resolve_native_executor
 
-from codecalc import doctor, errors, executor, providers, registry
+from codecalc import doctor, errors, executor, packages, providers, registry, runtimes, sessions
 
 #: Resolved the SAME way codecalc/executor.py resolves it at import time
 #: (CODECALC_EXEC_BIN first, then bin/) — see _helpers.resolve_native_executor.
@@ -700,13 +701,10 @@ try:
         check(f"{_label}: the language list agrees with doctor on every language",
               _listed == _doctor,
               f"-> differ: {sorted(n for n in _doctor if _listed.get(n) != _doctor[n])}")
-        if os.name == "nt":
-            skip(f"{_label}: a real run agrees with the list", "the fixture is a batch file")
-            continue
         _ran = executor.execute("lua", "print(1)", timeout=10)
         _missing = executor.execute("python3", "print(1)", timeout=10)
         check(f"{_label}: a real run agrees with the list",
-              _ran.get("ok") is True and _ran.get("stdout") == "only here\n"
+              _ran.get("ok") is True and (_ran.get("stdout") or "").splitlines() == ["only here"]
               and errors.ensure_code(dict(_missing)).get("code") == errors.RUNTIME_UNAVAILABLE,
               f"-> lua={_ran.get('stdout')!r}/{_ran.get('error')!r} python3={_missing.get('error')!r}")
     # A run starts in its own folder, so a relative entry names a different place
@@ -822,6 +820,520 @@ finally:
         os.environ["CODECALC_RUNTIME_PATH"] = _saved_runtime_path_env
     shutil.rmtree(_only_here, ignore_errors=True)
 
+
+
+# ═══ batch files: the list, doctor and a run agree on Windows (THE-2217) ══
+# Kotlin ships `kotlinc`, a script for POSIX shells, beside `kotlinc.bat`. The
+# binary picked the first, which Windows cannot start, while the list and doctor
+# counted the second. A batch file gets paths relative to the work folder.
+_saved_pathext = os.environ.get("PATHEXT")
+os.environ["PATHEXT"] = ".COM;.EXE;.BAT;.CMD;.VBS;.JS"
+try:
+    check("batch: a name stands for the files Windows can start, never for itself",
+          registry._windows_names("kotlinc")
+          == ["kotlinc.com", "kotlinc.exe", "kotlinc.bat", "kotlinc.cmd"]
+          and registry._windows_names("Lua.EXE") == ["Lua.EXE"],
+          f"-> {registry._windows_names('kotlinc')}")
+finally:
+    if _saved_pathext is None:
+        del os.environ["PATHEXT"]
+    else:
+        os.environ["PATHEXT"] = _saved_pathext
+_line = executor.batch_command(
+    ["C:\\Program Files (x86)\\k.bat", "C:\\a b\\m.kt", "x,y;z=1", "C:\\end\\"], "C:\\cmd.exe")
+check("batch: every word is quoted, and cmd.exe drops only the outermost pair",
+      _line == '"C:\\cmd.exe" /d /e:on /v:off /s /c ""C:\\Program Files (x86)\\k.bat" '
+               '"C:\\a b\\m.kt" "x,y;z=1" "C:\\end\\\\""', f"-> {_line}")
+_passed = []
+for _bad in "&|<>^%!\"\n\r":
+    try:
+        _passed.append(executor.batch_command(["k.bat", f"a{_bad}b"], "cmd.exe"))
+    except OSError:
+        pass  # refused, as it should be
+check("batch: a character that cannot be passed as plain text is refused", not _passed, f"-> {_passed}")
+_line = executor.batch_command(
+    ["k.bat", "C:\\a) else b & c\\.codecalc-run\\m.kt", "C:\\a) else b & c/out.jar"],
+    "cmd.exe", "C:\\a) else b & c")
+check("batch: a path in the work folder is passed without the folder's name",
+      _line.endswith('/c ""k.bat" ".codecalc-run\\m.kt" "out.jar""'), f"-> {_line}")
+_passed = []
+for _bad in ("\\\\host\\share\\w", "\\\\?\\C:\\w", "//host/share", "\\/host/s", "/\\host\\s"):
+    try:
+        _passed.append(executor.batch_command(["k.bat"], "cmd.exe", _bad))
+    except OSError:
+        pass  # refused, as it should be
+check("batch: a network work folder is refused", not _passed, f"-> {_passed}")
+
+
+def _passed_line(arg, cwd):
+    try:
+        return executor.batch_command(["k.bat", arg], "cmd.exe", cwd).split(" ", 6)[-1]
+    except OSError as exc:
+        return str(exc)
+
+
+_passed = [_passed_line(_arg, _cwd)
+           for _arg, _cwd in (("-IC:\\a b\\.codecalc-run/..", "C:\\a b\\.codecalc-run"),
+                              (".read C:\\w\\m.sql", "C:\\w\\"), ("C:/w\\m.kt", "C:/w"),
+                              ("C:\\w\\m.kt", "C:/w/"), ("C:\\work2\\m.kt", "C:\\work"),
+                              ("C:\\R&D\\p\\m.kt", "C:\\R&D\\p\\."),
+                              ("C:\\R&D\\p\\.\\m.kt", "C:\\R&D\\\\p"),
+                              ("C:\\R&D\\q\\..\\m.kt", "C:\\R&D\\q\\.."),
+                              ("c:\\r&d\\\u00c9\\m.kt", "C:\\R&D\\\u00e9"))]
+check("batch: ...also behind an option, and with the folder written in another way",
+      _passed == ['""k.bat" "-I..""', '""k.bat" ".read m.sql""', '""k.bat" "m.kt""',
+                  '""k.bat" "m.kt""', '""k.bat" "C:\\work2\\m.kt""'] + ['""k.bat" "m.kt""'] * 4,
+      f"-> {_passed}")
+# A tool that is a batch file is listed, so no plan may hold what one is refused.
+_passed = []
+for _name, _entry in registry.LANGUAGES.items():
+    _work = "C:\\R&D 100%\\w"
+    for _plan in (_entry["compile"], _entry["run"]):
+        if not _plan or not registry.plan_supported(_name, windows=True):
+            continue
+        _argv = [_part.replace("{file}", f"{_work}\\.codecalc-run\\main.x")
+                 .replace("{exe}", f"{_work}\\.codecalc-run\\main.exe")
+                 .replace("{work}", f"{_work}\\.codecalc-run") for _part in _plan]
+        try:
+            executor.batch_command(["tool.bat", *_argv[1:]], "cmd.exe", _work)
+        except OSError as _exc:
+            _passed.append(f"{_name}: {_exc}")
+check("batch: every plan for Windows runs with a tool that is a batch file",
+      not _passed, f"-> {_passed}")
+check("batch: a runtime folder with a \\\\?\\ prefix is known with either slash",
+      registry.batch_path_problem("//?/C:/k/k.bat") is not None
+      and registry.batch_path_problem("C:/k/k.bat") is None)
+
+# A runtime check does not look in the current folder.
+_here = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-user-folder-"))
+_there = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-asked-"))
+if os.name == "nt":
+    (_there / "lua.bat").write_text("@echo off\r\ncd\r\ncall helper\r\nexit /b 0\r\n", encoding="utf-8")
+    (_there / "helper.bat").write_text("@echo installed helper\r\n", encoding="utf-8")
+    (_here / "helper.bat").write_text("@echo helper of the user folder\r\n", encoding="utf-8")
+    # The same for a tool that the server itself starts.
+    shutil.copy(pathlib.Path(os.environ["SYSTEMROOT"]) / "System32" / "hostname.exe",
+                _here / "local-tool.exe")
+else:
+    (_there / "lua.bat").write_text("#!/bin/sh\npwd\nls\n", encoding="utf-8")
+    (_there / "lua.bat").chmod(0o755)
+_saved_cwd = pathlib.Path.cwd()
+os.chdir(_here)
+try:
+    _version, _problem, *_ = doctor._probe_version("lua", str(_there / "lua.bat"))
+    if os.name == "nt":
+        _batch = subprocess.run(**executor.startable([str(_there / "lua.bat")], str(_here),
+                                                     {**executor._env(), "PATH": str(_there)}),
+                                capture_output=True, text=True).stdout
+        check("batch: programs are found on PATH, not in the current folder",
+              "installed helper" in _batch and "user folder" not in _batch, f"-> {_batch!r}")
+        _tool = runtimes._run(["local-tool"])
+        check("a tool of the server is found on PATH, not in the current folder",
+              not _tool.spawned and "not found" in (_tool.error or ""), f"-> {_tool}")
+finally:
+    os.chdir(_saved_cwd)
+check("a runtime check runs in an empty folder of its own",
+      _version is not None and "codecalc-probe-" in _version and _problem is None
+      and not pathlib.Path(_version).exists(), f"-> {_version!r} {_problem!r}")
+# What a version check started ends with it, or it would hold the check open: past
+# the time limit, and when the first program ends before the one it started. By
+# whole paths, so that the runtime path in use here does not matter.
+if os.name == "nt":
+    _s32 = pathlib.Path(os.environ["SYSTEMROOT"]) / "System32"
+    _wait = f'"{_s32}\\ping.exe" -n 20 127.0.0.1'
+    _checks = {"waits for": f"@echo off\r\n{_wait}\r\n",
+               "leaves": f"@echo off\r\necho version 7\r\nstart /b \"\" {_wait}\r\n"}
+else:
+    _wait = f'{shutil.which("sleep", path=os.defpath + os.pathsep + "/usr/bin")} 20'
+    _checks = {"waits for": f"#!/bin/sh\n{_wait}\n",
+               "leaves": f"#!/bin/sh\necho version 7\n{_wait} &\n"}
+_saved_limit = doctor._PROBE_TIMEOUT_S.get("lua")
+_probe_folders = set(pathlib.Path(tempfile.gettempdir()).glob("codecalc-probe-*"))
+doctor._PROBE_TIMEOUT_S["lua"] = 2
+try:
+    for _how, _text in _checks.items():
+        (_there / "lua.bat").write_bytes(_text.encode())
+        _t0 = time.monotonic()
+        _got = doctor._probe_version("lua", str(_there / "lua.bat"))
+        _t0 = time.monotonic() - _t0
+        check(f"a version check that {_how} another program ends in time",
+              _t0 < 7 and (_got[3] is True if _how == "waits for" else _got[0] == "version 7"),
+              f"-> {_t0:.1f}s {_got}")
+finally:
+    if _saved_limit is None:
+        del doctor._PROBE_TIMEOUT_S["lua"]
+    else:
+        doctor._PROBE_TIMEOUT_S["lua"] = _saved_limit
+# Output without end is not kept until the time limit, and only the beginning is read.
+(_there / "much").write_text(("y" * 99 + "\n") * 5000, encoding="utf-8")
+if os.name == "nt":
+    _show = f'@type "{_there}\\much"\r\n'
+    _checks = {"ends": f"@echo version 7\r\n{_show}", "does not": f":again\r\n{_show}@goto again\r\n"}
+else:
+    _show = f'{shutil.which("cat", path=os.defpath + os.pathsep + "/usr/bin")} "{_there}/much"\n'
+    _checks = {"ends": f"#!/bin/sh\necho version 7\n{_show}",
+               "does not": f"#!/bin/sh\nwhile :; do {_show}done\n"}
+for _how, _text in _checks.items():
+    (_there / "lua.bat").write_bytes(_text.encode())
+    _t0 = time.monotonic()
+    _got = doctor._probe_version("lua", str(_there / "lua.bat"))
+    _t0 = time.monotonic() - _t0
+    check(f"a version check of a program that writes much and {_how}: "
+          + ("its first line counts" if _how == "ends" else "ended early, and no evidence"),
+          _got[0] == "version 7" if _how == "ends"
+          else _t0 < 4 and "more than 1 MiB" in (_got[1] or "") and _got[2:4] == (False, True),
+          f"-> {_t0:.1f}s {_got}")
+(_there / "lua.bat").write_bytes(_checks["ends"].encode())
+_got = len(doctor._run_check([str(_there / "lua.bat")], 30).stdout)
+check("...and only the beginning is read", 0 < _got <= 65536, f"-> {_got}")
+(_there / "much").unlink()
+_got = set(pathlib.Path(tempfile.gettempdir()).glob("codecalc-probe-*")) - _probe_folders
+check("...and its folder is removed", not _got, f"-> {_got}")
+_saved_tmp = tempfile.tempdir
+tempfile.tempdir = str(_there / "nowhere")
+try:
+    _got = doctor._probe_version("lua", str(_there / "lua.bat"))
+finally:
+    tempfile.tempdir = _saved_tmp
+check("a version check with no folder to run in is no evidence against the runtime",
+      _got[0] is None and "not probed" in (_got[1] or "") and _got[2:4] == (False, True),
+      f"-> {_got}")
+# Nor is anything else that keeps the check itself from starting.
+import errno
+
+_unfit = [("a full host", doctor.subprocess, "Popen", OSError(errno.EMFILE, "too many files"))]
+if os.name == "nt":
+    _startable = executor.startable
+    _unfit += [("a temporary folder on the network", executor, "startable",
+                lambda argv, _cwd, env: _startable(argv, "\\\\host\\share\\tmp", env)),
+               ("a program that stays suspended", doctor, "_resume", lambda _child: False)]
+for _label, _owner, _name, _instead in _unfit:
+    def _raise(*_a, _exc=_instead, **_k):
+        raise _exc
+    _saved = getattr(_owner, _name)
+    setattr(_owner, _name, _raise if isinstance(_instead, Exception) else _instead)
+    try:
+        _got = doctor._probe_version("lua", str(_there / "lua.bat"))
+    finally:
+        setattr(_owner, _name, _saved)
+    check(f"...nor {_label}",
+          _got[0] is None and "not probed" in (_got[1] or "") and _got[2:4] == (False, True),
+          f"-> {_got}")
+# Outside its job object a program could not be ended with what it started.
+if os.name == "nt":
+    (_there / "lua.bat").write_text(f'@echo ran>"{_there}\\ran"\r\n@echo version 7\r\n',
+                                    encoding="utf-8")
+    for _name, _answer in (("_create_windows_job", None), ("_assign_windows_job", False)):
+        _saved_job = getattr(doctor.guarded, _name)
+        setattr(doctor.guarded, _name, lambda *_a, _answer=_answer: _answer)
+        try:
+            _got = doctor._probe_version("lua", str(_there / "lua.bat"))
+        finally:
+            setattr(doctor.guarded, _name, _saved_job)
+        check(f"a version check without its job does not start the runtime ({_name})",
+              _got[0] is None and "not probed" in (_got[1] or "") and _got[2:4] == (False, True)
+              and not (_there / "ran").exists(), f"-> {_got}")
+        (_there / "ran").unlink(missing_ok=True)
+    _got = set(pathlib.Path(tempfile.gettempdir()).glob("codecalc-probe-*")) - _probe_folders
+    check("...and leaves no folder", not _got, f"-> {_got}")
+
+# Where no batch file is started, one does not hide a program further on the path.
+if os.name == "nt":
+    def _tried(call, *args):
+        """What `call` answers, or its error, so that one failure is one FAIL."""
+        try:
+            return call(*args)
+        except Exception as exc:
+            return exc
+
+    def _proto_files():
+        return set(pathlib.Path(tempfile.gettempdir()).glob("codecalc-proto-*"))
+
+    _first, _then = _there / "first", _there / "then"
+    _first.mkdir()
+    _then.mkdir()
+    for _tool in ("python3", "node", "uv", "mise", "only"):
+        (_first / f"{_tool}.cmd").write_text("@echo batch\r\n", encoding="utf-8")
+        if _tool != "only":
+            shutil.copy(_s32 / "hostname.exe", _then / f"{_tool}.exe")
+    _saved_paths = {k: os.environ.get(k) for k in ("PATH", "CODECALC_RUNTIME_PATH")}
+    os.environ["PATH"] = os.environ["CODECALC_RUNTIME_PATH"] = f"{_first};{_then}"
+    try:
+        # hostname.exe does not know the worker's options: it starts, and ends.
+        for _tool in ("python3", "node"):
+            _got = _tried(sessions._spawn_worker, _tool, _there)
+            check(f"a program behind a batch file: a {_tool} session starts it",
+                  isinstance(_got, tuple) and "FileNotFoundError" not in str(_got[1]), f"-> {_got}")
+            if isinstance(_got, tuple) and _got[0] is not None:
+                _got[0].close()
+        check("...and the runtime managers", runtimes._on_path("mise")
+              and runtimes._run(["mise"]).spawned is True, f"-> {runtimes._run(['mise'])}")
+        check("...and an install, from the path of a run",
+              packages._manager("uv") == str(_then / "uv.exe"), f"-> {packages._manager('uv')}")
+        # The direct start by name finds a .exe whatever PATHEXT says.
+        _saved_pathext = os.environ.get("PATHEXT")
+        os.environ["PATHEXT"] = ".CMD;.BAT"
+        try:
+            _got = (runtimes._run(["mise"]).spawned, runtimes._on_path("mise"),
+                    packages._manager("uv"), registry.which("uv"))
+        finally:
+            if _saved_pathext is None:
+                del os.environ["PATHEXT"]
+            else:
+                os.environ["PATHEXT"] = _saved_pathext
+        check("...and each of them when PATHEXT names no .EXE",
+              _got == (True, True, str(_then / "uv.exe"), str(_first / "uv.cmd")), f"-> {_got}")
+        os.environ["CODECALC_RUNTIME_PATH"] = str(_first)
+        check("...or from the server's, when the other has the batch file only",
+              packages._manager("uv") == str(_then / "uv.exe"), f"-> {packages._manager('uv')}")
+        _got = runtimes._run(["only"])
+        check("a batch file with nothing behind it is called one",
+              not _got.spawned and "is a batch file" in (_got.error or "")
+              and not runtimes._on_path("only")
+              and packages._manager("only") == str(_first / "only.cmd"), f"-> {_got}")
+        (_first / "npm.cmd").write_text(f'@echo ran>"{_there}\\npm-ran"\r\n', encoding="utf-8")
+        _got = packages.install("node", "left-pad", workdir=str(_there))
+        check("an install that finds only npm.cmd says why it does not start",
+              _got.get("ok") is False and "npm.cmd is a batch file" in _got.get("error", "")
+              and not (_there / "npm-ran").exists(), f"-> {_got}")
+        for _label in ("a session worker with no program says why", "...or that does not start"):
+            _before = _proto_files()
+            for _tool in ("python3", "node"):
+                _got = _tried(sessions._spawn_worker, _tool, _there)
+                check(f"{_label}, and leaves no file ({_tool})",
+                      isinstance(_got, tuple) and _got[0] is None and _got[1]
+                      and ("..." in _label or "is a batch file" in _got[1])
+                      and _proto_files() == _before,
+                      f"-> {_got} {_proto_files() - _before}")
+                (_then / f"{_tool}.exe").write_bytes(b"not a program")
+            os.environ["CODECALC_RUNTIME_PATH"] = str(_then)
+    finally:
+        for _k, _v in _saved_paths.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+shutil.rmtree(_here, ignore_errors=True)
+shutil.rmtree(_there, ignore_errors=True)
+
+_saved_flag = os.environ.get("CODECALC_WIN_APPCONTAINER")
+_read = []
+try:
+    for _value in ("1", "true", "True", "TRUE", "tRue", "0", "yes", ""):
+        os.environ["CODECALC_WIN_APPCONTAINER"] = _value
+        if doctor._windows_isolation()["appcontainer_security_isolation"]["requested"]:
+            _read.append(_value)
+finally:
+    if _saved_flag is None:
+        del os.environ["CODECALC_WIN_APPCONTAINER"]
+    else:
+        os.environ["CODECALC_WIN_APPCONTAINER"] = _saved_flag
+check("CODECALC_WIN_APPCONTAINER is read as the binary reads it",
+      _read == ["1", "true", "True", "TRUE", "tRue"], f"-> {_read}")
+
+if os.name != "nt":
+    skip("batch: real runs", "batch files run on Windows only")
+else:
+    _batch_root = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-batch-"))
+    _system = pathlib.Path(os.environ["SYSTEMROOT"]) / "System32"
+    _saved_env = {k: os.environ.get(k) for k in
+                  ("CODECALC_RUNTIME_PATH", "CODECALC_WIN_JOB_AT_CREATION",
+                   "CODECALC_WIN_APPCONTAINER", "PATH", "COMSPEC")}
+    # (label, binary, setting, what a run on that route says about itself)
+    _routes = [("python fallback", None, {}, "")]
+    if EXE:
+        _routes += [
+            ("rust", str(EXE), {}, ""),
+            ("rust, old job route", str(EXE), {"CODECALC_WIN_JOB_AT_CREATION": "0"},
+             "process_limit_enforcement_unverified_on_windows"),
+            ("rust, AppContainer", str(EXE), {"CODECALC_WIN_APPCONTAINER": "1"},
+             "appcontainer_isolation_unverified_on_windows")]
+    else:
+        skip("rust: batch files", "codecalc-exec not built")
+
+    def _tool_folder(name, **files):
+        folder = _batch_root / name
+        folder.mkdir()
+        for file, text in files.items():
+            (folder / file.replace("_", ".")).write_bytes(text.encode())
+        return folder
+
+    def _three_answers(folder, lang, code, **kw):
+        """(list, doctor, run) for `lang` with `folder` as the whole runtime path."""
+        os.environ["CODECALC_RUNTIME_PATH"] = str(folder)
+        listed = {e["name"]: e["available"] for e in executor.catalog()}[lang]
+        row = next(r for r in doctor.report()["runtimes"] if r["name"] == lang)
+        return listed, row, errors.ensure_code(executor.execute(lang, code, timeout=30, **kw))
+
+    try:
+        # The server's own PATH has a lua.exe that the runtime path does not.
+        _other = _batch_root / "other"
+        _other.mkdir()
+        shutil.copy(_system / "hostname.exe", _other / "lua.exe")
+        os.environ["PATH"] = str(_other) + os.pathsep + os.environ["PATH"]
+        _echo = "@echo off\r\necho batch got %~nx1\r\nexit /b 3\r\n"
+        _folders = [
+            (_tool_folder("bat", lua="#!/bin/sh\n", lua_bat=_echo), "batch got main.lua", 3),
+            (_tool_folder("cmd", lua_cmd=_echo), "batch got main.lua", 3),
+            (_tool_folder("com"), "print the file", 0),
+        ]
+        shutil.copy(_system / "more.com", _folders[2][0] / "lua.com")
+        _script_only = _tool_folder("script", lua="#!/bin/sh\n", lua_js="1\n")
+        _amp = _tool_folder("a&b", lua_bat=_echo)
+        # Laid out as Kotlin is: the batch file in `bin`, what it needs in `lib`.
+        # And a tool of another kind beside it, which needs its own folder only.
+        _dist = _tool_folder("dist")
+        for _part in ("bin", "lib"):
+            (_dist / _part).mkdir()
+        (_dist / "bin" / "kotlinc.bat").write_bytes(
+            # Opens the file and nothing else, as Java does; `copy` looks in the folder.
+            b'@set /p _a=<"%~dp0..\\lib\\kotlin-compiler.jar" || exit /b 1\r\n'
+            b'@echo %_a%>"%~4"\r\n')
+        (_dist / "bin" / "java.bat").write_bytes(b'@type "%~2"\r\n')
+        (_dist / "bin" / "lua.bat").write_bytes(b'@type "%~dp0own.txt"\r\n')
+        (_dist / "bin" / "own.txt").write_text("from its own folder")
+        (_dist / "lib" / "kotlin-compiler.jar").write_text("from lib")
+        _jar = _dist / "lib" / "kotlin-compiler.jar"
+        _every_app = "*S-1-15-2-1"
+        for _nr, (_label, _bin, _setting, _token) in enumerate(_routes):
+            executor._rust = _bin
+            os.environ.pop("CODECALC_WIN_JOB_AT_CREATION", None)
+            os.environ.pop("CODECALC_WIN_APPCONTAINER", None)
+            os.environ.update(_setting)
+            for _folder, _said, _code in _folders:
+                _listed, _row, _ran = _three_answers(_folder, "lua", "print the file")
+                check(f"{_label}: a runtime that is only a .{_folder.name} file is listed and runs",
+                      _listed and _row["status"] == "installed"
+                      and (_ran.get("stdout") or "").strip() == _said
+                      and _ran.get("exit_code") == _code
+                      and (not _token or _token in _ran.get("unenforced", [])),
+                      f"-> {_listed} {_row['status']} {_ran.get('exit_code')!r} "
+                      f"{_ran.get('stdout')!r} {_ran.get('error')!r}")
+                check(f"{_label}: doctor warns about a batch file in the AppContainer, and only there",
+                      ("AppContainer" in (_row.get("detail") or ""))
+                      == ("AppContainer" in _label and _folder.name != "com"),
+                      f"-> {_row.get('detail')!r}")
+            _pf = os.environ.get("PROGRAMFILES", "")
+            os.environ["PROGRAMFILES"] = str(_folders[0][0])
+            _row = _three_answers(_folders[0][0], "lua", "x")[1]
+            os.environ["PROGRAMFILES"] = _pf
+            check(f"{_label}: ...nor where Windows lets app containers read",
+                  _row["status"] == "installed" and not _row.get("detail"), f"-> {_row}")
+            for _acl, _args, _open in (
+                    ("open to them", [(_dist, "/grant", _every_app + ":(OI)(CI)RX")], True),
+                    # Windows passes over a deny entry for app containers.
+                    ("open to them, with a deny entry",
+                     [(_dist / "lib", "/deny", _every_app + ":(OI)(CI)R")], True),
+                    ("open to them, and the compiler in it not",
+                     [(_dist / "lib", "/remove", _every_app), (_jar, "/inheritance:d"),
+                      (_jar, "/remove", _every_app)], False),
+                    ("closed to them, and the compiler in it open to be read",
+                     [(_dist, "/remove", _every_app), (_jar, "/grant", _every_app + ":R")], True),
+                    ("closed to app containers", [(_jar, "/reset")], False)):
+                for _target, *_change in _args:
+                    subprocess.run([str(_system / "icacls.exe"), str(_target), *_change],
+                                   capture_output=True, check=True)
+                _listed, _row, _ran = _three_answers(_dist / "bin", "kotlin", "x")
+                _runs = "from lib" in (_ran.get("stdout") or "")
+                check(f"{_label}: Kotlin is listed where it runs, its `lib` {_acl}",
+                      _listed == _runs == (_row["status"] == "installed")
+                      == (_open or "AppContainer" not in _label)
+                      and (_runs or "Program Files" in (_row.get("detail") or "")),
+                      f"-> {_listed} {_row} {_ran.get('stdout')!r} {_ran.get('stderr')!r}")
+            _listed, _row, _ran = _three_answers(_dist / "bin", "lua", "x")
+            check(f"{_label}: a batch file beside a `lib` that it does not need is listed and runs",
+                  _listed and _row["status"] == "installed"
+                  and "from its own folder" in (_ran.get("stdout") or ""),
+                  f"-> {_listed} {_row} {_ran.get('stdout')!r} {_ran.get('stderr')!r}")
+            _listed, _row, _ran = _three_answers(_script_only, "lua", "x")
+            check(f"{_label}: files Windows cannot start are no runtime",
+                  not _listed and _row["status"] != "installed"
+                  and _ran.get("code") == errors.RUNTIME_UNAVAILABLE,
+                  f"-> {_listed} {_row['status']} {_ran.get('error')!r}")
+            _listed, _row, _ran = _three_answers(_amp, "lua", "x")
+            check(f"{_label}: a batch file in a folder with `&` is not offered, and doctor says why",
+                  not _listed and _row["status"] == "unhealthy"
+                  and "batch file" in json.dumps(_row)
+                  and _ran.get("code") == errors.RUNTIME_UNAVAILABLE,
+                  f"-> {_listed} {_row} {_ran.get('error')!r}")
+            _ext = "\\\\?\\" + str(_folders[0][0])
+            _listed, _row, _ran = _three_answers(_ext, "lua", "x")
+            check(f"{_label}: a batch file under a \\\\?\\ folder is not offered, and doctor says why",
+                  not _listed and _row["status"] == "unhealthy"
+                  and "batch file" in json.dumps(_row)
+                  and _ran.get("code") == errors.RUNTIME_UNAVAILABLE,
+                  f"-> {_listed} {_row} {_ran.get('error')!r}")
+            # The name of the work folder makes no difference to a batch file,
+            # wherever the plan puts the path: alone, or behind an option.
+            _marked = _batch_root / "marked"
+            _built = '@copy /y "%~dp0built.exe" "%~4"\r\n'
+            for _nth, (_line, _name) in enumerate((
+                    ("set _a=%~{n}", "a&mark&b"),
+                    ("echo %~{n}", "a b&mark&c"),
+                    ("if not exist %~{n} echo missing", "zz mark b"),
+                    ("if defined NOPE (\r\n  set _a=%~{n}\r\n)", "a) else mark b"),
+                    ("for %%i in (%~{n}) do echo %%i", "a) do mark (b"))):
+                _first, _second = ("@echo off\r\n" + _line.replace("{n}", _n) + "\r\n"
+                                   for _n in "12")
+                _tools = _tool_folder(
+                    f"named-{_nr}-{_nth}", mark_bat=f'@echo hit>"{_marked}"\r\n',
+                    lua_bat=_first + "echo batch got %~nx1\r\nexit /b 0\r\n",
+                    sqlite3_bat=_second + "echo batch got %~nx2\r\nexit /b 0\r\n",
+                    gcc_bat=_second + _built)
+                shutil.copy(_system / "hostname.exe", _tools / "built.exe")
+                _work = _batch_root / f"w{_nr}" / _name
+                (_work / "x").mkdir(parents=True)
+                for _lang, _form in (("lua", str(_work)), ("sqlite", str(_work)), ("c", str(_work)),
+                                     ("lua", f"{_work}\\"), ("lua", _work.as_posix()),
+                                     ("lua", f"{_work}\\."), ("lua", f"{_work}\\x\\.."),
+                                     ("lua", str(_work).replace("\\w", "\\\\w")),
+                                     ("lua", str(_work).swapcase())):
+                    if _lang == "sqlite" and "exist" in _line:
+                        continue  # this plan's argument has a space of its own
+                    _ran = _three_answers(_tools, _lang, "x", workdir=_form)[2]
+                    check(f"{_label}: {_lang} runs the same in a work folder named {_form[-16:]!r}",
+                          not _marked.exists() and _ran.get("ok") is True
+                          and (_lang == "c" or "batch got main." in (_ran.get("stdout") or "")),
+                          f"-> {_marked.exists()} {_ran.get('stdout')!r} "
+                          f"{_ran.get('stderr')!r} {_ran.get('error')!r}")
+                    _marked.unlink(missing_ok=True)
+            _local = _batch_root / f"local-{_nr}"
+            _local.mkdir()
+            (_local / "helper.bat").write_text("@echo helper of the work folder\r\n")
+            _helped = _tool_folder(
+                f"helped-{_nr}", helper_bat="@echo installed helper\r\n",
+                lua_bat="@echo off\r\nfor /f \"delims=\" %%i in ('helper') do echo %%i\r\nhelper\r\n")
+            os.environ["COMSPEC"] = str(_local / "none.exe")
+            _ran = _three_answers(_helped, "lua", "x", workdir=str(_local))[2]
+            os.environ["COMSPEC"] = str(_system / "cmd.exe")
+            check(f"{_label}: a batch file finds programs on PATH, not in the work folder",
+                  (_ran.get("stdout") or "").split("\r\n")[:2] == ["installed helper"] * 2,
+                  f"-> {_ran.get('stdout')!r} {_ran.get('stderr')!r}")
+            for _form in ("\\\\?\\" + str(_local),
+                          "\\\\localhost\\" + str(_local).replace(":", "$", 1)):
+                if not pathlib.Path(_form).is_dir():
+                    skip(f"{_label}: a work folder written {_form[:5]}...", "it cannot be opened here")
+                    continue
+                _ran = _three_answers(_helped, "lua", "x", workdir=_form)[2]
+                check(f"{_label}: a work folder written {_form[:5]}... is refused",
+                      _ran.get("exit_code") is None
+                      and _ran.get("code") == errors.RUNTIME_UNAVAILABLE
+                      and "is a batch file" in (_ran.get("error") or ""),
+                      f"-> {_ran.get('stdout')!r} {_ran.get('error')!r}")
+            _work = _batch_root / f"p (x86) \u00e9\u00e8,1;2=3-{_nr}"
+            _work.mkdir()
+            _ran = _three_answers(_folders[0][0], "lua", "x", workdir=str(_work))[2]
+            check(f"{_label}: spaces, brackets and separators in a work folder are passed whole",
+                  (_ran.get("stdout") or "").strip() == "batch got main.lua",
+                  f"-> {_ran.get('stdout')!r} {_ran.get('stderr')!r}")
+    finally:
+        executor._rust = _saved_rust_bin
+        for _k, _v in _saved_env.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+        shutil.rmtree(_batch_root, ignore_errors=True)
 
 
 # ═══ 8. max_output_kb is ONE combined stdout+stderr cap (GH #354) ═════════
@@ -1316,6 +1828,173 @@ else:
                                capture_output=True, text=True, check=False).stdout.strip()
         return bool(state) and not state.startswith("Z")
 
+    from codecalc import sessions
+
+    # A process number belongs to somebody else once its process has been
+    # collected, so every signal has to come before that. A dead process that is
+    # not collected still answers signal 0.
+    _signals: list[tuple[str, bool]] = []
+    _real_signal = {"killpg": os.killpg, "kill": os.kill}
+
+    def _watched_signal(name: str):
+        def _send(pid: int, sig: int) -> None:
+            try:
+                _real_signal["kill"](pid, 0)
+                _signals.append((f"{name} {int(sig)}", True))
+            except ProcessLookupError:
+                _signals.append((f"{name} {int(sig)}", False))
+            _real_signal[name](pid, sig)
+        return _send
+
+    _left = pathlib.Path(tempfile.mkdtemp(prefix="codecalc-order-")) / "pid"
+    _orders = [
+        ("a program that ends", "exit 3", 10, 3),
+        ("a program that leaves a child", f"sleep 30 & echo $! > '{_left}'; exit 0", 10, 0),
+        ("a timeout", "sleep 30", 1, -1),
+        ("a timeout that ignores SIGTERM", "trap '' TERM; sleep 30; sleep 30", 1, -1),
+    ]
+    os.killpg, os.kill = _watched_signal("killpg"), _watched_signal("kill")
+    try:
+        for _what, _script, _limit, _code in _orders:
+            _signals.clear()
+            _step = executor._run_step(["/bin/sh", "-c", _script], tempfile.gettempdir(), _limit, "")
+            check(f"python fallback: {_what} — signalled only before it is collected",
+                  bool(_signals) and all(held for _, held in _signals) and _step[0] == _code,
+                  f"-> exit={_step[0]} {_signals}")
+
+        # A session's worker that ended by itself and left a child.
+        _signals.clear()
+        _worker = object.__new__(sessions.Worker)
+        _worker._close_lock, _worker._closed, _worker._proto = threading.Lock(), False, None
+        _worker.proc = executor._popen_group(
+            ["/bin/sh", "-c", "trap '' TERM; sleep 30 >/dev/null 2>&1 & echo $!; exit 0"])
+        _worker_child = int(_worker.proc.stdout.readline())
+        _until = time.monotonic() + 10
+        while _worker.alive() and time.monotonic() < _until:
+            time.sleep(0.01)
+        _ended = not _worker.alive()
+        _worker.close()
+        check("a session worker that ended by itself is signalled only before it is collected",
+              _ended and bool(_signals) and all(held for _, held in _signals)
+              and _worker.proc.returncode == 0, f"-> ended={_ended} {_signals}")
+
+        _signals.clear()
+        _gone = executor._popen_group(["/bin/sh", "-c", "exit 0"])
+        _gone.communicate()
+        executor._kill_group(_gone)
+        executor._reap_group(_gone)
+        check("a process that was already collected is not signalled", not _signals,
+              f"-> {_signals}")
+    finally:
+        os.killpg, os.kill = _real_signal["killpg"], _real_signal["kill"]
+    _leaked = [int(_left.read_text()), _worker_child]
+    for _ in range(200):
+        _leaked = [p for p in _leaked if _is_running(p)]
+        if not _leaked:
+            break
+        time.sleep(0.01)
+    check("the children that both left behind are gone", not _leaked, f"-> {_leaked}")
+    shutil.rmtree(_left.parent, ignore_errors=True)
+
+    # The same where the system or the host program collects children by itself,
+    # and with a Python that cannot watch a process without collecting it. Each
+    # in a process of its own, as it changes how that process treats its children.
+    _leftovers = """
+import os, select, signal, subprocess, sys, tempfile, threading, time
+from codecalc import executor, sessions
+mode = sys.argv[1]
+if mode == "ignored":
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+elif mode == "handler":
+    def collect(*_):
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            pass
+    signal.signal(signal.SIGCHLD, collect)
+elif mode == "no watch":
+    for module, name in ((os, "waitid"), (select, "kqueue")):
+        if hasattr(module, name):
+            delattr(module, name)
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    if os.path.exists("/proc/self/stat"):
+        try:
+            with open(f"/proc/{pid}/stat") as stat:
+                return stat.read().rpartition(")")[2].split()[0] != "Z"
+        except OSError:
+            return False
+    return True
+
+def gone(pid):
+    until = time.monotonic() + 5
+    while running(pid) and time.monotonic() < until:
+        time.sleep(0.02)
+    if running(pid):
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:  # it ended since the last look
+            return True
+        return False
+    return True
+
+child = "(trap '' TERM; exec sleep 60) & echo $!; "
+def step(script, limit):
+    began = time.monotonic()
+    with tempfile.NamedTemporaryFile("r") as pid:
+        got = executor._run_step(["/bin/sh", "-c", script.replace("echo $!", f"echo $! > {pid.name}")],
+                                 tempfile.gettempdir(), limit, "")
+        said = pid.read().strip()
+    took = time.monotonic() - began
+    return got[0], got[3], took, not said or gone(int(said))
+
+code, late, took, _ = step("exit 3", 10)
+print("ends", late is False and took < 5 and (mode != "no watch" or code == 3), code, late)
+_, late, took, clean = step(child + "exit 0", 10)
+print("leaves a child", clean and late is False and took < 5, clean, late, round(took, 1))
+_, late, took, clean = step(child + "sleep 60", 1)
+print("timeout", clean and late is True and took < 9, clean, late, round(took, 1))
+worker = object.__new__(sessions.Worker)
+worker._close_lock, worker._closed, worker._proto = threading.Lock(), False, None
+worker.proc = executor._popen_group(["/bin/sh", "-c", child + "exit 0"])
+pid = int(worker.proc.stdout.readline())
+until = time.monotonic() + 10
+while worker.alive() and time.monotonic() < until:
+    time.sleep(0.01)
+ended = not worker.alive()
+print("session seen ended", ended and worker.proc.returncode is not None and gone(pid),
+      ended, worker.proc.returncode)
+worker.close()
+"""
+    for _mode in ("default", "ignored", "handler", "no watch"):
+        _out = subprocess.run([sys.executable, "-c", _leftovers, _mode], capture_output=True,
+                              text=True, timeout=120, check=False,
+                              env={**os.environ, "PYTHONPATH": str(REPO_ROOT)})
+        _lines = _out.stdout.splitlines()
+        for _case in ("ends", "leaves a child", "timeout", "session seen ended"):
+            _line = next((ln for ln in _lines if ln.startswith(_case + " ")), "")
+            check(f"children: {_mode} — {_case}: right answer, nothing left running",
+                  _line.startswith(_case + " True"), f"-> {_line!r} {_out.stderr[-300:]}")
+
+    # A program that starts the server may have SIGCHLD ignored, and that is
+    # inherited. The server puts it back; importing the package does not.
+    for _what, _run, _want in (
+            ("the server", "sys.argv = ['codecalc', '--version']\ntry: server.main()\nexcept SystemExit: pass", "SIG_DFL"),
+            ("an import", "pass", "SIG_IGN")):
+        _out = subprocess.run(
+            [sys.executable, "-c", ("import signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+             f"from codecalc import server\n{_run}\n"
+             "print(signal.getsignal(signal.SIGCHLD).name)")],
+            capture_output=True, text=True, timeout=120, check=False,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT)})
+        check(f"SIGCHLD ignored by the launcher: after {_what} it is {_want}",
+              _out.stdout.split()[-1:] == [_want], f"-> {_out.stdout!r} {_out.stderr[-300:]}")
+
     # A host out of threads refuses `Thread.start` AFTER the program is running.
     # Nothing would then hold the clock, so the program and its children have to
     # go before the error does. Every one of the four threads can be the refused one.
@@ -1353,7 +2032,8 @@ else:
               _raised == "can't start new thread" and not _alive,
               f"-> raised={_raised!r} still alive={_alive}")
         for _p in _alive:
-            os.kill(_p, 9)
+            with contextlib.suppress(ProcessLookupError):  # it ended since the last look
+                os.kill(_p, 9)
         shutil.rmtree(_pids.parent, ignore_errors=True)
 
     _watched = True

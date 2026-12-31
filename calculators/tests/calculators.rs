@@ -160,15 +160,13 @@ fn digits(count: usize, base: u32) -> String {
 }
 
 #[test]
-fn a_long_fraction_is_refused_before_it_is_reduced() {
-    let value = format!("0.{}", digits(200_000, 36));
-    let start = std::time::Instant::now();
-    let out = codecalc_calculators::radix_convert(&value, 36, 2);
-    assert_eq!(text(&out, "code"), "resource_exhausted");
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
-    // A long one whose reduction is cheap still answers.
-    let out = codecalc_calculators::radix_convert(&format!("0.{}", digits(2_000, 36)), 36, 2);
-    assert!(out.is_ok());
+fn digits_to_convert_have_a_limit() {
+    let convert = |count| {
+        let value = format!("0.{}", digits(count, 36));
+        codecalc_calculators::radix_convert(&value, 36, 2)
+    };
+    assert_eq!(text(&convert(9_999), "code"), "resource_exhausted");
+    assert!(convert(9_998).is_ok());
 }
 
 #[test]

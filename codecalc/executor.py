@@ -27,6 +27,7 @@ import json
 import math
 import os
 import platform
+import select
 import shutil
 import signal
 import stat
@@ -38,7 +39,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from . import contract, errors, registry
+from . import contract, errors, registry, rlimits
 
 #: POSIX-only stdlib. `resource` does not exist on Windows at all, so importing
 #: it unconditionally made `import codecalc` fail there before any code ran.
@@ -219,6 +220,8 @@ def _env(pythonpath: str | None = None, extra: dict[str, str] | None = None) -> 
         env["PYTHONPATH"] = pythonpath
     if extra:
         env.update(extra)
+    if IS_WINDOWS:
+        env[registry.NO_CURRENT_FOLDER] = "1"
     return env
 
 
@@ -286,6 +289,7 @@ def nproc_limit() -> int:
 def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0, *,
             builds: bool = False):
     """preexec_fn applying rlimits, or None where there are no rlimits to apply.
+    Its `unenforced()` says afterwards what the program did not get.
 
     Windows has no setrlimit and no fork, so there is nothing to hook: the
     fallback executor there gets a wall-clock timeout and a process-tree kill
@@ -307,21 +311,9 @@ def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0, *,
     cpu = max_cpu if max_cpu > 0 else math.ceil(timeout) + CPU_GRACE_SECONDS
     mem = max_memory_mb * 1024 * 1024 if max_memory_mb > 0 else AS_LIMIT_BYTES
 
-    def _apply():
-        if builds:
-            os.umask(os.umask(0o077) & ~0o700)
-        try:
-            resource.setrlimit(resource.RLIMIT_CPU, (cpu,) * 2)
-            resource.setrlimit(resource.RLIMIT_AS, (mem,) * 2)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (FSIZE_LIMIT_BYTES,) * 2)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (NFILE_LIMIT, NFILE_LIMIT))
-            resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        except (ValueError, OSError):
-            # Best-effort sandbox hardening; platform/parent rlimits may disallow setting caps.
-            pass
-
-    return _apply
+    return rlimits.ChildLimits(
+        keep_owner_rights=builds, cpu_seconds=cpu, memory_bytes=mem, file_bytes=FSIZE_LIMIT_BYTES,
+        open_files=NFILE_LIMIT, processes=nproc, core_bytes=0)
 
 
 def session_worker_limits():
@@ -342,20 +334,9 @@ def session_worker_limits():
     if IS_WINDOWS:
         return None
 
-    nproc = nproc_limit()
-
-    def _apply():
-        try:
-            resource.setrlimit(resource.RLIMIT_AS, (AS_LIMIT_BYTES,) * 2)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (FSIZE_LIMIT_BYTES,) * 2)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (NFILE_LIMIT, NFILE_LIMIT))
-            resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        except (ValueError, OSError):
-            # Best-effort session worker hardening; outer sandbox limits still apply.
-            pass
-
-    return _apply
+    return rlimits.ChildLimits(
+        memory_bytes=AS_LIMIT_BYTES, file_bytes=FSIZE_LIMIT_BYTES,
+        open_files=NFILE_LIMIT, processes=nproc_limit(), core_bytes=0)
 
 
 #: The umask the programs we run start with. A server that changes its own sets
@@ -379,8 +360,182 @@ def _popen_group(argv: list[str]) -> subprocess.Popen:
     return subprocess.Popen(argv, umask=program_umask, **kwargs)
 
 
+def _flat(text: str) -> str:
+    """`text` with every Windows path in it written one way, as `pathlib` does:
+    one kind of slash, none doubled, and no `.` folder. `..` stays."""
+    text = text.replace("/", "\\")
+    while "\\\\" in text or "\\.\\" in text:
+        text = text.replace("\\\\", "\\").replace("\\.\\", "\\")
+    return text
+
+
+def _same_case(text: str) -> str:
+    """`text` for a comparison as Windows compares names: without regard to case,
+    character by character, so a position in it is the same one in `text`. A
+    character whose capital does not lead back to it stays as it is."""
+    return "".join(up if len(up := c.upper()) == 1 and up.lower() == c else c for c in text)
+
+
+def _without(text: str, folder: str) -> str:
+    """`text` with `folder` (as `_flat` writes it) taken out of every path in it."""
+    short = _flat(text)
+    while (at := _same_case(short).find(_same_case(folder))) >= 0:
+        short = short[:at] + short[at + len(folder):]
+        text = short
+    return text
+
+
+def batch_command(argv: list[str], shell: str, cwd: str | None = None) -> str:
+    """The command line that runs the batch file `argv[0]` through `shell` in
+    `cwd`, or an OSError when it would not get what `argv` says.
+
+    A path inside `cwd` is passed relative to it, also behind an option
+    (`-I<cwd>/..`), so the name of the work folder does not matter. The binary's
+    side is `batch_command_tail` in platform/mod.rs, with the reason for each switch.
+    """
+    inside = _flat(cwd + "\\") if cwd else ""
+    if cwd and cwd.replace("/", "\\").startswith("\\\\"):
+        # cmd.exe would go on in the Windows folder instead.
+        raise OSError(errno.EINVAL, f"{argv[0]} is a batch file, and Windows cannot "
+                                    f"start one in the network folder {cwd!r}")
+    words = []
+    for nr, word in enumerate(argv):
+        if nr and inside:
+            word = _without(word, inside)
+        bad = registry.unsafe_for_batch(word)
+        if bad:
+            raise OSError(errno.EINVAL, f"{argv[0]} is a batch file, and Windows cannot "
+                                        f"safely pass it {word!r}, which contains {bad!r}")
+        slashes = len(word) - len(word.rstrip("\\"))
+        words.append(f'"{word}{chr(92) * slashes}"')
+    return f'"{shell}" /d /e:on /v:off /s /c "{" ".join(words)}"'
+
+
+def _system_folder() -> str:
+    """Windows' own folder of system programs, as Windows names it. What codecalc
+    starts from there is named by its whole path."""
+    import ctypes
+    folder = ctypes.create_unicode_buffer(260)
+    if not 0 < ctypes.windll.kernel32.GetSystemDirectoryW(folder, 260) < 260:
+        raise OSError("the Windows system folder has no name")
+    return folder.value
+
+
+def startable(argv: list[str], cwd: str, env: dict) -> dict:
+    """The arguments of subprocess that start `argv` in `cwd` with `env`."""
+    if not IS_WINDOWS or not registry.is_batch_file(argv[0]):
+        return {"args": argv, "cwd": cwd, "env": env}
+    shell = _system_folder() + "\\cmd.exe"
+    # COMSPEC: a batch file starts its own helpers through it (`for /f`).
+    return {"args": batch_command(argv, shell, cwd), "executable": shell,
+            "cwd": cwd, "env": {**env, "COMSPEC": shell}}
+
+
+def has_exited(proc: subprocess.Popen, timeout: float | None = None) -> bool:
+    """Whether the child has ended, waiting up to `timeout` seconds for that
+    (None: however long it takes), WITHOUT collecting it.
+
+    Collecting a child frees its number, which is also its group's. Once the
+    group is empty the system may give that number to another process, so a
+    group is signalled between this and `proc.wait()`, never after. Where the
+    child cannot be watched, or something else collects it, `returncode` is set
+    on return and what it left running has been ended here. On Windows the open
+    handle keeps the number, so there it may be collected here.
+    """
+    if IS_WINDOWS or proc.returncode is not None:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+    try:
+        if hasattr(select, "kqueue"):
+            return _exit_seen_by_kqueue(proc.pid, timeout)
+        if hasattr(os, "waitid"):
+            return _exit_seen_by_waitid(proc.pid, timeout)
+    except ChildProcessError:
+        # The system collected it, as where SIGCHLD is ignored, or the program
+        # that uses this package did.
+        _kill_leftovers(proc.pid)
+        proc.poll()  # notes that it is gone, so nothing signals the number later
+        return True
+    except OSError:
+        pass  # no watch to be had, as on a Python that has neither
+    # Collecting it is the only other way to know.
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    _kill_leftovers(proc.pid)
+    return True
+
+
+def _kill_leftovers(pgid: int) -> None:
+    """SIGKILL what is left of a group whose first process is already collected.
+
+    The system gives no process a number that a group still uses. So while no
+    process has it, a group that does is the one the collected child left. One
+    case remains: a host program that collects children itself, and a new group
+    with this number whose own first process has ended too.
+    """
+    try:
+        os.kill(pgid, 0)
+    except ProcessLookupError:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
+    except PermissionError:
+        pass  # somebody else's process has it by now
+
+
+def _exit_seen_by_waitid(pid: int, timeout: float | None) -> bool:
+    options = os.WEXITED | os.WNOWAIT
+    if timeout is None:
+        os.waitid(os.P_PID, pid, options)
+        return True
+    deadline, nap = time.monotonic() + timeout, 0.0005
+    while os.waitid(os.P_PID, pid, options | os.WNOHANG) is None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        nap = min(nap * 2, left, 0.05)
+        time.sleep(nap)
+    return True
+
+
+def _still_uncollected(pid: int) -> None:
+    """kqueue says ESRCH both for a child that has ended and for a number that
+    nobody has. Only the first answers signal 0."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        raise ChildProcessError(errno.ECHILD, os.strerror(errno.ECHILD)) from None
+
+
+def _exit_seen_by_kqueue(pid: int, timeout: float | None) -> bool:
+    """For macOS, where Python has no `os.waitid` before 3.13. Raises
+    ChildProcessError, as `waitid` does, if the child was collected."""
+    watch = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                          flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                          fflags=select.KQ_NOTE_EXIT)
+    with contextlib.closing(select.kqueue()) as queue:
+        try:
+            events = queue.control([watch], 1, timeout)
+        except ProcessLookupError:
+            _still_uncollected(pid)
+            return True
+    for event in events:
+        if event.flags & select.KQ_EV_ERROR and event.data == errno.ESRCH:
+            _still_uncollected(pid)
+        elif event.flags & select.KQ_EV_ERROR and event.data:
+            raise OSError(event.data, os.strerror(event.data))
+    return bool(events)
+
+
 def _kill_group(proc: subprocess.Popen) -> None:
     """Kill the child AND anything it spawned.
+
+    Leaves the child uncollected on POSIX, so that `_reap_group` may follow:
+    the caller collects it. Does nothing there to one already collected.
 
     Killing only the direct child orphans its tree, which is how a "timed out"
     run leaves work running on the host. There is no portable primitive for
@@ -392,13 +547,14 @@ def _kill_group(proc: subprocess.Popen) -> None:
     # SIGKILL follows as the backstop, and PR_SET_PDEATHSIG covers the child
     # itself if we never get to send anything.
     if not IS_WINDOWS:
+        ended = has_exited(proc, 0)
+        if proc.returncode is not None:
+            return
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            try:
-                proc.wait(timeout=3)
-                return
-            except subprocess.TimeoutExpired:
-                pass
+            if not ended:  # else what it left running gets SIGKILL at once
+                os.killpg(proc.pid, signal.SIGTERM)
+                if has_exited(proc, 3):
+                    return
         except (ProcessLookupError, PermissionError, OSError):
             # Group may already have exited; fall through to unconditional SIGKILL below.
             pass
@@ -406,7 +562,7 @@ def _kill_group(proc: subprocess.Popen) -> None:
         # /T kills the tree, /F forces it. Spawned with CREATE_NEW_PROCESS_GROUP
         # so the child is the root of its own tree rather than ours.
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            subprocess.run([_system_folder() + "\\taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
             # Fall back to direct proc.kill() below if taskkill fails or times out.
@@ -423,9 +579,8 @@ def _kill_group(proc: subprocess.Popen) -> None:
         # Nothing in the group to signal; the process itself is signalled below.
         pass
     try:
-        # By its own pid as well. `kill()` polls first, so it never signals a
-        # pid that has already been reaped.
-        proc.kill()
+        # By its own pid as well. Not `proc.kill()`, which may collect it.
+        os.kill(proc.pid, signal.SIGKILL)
     except OSError:
         # Process already terminated.
         pass
@@ -445,34 +600,30 @@ def _reap_group(proc: subprocess.Popen) -> None:
     process it wants to shut down cleanly. By the time THIS runs there is
     nothing left to be graceful with — proc has already exited — so it goes
     straight to SIGKILL rather than reusing `_kill_group`'s TERM-then-wait
-    dance: `proc.wait()` on an already-reaped child returns immediately
-    regardless of whether the signal reached anything, so that escalation
-    logic can never actually reach its own SIGKILL fallback here, and a
-    descendant that ignored SIGTERM would survive. Calling this after
-    `_kill_group` already ran (the timeout path) is a harmless
-    no-op: the group is already empty, and killpg on an empty group just
-    raises ProcessLookupError, caught below.
+    dance, which ends as soon as proc has exited: a descendant that ignored
+    SIGTERM would survive. After `_kill_group` (the timeout path) it is needed
+    for the same reason, and harmless where nothing is left.
 
     `proc.pid` IS the process group id: `start_new_session=True` at spawn (or
     `CREATE_NEW_PROCESS_GROUP` on Windows) makes this child a new session/job
-    leader, so pgid == pid by construction. That is what makes this safe to
-    call after `proc.wait()` has already reaped the leader on the normal-exit
-    path — `os.getpgid(proc.pid)` would raise ProcessLookupError on an
-    already-reaped pid before the signal was ever sent; the numeric id needs
-    no live process to look up.
+    leader, so pgid == pid by construction. The number is only ours until the
+    leader is collected, so call this BEFORE `proc.wait()`, once `has_exited`
+    says that it has ended. After it, this does nothing on POSIX.
     """
     if IS_WINDOWS:
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            subprocess.run([_system_folder() + "\\taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
             # Tree reap after exit is best-effort; child already terminated.
             pass
         return
+    if proc.returncode is not None:
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
-        # Empty process group raises ProcessLookupError once already reaped.
+        # Nothing left in the group; macOS says so with PermissionError.
         pass
 
 
@@ -715,7 +866,9 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
               max_output_bytes: int = MAX_OUTPUT_BYTES,
               pythonpath: str | None = None,
               extra_env: dict[str, str] | None = None,
+              limit_notes: list[str] | None = None,
               builds: bool = False) -> tuple[int, bytes, bytes, bool, int]:
+    """`limit_notes` gets what the limits of this step add to `unenforced`."""
     # `builds`: this is the compiler. The program it makes is started next, so
     # its files keep the owner's rights whatever the umask.
     # NOTE: preexec_fn is unsafe under threads (PLW1509) — this is the PYTHON
@@ -736,19 +889,23 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         # Windows (CPython's Windows _execute_child never reads it), so
         # without CREATE_NEW_PROCESS_GROUP here the payload was never
         # actually made the root of its own process tree there at all.
+        limits = _limits(timeout, max_memory_mb, max_cpu, builds=builds)
         popen_kwargs: dict = {
-            "cwd": cwd,
-            "env": _env(pythonpath, extra_env),
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
-            "preexec_fn": _limits(timeout, max_memory_mb, max_cpu, builds=builds),
+            "preexec_fn": limits,
         }
         if IS_WINDOWS:
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             popen_kwargs["start_new_session"] = True
-        proc = subprocess.Popen(argv, umask=program_umask, **popen_kwargs)
+        proc = subprocess.Popen(**startable(argv, cwd, _env(pythonpath, extra_env)),
+                                umask=program_umask, **popen_kwargs)
+        if limits is not None and limit_notes is not None:
+            # `_unmeasured` has the macOS note for a ceiling the caller asked for.
+            said = {rlimits.MEMORY_NOT_ENFORCED_ON_MACOS} if max_memory_mb > 0 else set()
+            limit_notes += [n for n in limits.unenforced() if n not in said.union(limit_notes)]
         out_reader = _BoundedDrain(proc.stdout, max_output_bytes)
         err_reader = _BoundedDrain(proc.stderr, max_output_bytes)
         # The two drain threads are held separately as well as in `threads`.
@@ -767,7 +924,8 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         # loop, which rounded every short run up to the next tick, and
         # `proc.wait(timeout=...)` is itself a polling loop on POSIX before
         # Python 3.15. The only kill here is still the wall-clock timeout.
-        waiter = threading.Thread(target=proc.wait, daemon=True)
+        # It does not collect the child: the group is signalled first, below.
+        waiter = threading.Thread(target=has_exited, args=(proc,), daemon=True)
         try:
             for t in (*threads, waiter):
                 t.start()
@@ -806,6 +964,12 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         # printed something, because the buffered read that would have
         # returned it was still blocked when the 5s cap gave up on it.
         _reap_group(proc)
+        # Only now is it collected, which ends our claim to its number.
+        try:
+            proc.wait(timeout=5 if timed_out else None)
+        except subprocess.TimeoutExpired:
+            # Killed but not gone yet; the caller is not kept waiting.
+            pass
 
         # After a timeout the output is dropped and only its size is reported,
         # so the caller waits less for it: 2 seconds in all.
@@ -1012,9 +1176,12 @@ STRICT_PROFILE_NOT_REQUESTED = "strict_profile_not_requested"
 
 def _strict_profile_requested() -> bool:
     """Whether a strict OS-level isolation profile is active locally."""
-    return IS_WINDOWS and os.environ.get("CODECALC_WIN_APPCONTAINER", "") in {
-        "1", "true", "True",
-    }
+    return IS_WINDOWS and _appcontainer_flag()
+
+
+def _appcontainer_flag() -> bool:
+    """The setting, read as the binary reads it: `1`, or `true` in any case."""
+    return os.environ.get("CODECALC_WIN_APPCONTAINER", "").lower() in {"1", "true"}
 
 
 def _ensure_strict_profile_disclosure(result: dict) -> dict:
@@ -1067,7 +1234,7 @@ def _fallback_compile_failure(name: str, *, stdout: str, stderr: str,
                               truncated: bool, elapsed_ms: int, workdir: str,
                               output_error: str | None, no_net: bool,
                               max_memory_mb: int, max_cpu: int,
-                              seen: _Seen) -> dict:
+                              limit_notes: list[str], seen: _Seen) -> dict:
     """A failed compile, in the SAME shape as every other result.
 
     The run path already carries the note explaining why this matters — it once
@@ -1104,7 +1271,7 @@ def _fallback_compile_failure(name: str, *, stdout: str, stderr: str,
             "peak_memory_kb": None,
             "platform": sys.platform,
             "unenforced": ([_NO_NET_NATIVE_MISSING] if no_net else []) +
-                          _unmeasured(max_memory_mb, max_cpu),
+                          _unmeasured(max_memory_mb, max_cpu) + limit_notes,
             "output_error": output_error,
             "stdout_bytes": seen[0],
             "stderr_bytes": seen[1],
@@ -1113,7 +1280,8 @@ def _fallback_compile_failure(name: str, *, stdout: str, stderr: str,
 
 def _fallback_budget_exhausted(name: str, *, compile_ms: int, total_ms: int,
                                workdir: str, no_net: bool,
-                               max_memory_mb: int, max_cpu: int) -> dict:
+                               max_memory_mb: int, max_cpu: int,
+                               limit_notes: list[str]) -> dict:
     """Compile finished with no wall-clock budget left, so run never started.
 
     The same shape as the Rust executor's own return for this case (main.rs
@@ -1128,7 +1296,7 @@ def _fallback_budget_exhausted(name: str, *, compile_ms: int, total_ms: int,
             "verdict": "TLE", "cpu_ms": 0, "peak_memory_kb": None,
             "platform": sys.platform,
             "unenforced": ([_NO_NET_NATIVE_MISSING] if no_net else []) +
-                          _unmeasured(max_memory_mb, max_cpu),
+                          _unmeasured(max_memory_mb, max_cpu) + limit_notes,
             "output_error": None,
             "stdout_bytes": None, "stderr_bytes": None,
             "backend": "python"}
@@ -1563,6 +1731,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                "exe": str(run_dir / exe_name), "work": run_dir_s}
 
         compile_ms = 0
+        limit_notes: list[str] = []
         if entry["compile"]:
             argv = [a.format(**fmt) for a in entry["compile"]]
             resolved = _resolve_argv0(argv[0])
@@ -1587,7 +1756,8 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                 # the workdir root.
                 rc, out, err, to, _, compile_drain_error, compile_seen = _run_step(
                     argv, run_dir_s, timeout, "", max_memory_mb, max_cpu, cap,
-                    pythonpath=workdir, extra_env=node_extra_env, builds=True)
+                    pythonpath=workdir, extra_env=node_extra_env,
+                    limit_notes=limit_notes, builds=True)
             except OSError as exc:
                 # The compiler binary itself is missing or not executable.
                 # Unhandled, this escaped as a raised exception instead of the
@@ -1603,7 +1773,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                     elapsed_ms=int((time.monotonic() - started) * 1000),
                     workdir=workdir, output_error=compile_drain_error,
                     no_net=no_net, max_memory_mb=max_memory_mb, max_cpu=max_cpu,
-                    seen=compile_seen)
+                    limit_notes=limit_notes, seen=compile_seen)
             compile_ms = int((time.monotonic() - started) * 1000)
             if rc != 0:
                 compile_out, compile_err, compile_cut = _capped_streams(cap, out, err)
@@ -1616,7 +1786,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                     # the caller reading a truncated reason.
                     output_error=compile_drain_error,
                     no_net=no_net, max_memory_mb=max_memory_mb, max_cpu=max_cpu,
-                    seen=compile_seen)
+                    limit_notes=limit_notes, seen=compile_seen)
 
         argv = [a.format(**fmt) for a in entry["run"]]
         # Mirrors the Rust executor: a run that has no budget left is reported
@@ -1627,7 +1797,8 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                 name, compile_ms=compile_ms,
                 total_ms=int((time.monotonic() - started) * 1000),
                 workdir=workdir, no_net=no_net,
-                max_memory_mb=max_memory_mb, max_cpu=max_cpu)
+                max_memory_mb=max_memory_mb, max_cpu=max_cpu,
+                limit_notes=limit_notes)
         run_started = time.monotonic()
         resolved = _resolve_argv0(argv[0])
         if resolved is None:
@@ -1645,7 +1816,8 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
             # caller can see it (registry.RUN_SCRATCH_DIRNAME's docstring).
             rc, out, err, to, cpu_ms, drain_error, run_seen = _run_step(
                 argv, workdir, run_budget, stdin, max_memory_mb, max_cpu, cap,
-                pythonpath=workdir, extra_env=node_extra_env)
+                pythonpath=workdir, extra_env=node_extra_env,
+                limit_notes=limit_notes)
         except OSError as exc:
             # The interpreter/runtime binary itself is missing or not
             # executable — same shape gap as the compile phase above.
@@ -1687,7 +1859,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                 "peak_memory_kb": None,
                 "platform": sys.platform,
                 "unenforced": ([_NO_NET_NATIVE_MISSING] if no_net else []) +
-                              _unmeasured(max_memory_mb, max_cpu),
+                              _unmeasured(max_memory_mb, max_cpu) + limit_notes,
                 "output_error": drain_error,
                 # What each stream actually produced, before the response cap.
                 # Taken from the drain's own running total, which it already
@@ -2486,17 +2658,21 @@ def catalog() -> list[dict]:
     return langs
 
 
-def probe() -> dict:
-    """Runtime availability per language (uses the Rust --probe when present)."""
+def probe(timeout: float = 15, *, fallback: bool = True) -> dict:
+    """Runtime availability per language (uses the Rust --probe when present, and
+    waits `timeout` seconds for it). Without `fallback` the answer is empty when the
+    binary gives none: PATH alone does not show what the AppContainer can read."""
     if _rust:
         try:
-            proc = subprocess.run([_rust, "--probe"], capture_output=True, timeout=15)
+            proc = subprocess.run([_rust, "--probe"], capture_output=True, timeout=timeout)
             data = json.loads(proc.stdout.decode())
             if isinstance(data, dict):
                 return data
         except Exception:
             # Native probe failed or unavailable; fall through to Python runtime probe.
             pass
+    if not fallback:
+        return {}
     # Python fallback: check the primary command of each language, on the SANDBOX
     # PATH — the one doctor and every real run use. This server's own PATH can
     # hold tools the sandbox cannot reach, and miss the ones it can.

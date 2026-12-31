@@ -28,8 +28,11 @@ import io
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
+import tracemalloc
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -193,6 +196,28 @@ for _forced_lang in ("python3", "node"):
     finally:
         sessions._FORCE_FILE_PROTOCOL = False
 
+# A worker can write its answer and end just before its reader looks whether it is
+# still there. The answer counts.
+_proto = pathlib.Path(tempfile.mkdtemp()) / "proto"
+_proto.write_bytes(b"")
+
+
+def _answers_and_ends(_proc, _wait):
+    if not _proto.stat().st_size:
+        _proto.write_bytes(b"answer\n")
+    return True
+
+
+_has_exited = executor.has_exited
+executor.has_exited = _answers_and_ends
+try:
+    _line = sessions._TailReader(_proto, None).readline()
+finally:
+    executor.has_exited = _has_exited
+    shutil.rmtree(_proto.parent)
+check("file-backed protocol: an answer written just before the worker ends is read",
+      _line == b"answer\n", f"-> {_line!r}")
+
 # ═══ 3. a stateful session is not exempt from the output cap ═══════════════
 # It returned a 20 MB string whole, built three times over in memory on the way
 # out through JSON, while the sandboxed path capped at 64 KiB and said OLE.
@@ -207,6 +232,104 @@ for lang in WORKER_LANGS:
               f"-> truncated={r.get('output_truncated')} verdict={r.get('verdict')}")
     finally:
         sessions.stop(s)
+
+# ═══ 3a. what the server reads from a worker has a limit too ══════════════
+# The largest reply a worker makes: both streams at the cap, every byte of them
+# six bytes long in JSON.
+FULL = {
+    "python3": "import sys; sys.stdout.write(chr(1) * 70000); sys.stderr.write(chr(1) * 70000)",
+    "node": "process.stdout.write('\\x01'.repeat(70000)); process.stderr.write('\\x01'.repeat(70000))",
+}
+LONG_ERROR = {"python3": "raise ValueError('x' * 3_000_000)", "node": "throw new Error('x'.repeat(3000000))"}
+#: What a program may throw: a stack that is no plain text, or cannot be read.
+ODD_STACKS = (("{stack: new String('boxed')}", "boxed"), ("{stack: 7}", "7"), ("null", "null"),
+              ("{get stack() { throw 1; }}", "cannot be shown"), ("{stack: {toString: null}}", "cannot be shown"),
+              ("{stack: {toString() { for (;;); }}}", "cannot be shown"),
+              ("{get stack() { throw Object.defineProperty(new Error(), 'stack', {get() { for (;;); }}); }}",
+               "cannot be shown"),
+              ("(console.error('said before'), {stack: {toString() { for (;;); }}})", "said before"))
+#: Lines without an end on the streams that nothing reads for a call.
+NO_NEWLINE = {
+    "python3": "",
+    "node": "require('child_process').spawnSync('head', ['-c', '30000000', '/dev/zero'], "
+            "{stdio: ['ignore', 'inherit', 'inherit']}); 1",
+}
+for lang in WORKER_LANGS:
+    s = sessions.start(lang)["session_id"]
+    try:
+        r = sessions.execute(s, FULL[lang])
+        check(f"{lang}: the largest reply a worker makes is taken",
+              r.get("verdict") == "OLE" and r.get("stdout", "").startswith("\x01" * 65536)
+              and r.get("stderr", "").startswith("\x01" * 65536), f"-> {r.get('verdict')} {r.get('error')}")
+        r = sessions.execute(s, LONG_ERROR[lang])
+        check(f"{lang}: a long error message is cut like any other output",
+              r.get("ok") is False and r.get("output_truncated") is True
+              and len(r.get("stderr", "")) <= 64 * 1024 + 64,
+              f"-> {len(r.get('stderr', ''))} {r.get('error')}")
+        for odd, says in ODD_STACKS if lang == "node" else ():
+            sessions.execute(s, "globalThis.kept = 41")
+            r = sessions.execute(s, f"throw {odd}")
+            after = sessions.execute(s, "console.log(kept + 1)")
+            check(f"node: an error with an odd stack is an error of the program: {odd}",
+                  r.get("verdict") == "RTE" and says in r.get("stderr", "") and after.get("stdout") == "42\n",
+                  f"-> {r} {after}")
+        if NO_NEWLINE[lang] and os.name != "nt":
+            tracemalloc.start()
+            r = sessions.execute(s, NO_NEWLINE[lang], timeout=60)
+            time.sleep(0.5)
+            _peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            check(f"{lang}: output that no call collects is not kept",
+                  r.get("ok") is True and _peak < 8_000_000, f"-> peak={_peak} {r.get('error')}")
+        r = sessions.execute(s, SET_STATE[lang])
+        check(f"{lang}: ...and the session goes on", r.get("ok") is True, f"-> {r}")
+    finally:
+        sessions.stop(s)
+
+
+def _stub_worker(reply: str, *, through_file: bool = False):
+    """A worker whose program answers with the bytes that `reply` evaluates to."""
+    fd, name = tempfile.mkstemp(prefix="codecalc-stub-")
+    os.close(fd)  # Windows cannot delete an open file
+    path = pathlib.Path(name)
+    code = ("import sys, time\nsys.stdin.readline()\nout = open(sys.argv[1], 'ab') if sys.argv[1] "
+            f"else sys.stdout.buffer\nout.write({reply})\nout.flush()\ntime.sleep(60)")
+    proc = subprocess.Popen([sys.executable, "-c", code, str(path) if through_file else ""],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            **({} if os.name == "nt" else {"start_new_session": True}))
+    return sessions.Worker("python3", proc, sessions._TailReader(path, proc) if through_file else None), path
+
+
+for _through_file in (False, True):
+    _how = "a file" if _through_file else "a pipe"
+    for _what, _reply, _says in (
+            ("over the limit", "b'x' * 40_000_000", "longer than"),
+            ("that is no object", "b'[1]\\n'", "not an object"),
+            ("whose stdout is no text", "b'{\"id\": 1, \"ok\": true, \"stdout\": [1]}\\n'", "not text"),
+            ("whose stderr is no text", "b'{\"id\": 1, \"ok\": true, \"stderr\": {}}\\n'", "not text"),
+            ("nested too deeply", "b'[' * 200_000 + b'\\n'", "protocol error")):
+        _w, _path = _stub_worker(_reply, through_file=_through_file)
+        tracemalloc.start()
+        try:
+            r = _w.run("1", timeout=30)
+        except Exception as exc:
+            r = {"raised": type(exc).__name__}
+        _peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        check(f"a reply {_what}, through {_how}, ends the session",
+              r.get("ok") is False and _says in str(r.get("error")) and not _w.alive()
+              and _peak < 8_000_000, f"-> peak={_peak} {str(r)[:160]}")
+        _w.close()
+        _path.unlink(missing_ok=True)
+    _w, _path = _stub_worker(
+        "b'{\"id\": 1, \"ok\": true, \"verdict\": \"OK\", \"output_truncated\": false, \"stdout\": \"'"
+        " + b'x' * 100_000 + b'\"}\\n'", through_file=_through_file)
+    r = _w.run("1", timeout=30)
+    check(f"a reply through {_how} with more output than a worker sends is cut, and says so",
+          len(r.get("stdout", "")) <= 64 * 1024 + 64 and r.get("output_truncated") is True
+          and r.get("verdict") == "OLE", f"-> {len(r.get('stdout', ''))} {r.get('verdict')}")
+    _w.close()
+    _path.unlink(missing_ok=True)
 
 # ═══ 3b. a timeout ends a stateful session, and the message says so ════════
 # It said only "python3 worker timed out", with the advice to raise `timeout`.
@@ -285,6 +408,25 @@ if executor._rust:
 else:
     skip("workspace-session ceilings", "no native executor built")
 
+# ═══ 4b. the Node worker's output cap counts bytes, as the others do ═══════
+if "node" in WORKER_LANGS:
+    s = sessions.start("node")["session_id"]
+    try:
+        r = sessions.execute(s, "process.stdout.write('a' + '\\u{1F600}'.repeat(32768))", timeout=20)
+        kept = (r.get("stdout") or "").removesuffix("\n...[truncated]")
+        check("Node output of 128 KiB in few characters is cut at 64 KiB, between characters",
+              r.get("output_truncated") is True and kept == "a" + "\U0001f600" * 16383,
+              f"-> {len(kept.encode())} bytes, {kept[-3:]!a}, {r.get('verdict')}")
+        r = sessions.execute(s, "process.stdout.write('a'.repeat(65533) + '\\uFFFDb')", timeout=20)
+        kept = (r.get("stdout") or "").removesuffix("\n...[truncated]")
+        check("a replacement character that was printed and fits is kept",
+              kept == "a" * 65533 + "\ufffd", f"-> {len(kept.encode())} bytes, {kept[-3:]!a}")
+        r = sessions.execute(s, "process.stdout.write('a'.repeat(65536))", timeout=20)
+        check("exactly 64 KiB is not cut",
+              r.get("stdout") == "a" * 65536 and not r.get("output_truncated"), f"-> {r.get('verdict')}")
+    finally:
+        sessions.stop(s)
+
 # ═══ 5. a session worker runs under the same rlimits as the sandbox ═══════
 # Measured before the fix: RLIMIT_AS, RLIMIT_CPU and RLIMIT_FSIZE all unlimited
 # and RLIMIT_NPROC at the system default of 95498, against 1559 sandboxed.
@@ -296,7 +438,11 @@ if os.name != "nt" and "python3" in WORKER_LANGS:
                                 "    print(n, resource.getrlimit(getattr(resource,n))[0])\n")
         out = r.get("stdout") or ""
         vals = dict(line.split() for line in out.strip().splitlines() if line)
-        for name in ("RLIMIT_AS", "RLIMIT_NPROC", "RLIMIT_FSIZE"):
+        # macOS ignores RLIMIT_AS, so it is not set there and the result says so.
+        memory = "memory_limit_not_enforced_on_macos" in r.get("unenforced", [])
+        check("a session names the memory limit only where there is none",
+              memory is (sys.platform == "darwin"), f"-> {r.get('unenforced')}")
+        for name in ("RLIMIT_NPROC", "RLIMIT_FSIZE") + (() if memory else ("RLIMIT_AS",)):
             check(f"session worker has a real {name}",
                   vals.get(name, "-1") != "-1", f"-> {vals.get(name)}")
         # NOT equality with a freshly computed nproc_limit(): that measures the
@@ -331,7 +477,7 @@ if os.name != "nt" and "python3" in WORKER_LANGS:
     # the comment that documents the fix.
     src = inspect.getsource(executor.session_worker_limits)
     check("session worker does NOT get a cumulative RLIMIT_CPU",
-          "setrlimit(resource.RLIMIT_CPU" not in src)
+          "cpu_seconds=" not in src)
 else:
     skip("session worker rlimits", "needs POSIX and a python3 worker")
 
