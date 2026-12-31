@@ -279,7 +279,7 @@ Copyright (c) 2014 Alex Crichton
 Copyright © 1991-2024 Unicode, Inc.
 ````
 
-- Licence files: `library/stdarch/LICENSE-MIT` is [text 9](#text-9); `library/portable-simd/LICENSE-MIT` is [text 10](#text-10); `library/backtrace/LICENSE-MIT` is [text 11](#text-11); `licenses/Unicode-3.0.txt` is [text 12](#text-12)
+- Licence files: `licenses/MIT.txt` is [text 9](#text-9); `library/stdarch/LICENSE-MIT` is [text 10](#text-10); `library/portable-simd/LICENSE-MIT` is [text 11](#text-11); `library/backtrace/LICENSE-MIT` is [text 12](#text-12); `licenses/Unicode-3.0.txt` is [text 13](#text-13)
 
 ### addr2line 0.27.1
 
@@ -293,7 +293,7 @@ Copyright © 1991-2024 Unicode, Inc.
 Copyright (c) 2016-2018 The gimli Developers
 ````
 
-- Licence files: `LICENSE-MIT` is [text 13](#text-13)
+- Licence files: `LICENSE-MIT` is [text 14](#text-14)
 
 ### adler2 2.0.1
 
@@ -321,7 +321,7 @@ Copyright (C) Jonas Schievink <jonasschievink@gmail.com>
 Copyright (c) 2014 Alex Crichton
 ````
 
-- Licence files: `LICENSE-MIT` is [text 11](#text-11)
+- Licence files: `LICENSE-MIT` is [text 12](#text-12)
 
 ### compiler_builtins 0.1.160
 
@@ -342,7 +342,7 @@ Copyright © 2008 Stephen L. Moshier or
 Copyright © 2017-2018 Arm Limited
 ````
 
-- Licence files: `LICENSE.txt` is [text 14](#text-14); `libm/LICENSE.txt` is [text 15](#text-15)
+- Licence files: `LICENSE.txt` is [text 15](#text-15); `libm/LICENSE.txt` is [text 16](#text-16)
 
 ### dlmalloc 0.2.14
 
@@ -356,7 +356,7 @@ Copyright © 2017-2018 Arm Limited
 Copyright (c) 2014 Alex Crichton
 ````
 
-- Licence files: `LICENSE-MIT` is [text 11](#text-11)
+- Licence files: `LICENSE-MIT` is [text 12](#text-12)
 
 ### gimli 0.34.0
 
@@ -370,7 +370,7 @@ Copyright (c) 2014 Alex Crichton
 Copyright (c) 2015 The Rust Project Developers
 ````
 
-- Licence files: `LICENSE-MIT` is [text 16](#text-16)
+- Licence files: `LICENSE-MIT` is [text 17](#text-17)
 
 ### hashbrown 0.17.1
 
@@ -384,7 +384,7 @@ Copyright (c) 2015 The Rust Project Developers
 Copyright (c) 2016 Amanieu d'Antras
 ````
 
-- Licence files: `LICENSE-MIT` is [text 17](#text-17)
+- Licence files: `LICENSE-MIT` is [text 18](#text-18)
 
 ### libc 0.2.189
 
@@ -430,7 +430,7 @@ Copyright (c) 2017-2024 oyvindln
 Copyright (c) 2020 Frommi
 ````
 
-- Licence files: `LICENSE` is [text 18](#text-18); `LICENSE-MIT.md` is [text 19](#text-19)
+- Licence files: `LICENSE` is [text 19](#text-19); `LICENSE-MIT.md` is [text 20](#text-20)
 
 ### object 0.39.1
 
@@ -444,7 +444,7 @@ Copyright (c) 2020 Frommi
 Copyright (c) 2015 The Gimli Developers
 ````
 
-- Licence files: `LICENSE-MIT` is [text 20](#text-20)
+- Licence files: `LICENSE-MIT` is [text 21](#text-21)
 
 ### rustc-demangle 0.1.28
 
@@ -458,7 +458,7 @@ Copyright (c) 2015 The Gimli Developers
 Copyright (c) 2014 Alex Crichton
 ````
 
-- Licence files: `LICENSE-MIT` is [text 11](#text-11)
+- Licence files: `LICENSE-MIT` is [text 12](#text-12)
 
 ### Zig compiler runtime 0.13.0
 
@@ -471,7 +471,7 @@ Copyright (c) 2014 Alex Crichton
 Copyright (c) Zig contributors
 ````
 
-- Licence files: `LICENSE` is [text 21](#text-21)
+- Licence files: `LICENSE` is [text 22](#text-22)
 
 ### musl C library from Zig 0.13.0
 
@@ -493,7 +493,7 @@ Copyright © 1999-2019, Arm Limited.
 Copyright © 1994 David Burren. It is licensed under a BSD license.
 ````
 
-- Licence files: `COPYRIGHT` is [text 22](#text-22)
+- Licence files: `COPYRIGHT` is [text 23](#text-23)
 
 ### LLVM libunwind from Zig 0.13.0
 
@@ -509,7 +509,7 @@ Copyright (c) 2009-2019 by the contributors listed in CREDITS.TXT
 Copyright (c) 2009-2014 by the contributors listed in CREDITS.TXT
 ````
 
-- Licence files: `LICENSE.TXT` is [text 23](#text-23)
+- Licence files: `LICENSE.TXT` is [text 24](#text-24)
 
 ### OpenAI Codex CLI commit e13c1d569d95
 
@@ -524,7 +524,7 @@ Copyright (c) 2016-2022 Florian Dehau
 Copyright (c) 2023-2025 The Ratatui Developers
 ````
 
-- Licence files: `LICENSE` is [text 24](#text-24); `NOTICE` is [text 25](#text-25)
+- Licence files: `LICENSE` is [text 25](#text-25); `NOTICE` is [text 26](#text-26)
 
 ### rigor commit 762c3db850ee
 
@@ -537,7 +537,7 @@ Copyright (c) 2023-2025 The Ratatui Developers
 Copyright (c) 2026 Marian Heidtmann
 ````
 
-- Licence files: `LICENSE` is [text 26](#text-26)
+- Licence files: `LICENSE` is [text 27](#text-27)
 
 ## Licence texts
 
@@ -947,6 +947,22 @@ SHA-256 `d9a1b1e30d633d5732ea18e3cba9538d293ebc53e1a9e4e96ab739e0c5c4f1cb`. Used
 
 ### Text 9
 
+SHA-256 `c3b1b78bc8bd3ea13aa4bc9778442d16560270afa235006d816e5e88cef24db4`. Used by: Rust standard library 1.100.1.
+
+````text
+MIT License
+
+Copyright (c) <year> <copyright holders>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+````
+
+### Text 10
+
 SHA-256 `6f4fc6c739e683196ac04b32f941dece82729fbeb63903ffb481319e41e02c3e`. Used by: Rust standard library 1.100.1.
 
 ````text
@@ -977,7 +993,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-### Text 10
+### Text 11
 
 SHA-256 `d1b0363f0c348f306e21af9172632fa326fb892ba59f89f90a85386c5e51a97b`. Used by: Rust standard library 1.100.1.
 
@@ -1003,7 +1019,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-### Text 11
+### Text 12
 
 SHA-256 `84e1bbfebd74e4196cfa0ea5cf58e677aa24b47c6661adbb19fb07920d089d1d`. Used by: Rust standard library 1.100.1, cfg-if 1.0.4, dlmalloc 0.2.14, rustc-demangle 0.1.28.
 
@@ -1035,7 +1051,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-### Text 12
+### Text 13
 
 SHA-256 `5cf7117d05c9aeb3f28af6b7136cb764cfaa636d2c11427d7bad62487513b1a4`. Used by: Rust standard library 1.100.1.
 
@@ -1081,7 +1097,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 ````
 
-### Text 13
+### Text 14
 
 SHA-256 `288ceccbec5dbd280bf2c3e04de026101f8834dfd9ac5323c698c14ff4ffeccb`. Used by: addr2line 0.27.1.
 
@@ -1113,7 +1129,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-### Text 14
+### Text 15
 
 SHA-256 `4c89f8220e46567d3798b93a4bbf1aa80e784b7e5778f66c62187d8c28214d0c`. Used by: compiler_builtins 0.1.160.
 
@@ -1395,7 +1411,7 @@ Additionally, some source files may contain comments with specific copyrights
 or licenses.
 ````
 
-### Text 15
+### Text 16
 
 SHA-256 `5f5535fee8ec2ca694194338af28838569d643911d535632f8fcdfa748851a0c`. Used by: compiler_builtins 0.1.160.
 
@@ -1660,7 +1676,7 @@ have been licensed under extremely permissive terms.
 Copyright notices are retained in src/* files where relevant.
 ````
 
-### Text 16
+### Text 17
 
 SHA-256 `033a9383ff21d1e4811d98dd2e0081b0ba0d9c9a31d6c7ba9e63e3488479bf29`. Used by: gimli 0.34.0.
 
@@ -1692,7 +1708,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-### Text 17
+### Text 18
 
 SHA-256 `ae9791f02f2bbe0ce17b434753af97be6e5284b6f8e9f22db3c1f0f11b2e015a`. Used by: hashbrown 0.17.1.
 
@@ -1724,7 +1740,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-### Text 18
+### Text 19
 
 SHA-256 `7427abc630365f6335b3ced8b620b6c8a87b3793edea701d15cdde01ec7a6cde`. Used by: miniz_oxide 0.9.1.
 
@@ -1756,7 +1772,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-### Text 19
+### Text 20
 
 SHA-256 `ac9859ce4e9a80a4846ee0b453981427f4fc2ba9ac7d0e568de61ab80a53d86d`. Used by: miniz_oxide 0.9.1.
 
@@ -1787,7 +1803,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-### Text 20
+### Text 21
 
 SHA-256 `3526044d67fd6cfbecc3b48b02cef71b8cc7fb80343b71b92cc1ba152f7bdca9`. Used by: object 0.39.1.
 
@@ -1819,7 +1835,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-### Text 21
+### Text 22
 
 SHA-256 `60def9c8f3489bc744b68633521ba6072e37523b99b53969313e4a6ba2f0465f`. Used by: Zig compiler runtime 0.13.0.
 
@@ -1847,7 +1863,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ````
 
-### Text 22
+### Text 23
 
 SHA-256 `50a343c1ce9e27cd6c58023f13b91d2cd679861fe7fb6bbbbfbec3dcafc3583f`. Used by: musl C library from Zig 0.13.0.
 
@@ -2047,7 +2063,7 @@ permissive licensing, and of not having licensing issues being an
 obstacle to adoption, that text has been removed.
 ````
 
-### Text 23
+### Text 24
 
 SHA-256 `d26712ae3358c01f8b81c266b1b42b0fe21ba2514016ca573a44acb418609322`. Used by: LLVM libunwind from Zig 0.13.0.
 
@@ -2365,7 +2381,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ````
 
-### Text 24
+### Text 25
 
 SHA-256 `6fef6293093d20293deb89ad51ba959038127f74ba779d874d0c7218798da3d3`. Used by: OpenAI Codex CLI commit e13c1d569d95.
 
@@ -2573,7 +2589,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ````
 
-### Text 25
+### Text 26
 
 SHA-256 `e2d5d057962615451a12ada125584421e745ba8183b8514fa1ddfe989e684aa3`. Used by: OpenAI Codex CLI commit e13c1d569d95.
 
@@ -2586,7 +2602,7 @@ Copyright (c) 2016-2022 Florian Dehau
 Copyright (c) 2023-2025 The Ratatui Developers
 ````
 
-### Text 26
+### Text 27
 
 SHA-256 `a9771f750dce6e0a2d03a0ad3d76718fc3a28dd369140a5269a1405e73d78074`. Used by: rigor commit 762c3db850ee.
 
