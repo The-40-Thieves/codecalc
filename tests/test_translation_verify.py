@@ -3404,6 +3404,8 @@ for _lang, _code in _BIG.items():
     if sys.platform == "win32" or not executor.probe().get(_lang):  # 20 slow starts each on a Windows runner
         print(f"SKIP live crash against a {_lang} port (Windows, or no runtime)")
         continue
+    # Not measured: the first start of a compiler on a busy runner can take longer than the limit below.
+    executor.execute(_lang, _code, stdin="1\n", timeout=120)
     _r = translation.verify_translation("python3", _PLAIN, _lang, _code, _TEN, 30, generate_inputs=True)
     check(f"live: int('') raising in Python against a {_lang} port that fails is PROVEN",
           _r["passed"] is True and _r["proof"] == "PROVEN" and _r["generated_inputs"]["set_aside"] > 0,
