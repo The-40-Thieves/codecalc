@@ -1065,7 +1065,7 @@ def _run_check(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
                     raise _NotChecked("Windows did not put it in a job object")
                 if not _resume(child):
                     raise _NotChecked("Windows did not let it start")
-            child.wait(timeout)
+            _wait_for_check(child, timeout, (out, err))
         finally:
             guarded._terminate_windows_job(job)
             if child is not None:
@@ -1075,7 +1075,32 @@ def _run_check(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
                 child.wait()
         out.seek(0)
         err.seek(0)
-        return subprocess.CompletedProcess(argv, child.returncode, out.read(), err.read())
+        return subprocess.CompletedProcess(argv, child.returncode,
+                                           out.read(_CHECK_READS), err.read(_CHECK_READS))
+
+
+#: How much of a version check's output is read. One line of it is used.
+_CHECK_READS = 64 * 1024
+
+#: A program that still runs with more than this in a file is not giving a version.
+_CHECK_WRITES = 1024 * 1024
+
+
+def _wait_for_check(child: subprocess.Popen, timeout: float, files: tuple) -> None:
+    """Wait for `child` to end: at most `timeout` seconds, and only while its output
+    in `files` stays small. Nothing stops it from writing, so it cannot hang on that;
+    the size is looked at often, not held to the byte."""
+    end = time.monotonic() + timeout
+    while True:
+        left = end - time.monotonic()
+        try:
+            child.wait(max(0, min(left, 0.02)))
+            return
+        except subprocess.TimeoutExpired:
+            if any(os.fstat(file.fileno()).st_size > _CHECK_WRITES for file in files):
+                raise _NotChecked("it wrote more than 1 MiB instead of a version") from None
+            if left <= 0:
+                raise subprocess.TimeoutExpired(child.args, timeout) from None
 
 
 #: The flag of CreateProcess, which `subprocess` does not name.
