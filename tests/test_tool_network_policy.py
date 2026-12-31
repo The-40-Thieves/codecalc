@@ -447,6 +447,17 @@ for language in ("python3", "node"):
         check(f"a refused call to a {language} session is activity all the same",
               _refused({"contract_version": "", **result}) and clock[begun["session_id"]] > before)
         server.session_stop(begun["session_id"])
+    # The same through the tool, where the broker, an install or an escalation refuses.
+    for value, extra in (("deny-network,strict", {}), ("deny-network,strict", {"dependencies": ["six"]}),
+                         ("allow-network", {"no_net": True})):
+        with mock.patch.object(executor, "no_net_kernel_enforcement_available", lambda: False), policy(value):
+            begun = server.session_start(language)
+            clock[begun["session_id"]] = before = clock[begun["session_id"]] - 60
+            result = server.execute_code(language, code, session_id=begun["session_id"], **extra)
+            check(f"  ...also when it never got to the worker: {value} {extra}",
+                  result.get("code") == "permission_denied" and clock[begun["session_id"]] > before,
+                  f"-> {str(result)[:160]}")
+            server.session_stop(begun["session_id"])
 
 # ── 3b. a run that a service has decided is not asked again ─────────────────
 def _service_runs(service: ExecutionService) -> dict:

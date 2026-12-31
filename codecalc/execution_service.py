@@ -353,6 +353,8 @@ class ExecutionService:
                         dependencies: list[str] | None = None,
                         allow_implicit_dependencies: bool = False) -> dict:
         """Execute a CodeCalc workspace session without changing providers."""
+        # Any call is activity, also one that is refused before the worker sees it.
+        sessions._reap_then_note(session_id)
         try:
             provider = self.registry.select(provider_id, spec=spec)
         except UnknownProvider as exc:
