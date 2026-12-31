@@ -112,6 +112,8 @@ def random_decimals(seed: int, total: int, depth: int) -> dict:
             lambda: rng.choice(["0.01", "0.05", "0.25"]),
             lambda: f"{rng.randint(1, 9)}e{rng.randint(-20, 25)}",
             lambda: str(10**rng.randint(1, 30)),
+            lambda: f"{rng.randint(1, 99)}.0e{rng.randint(15, 40)}",
+            lambda: str(rng.randint(1, 99) * 10**rng.randint(15, 40)),
             lambda: str(rng.randint(1, 10**rng.randint(1, 25)))))()
         return (f"(-{text})", -Fraction(text)) if rng.random() < 0.3 else (text, Fraction(text))
 
@@ -157,6 +159,9 @@ for expr, want in (("((44*31)/6055) // (-13544976680214668)", "-1"), ("(-1/2) //
                    ("floor((-1/2)/2)", "-1"), ("(-1/2) % 2", "3/2"), ("ceiling(1/10**40)", "1"),
                    ("10**21 // 1e21", "1"), ("7e8 // 5e-3", "140000000000"), ("1e10 // 1e-7", "100000000000000000"),
                    ("13080615197.73 // 0.01", "1308061519773"), ("(-0.3) // (-2e-14)", "15000000000000"),
+                   # 83.0e28 is not held exactly, though it has bits to spare.
+                   ("830000000000000000000000000000 // 83.0e28", "1"), ("83.0e28 // 830000000000000000000000000000", "1"),
+                   ("(2.0**70) // 1", "1180591620717411303424"), ("9007199254740993 // 2.0", "4503599627370496"),
                    ("10.0**30 // 7", "142857142857142857142857142857"),
                    ("frac(-1/10**20)", "99999999999999999999/100000000000000000000")):
     r = ev(expr)
@@ -240,6 +245,8 @@ r = server.compare_threshold("pi", ">", "sin(3)")
 check("both sides are named", r.get("approximated") == ["sin", "pi"] and r["exact"] is False, f"-> {r}")
 whole = exact._eval_exact("sin(3) + pi")
 check("in the words calc_exact uses", r.get("note") == whole["note"], f"-> {r}")
+for name in ("sin", "pi"):
+    check(f"the note names {name}", name in r["note"].split(";")[0], f"-> {r['note']}")
 r = server.compare_threshold("1/25", ">", "0.05")
 check("an exact comparison looks as it did", set(r) - {"contract_version"} == {
     "ok", "a", "b", "op", "holds", "difference", "shortfall"}, f"-> {r}")

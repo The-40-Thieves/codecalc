@@ -53,7 +53,9 @@ fn a_threshold_on_an_approximated_side_is_not_exact() {
     assert_eq!(out.get("exact"), Some(&false.into()));
     let names = Value::List(vec!["sin".into(), "pi".into()]);
     assert_eq!(out.get("approximated"), Some(&names));
-    assert!(text(&out, "note").ends_with("so this result is NOT exact"));
+    let note = text(&out, "note");
+    assert!(note.starts_with("sin has no exact rational form, and pi is irrational;"));
+    assert!(note.ends_with("so this result is NOT exact"));
 }
 
 #[test]

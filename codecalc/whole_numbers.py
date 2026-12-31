@@ -28,7 +28,7 @@ QUOTIENT = "_quotient"
 #: `safe_expr.MAX_NUMERIC_DIGITS`.
 _MAX_BITS = 13_300
 
-#: A decimal with this many bits left over has no rounding in it: 7.25, 3.0.
+#: A computed decimal with this many bits left over has no rounding in it.
 _SPARE_BITS = 8
 
 _ROUNDING = ("floor", "ceiling", "frac", "Mod", "Integer")
@@ -74,10 +74,13 @@ def _typed(value):
     _, _, exponent, bits = value._mpf_
     if abs(exponent) > _MAX_BITS:
         return None
-    if bits <= value._prec - _SPARE_BITS or 0 <= exponent <= value._prec - bits:
-        return Rational(value)  # held exactly
+    # The digits come first: 83.0e28 has bits to spare and is held as a little more.
     digits = str(value)
-    return Rational(digits) if Float(digits, precision=value._prec) == value else None
+    if Float(digits, precision=value._prec) == value:
+        return Rational(digits)
+    if bits <= value._prec - _SPARE_BITS or 0 <= exponent <= value._prec - bits:
+        return Rational(value)  # computed, and held exactly: 2.0**70
+    return None
 
 
 class _FloorDivision(ast.NodeTransformer):

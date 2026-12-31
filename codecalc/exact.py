@@ -373,18 +373,16 @@ def eval_exact(expr: str) -> dict:
 def _disclosure(approx_consts: list[str], float_funcs: list[str]) -> dict:
     """The approximation fields for a result (rational or boolean) that depends
     on an approximation. Empty when nothing was approximated."""
-    out: dict = {}
-    if float_funcs:
-        out.setdefault("approximated", []).extend(float_funcs)
-        out["note"] = (f"{', '.join(float_funcs)} has no exact rational form; "
-                       "the value shown is the exact rational of a binary64 "
-                       "approximation, so this result is NOT exact")
-    if approx_consts:
-        out.setdefault("approximated", []).extend(approx_consts)
-        out["note"] = (f"{', '.join(approx_consts)} is irrational; the value "
-                       "used is the exact rational form of its binary64 "
-                       "approximation, so this result is NOT exact")
-    return out
+    if not (approx_consts or float_funcs):
+        return {}
+    funcs = f"{', '.join(float_funcs)} has no exact rational form"
+    consts = f"{', '.join(approx_consts)} is irrational"
+    if not approx_consts:
+        note = f"{funcs}; the value shown is the exact rational of a binary64 approximation"
+    else:
+        note = (f"{f'{funcs}, and {consts}' if float_funcs else consts}; the value used is the "
+                "exact rational form of its binary64 approximation")
+    return {"approximated": [*float_funcs, *approx_consts], "note": f"{note}, so this result is NOT exact"}
 
 
 def _eval_exact(expr: str) -> dict:
