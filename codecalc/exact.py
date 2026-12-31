@@ -23,7 +23,14 @@ from fractions import Fraction
 from . import errors
 from .guarded import guarded_call, run_guarded
 from .optional import require
-from .safe_expr import MAX_NUMERIC_DIGITS, classify_unsafe, names_alone, read_names, safe_parse
+from .safe_expr import (
+    MAX_NUMERIC_DIGITS,
+    classify_unsafe,
+    join_notes,
+    names_alone,
+    read_names,
+    safe_parse,
+)
 
 getcontext().prec = 50
 
@@ -1328,9 +1335,9 @@ def _algebraic_equiv(a: str, b: str) -> dict:
         return _long
     sp = _sympy()
     alone = names_alone([a, b])
-    _parsed = {}
+    _parsed, notes = {}, []
     for _name, _val in (("a", a), ("b", b)):
-        _value, _err = safe_parse(_val, alone=alone)
+        _value, _err = safe_parse(_val, alone=alone, notes=notes)
         if _err:
             _category, _message = _err
             return errors.error_result(
@@ -1346,7 +1353,7 @@ def _algebraic_equiv(a: str, b: str) -> dict:
             "identical": bool(identical), "difference": str(diff),
             "caveat": ("identity over symbolic reals says nothing about float "
                        "rounding, integer truncation or modular overflow") if not identical else None,
-            **({"note": note} if note else {})}
+            **join_notes(notes, note)}
 
 
 def _solve_expression(expr: str, var: str = "x") -> dict:
@@ -1360,22 +1367,23 @@ def _solve_expression(expr: str, var: str = "x") -> dict:
     if (_long := _too_long(expr)):
         return _long
     sp = _sympy()
+    notes: list = []
     try:
         sides = expr.split("=", 1) if "==" not in expr else [expr]
         alone = names_alone(sides, [var.strip()])
         if len(sides) == 2:
             lhs, rhs = sides
-            lhs_val, _err = safe_parse(lhs, alone=alone)
+            lhs_val, _err = safe_parse(lhs, alone=alone, notes=notes)
             if _err:
                 _category, _message = _err
                 return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
-            rhs_val, _err = safe_parse(rhs, alone=alone)
+            rhs_val, _err = safe_parse(rhs, alone=alone, notes=notes)
             if _err:
                 _category, _message = _err
                 return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
             eq = sp.Eq(lhs_val, rhs_val)
         else:
-            val, _err = safe_parse(expr, alone=alone)
+            val, _err = safe_parse(expr, alone=alone, notes=notes)
             if _err:
                 _category, _message = _err
                 return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
@@ -1392,7 +1400,7 @@ def _solve_expression(expr: str, var: str = "x") -> dict:
         return errors.error_result(errors.classify(exc), str(exc))
     return {"ok": True, "equation": str(eq), "variable": var,
             "solutions": [str(s) for s in solutions],
-            **({"note": note} if note else {})}
+            **join_notes(notes, note)}
 
 
 def _side_unconfirmed(sp, e, value) -> str | None:
@@ -1439,8 +1447,9 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
         return _long
     sp = _sympy()
     alone = names_alone([expr, point], [var.strip()])
+    notes: list = []
     try:
-        e, _err = safe_parse(expr, alone=alone)
+        e, _err = safe_parse(expr, alone=alone, notes=notes)
         if _err:
             _category, _message = _err
             return errors.error_result(
@@ -1449,7 +1458,7 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
         if point.strip() == "oo":
             pt = sp.oo
         else:
-            pt, _err = safe_parse(point.strip(), alone=alone)
+            pt, _err = safe_parse(point.strip(), alone=alone, notes=notes)
             if _err:
                 _category, _message = _err
                 return errors.error_result(
@@ -1465,7 +1474,7 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
         return errors.error_result(errors.classify(exc), str(exc))
     return {"ok": True, "expression": str(e), "variable": var,
             "point": str(pt), "limit": str(result),
-            **({"note": note} if note else {})}
+            **join_notes(notes, note)}
 
 
 def _simplify_expression(expr: str) -> dict:
@@ -1475,7 +1484,8 @@ def _simplify_expression(expr: str) -> dict:
     if (_long := _too_long(expr)):
         return _long
     sp = _sympy()
-    e, _err = safe_parse(expr)
+    notes: list = []
+    e, _err = safe_parse(expr, notes=notes)
     if _err:
         _category, _message = _err
         return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
@@ -1487,7 +1497,7 @@ def _simplify_expression(expr: str) -> dict:
                 "simplified": str(sp.simplify(e)),
                 "factored": str(sp.factor(e)),
                 "expanded": str(sp.expand(e)),
-                **({"note": note} if note else {})}
+                **join_notes(notes, note)}
     except Exception as exc:
         # errors.classify(), not a bare str(exc) -- see _eval_exact's catch
         # above for why a catch-all that skips it is how a CPython

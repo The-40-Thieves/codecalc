@@ -14,7 +14,7 @@ from collections.abc import Callable
 from . import errors, solver_process
 from .guarded import guarded_call
 from .optional import require
-from .safe_expr import classify_unsafe, names_alone, read_names, safe_parse
+from .safe_expr import classify_unsafe, join_notes, names_alone, read_names, safe_parse
 from .smt_screen import screen as screen_smt
 from .z3_isolated import IsolatedZ3
 
@@ -91,7 +91,8 @@ def _evaluate_expression(expression: str, **variables) -> dict:
     # one thing `_parse_solve_piece`/`_parse_entry` never needed, which is
     # why `safe_parse` grew that parameter).
     sp = _sympy()
-    expr, _err = safe_parse(expression, local_dict=variables)
+    notes: list = []
+    expr, _err = safe_parse(expression, local_dict=variables, notes=notes)
     if _err:
         _category, _message = _err
         return errors.error_result(errors.code_for_safe_expr_category(_category), _message)
@@ -117,7 +118,7 @@ def _evaluate_expression(expression: str, **variables) -> dict:
             "simplified": str(expr),
             "type": type(expr).__name__,
             "value": str(expr),
-            **({"note": note} if note else {}),
+            **join_notes(notes, note),
         }
 
     # Building the result is itself unbounded work, and it used to sit outside
@@ -137,8 +138,7 @@ def _evaluate_expression(expression: str, **variables) -> dict:
         }
         if expr.is_number:
             result["value"] = str(expr.evalf(12))
-        if note:
-            result["note"] = note
+        result.update(join_notes(notes, note))
     except _RESOURCE_ERRORS as exc:
         return {"ok": False,
                 "error": f"expression exceeded a resource limit while evaluating: {exc}"}
@@ -436,7 +436,7 @@ def _z3_check(smt2: str, timeout_ms: int, solving: Callable[[], None]) -> dict:
         return {"ok": False, "error": f"z3 error: {exc}"}
 
 
-def _parse_solve_piece(piece: str, evaluate: bool, alone: frozenset):
+def _parse_solve_piece(piece: str, evaluate: bool, alone: frozenset, notes: list):
     """Parse one already-`classify_unsafe`-clean piece of a solve_linear
     system through the same safe pipeline `_evaluate_expression` uses:
     `parse_expr(global_dict=safe_global_dict())` instead of bare `sp.sympify`,
@@ -477,7 +477,7 @@ def _parse_solve_piece(piece: str, evaluate: bool, alone: frozenset):
     plain parse error (left for `ensure_code`'s message-match fallback, same
     as before this change) — does not change for `_solve_linear`'s callers.
     """
-    value, err = safe_parse(piece, evaluate=evaluate, alone=alone)
+    value, err = safe_parse(piece, evaluate=evaluate, alone=alone, notes=notes)
     if err is None:
         return value, None
     category, message = err
@@ -522,7 +522,7 @@ def _solve_linear(system: str, variables: str | list[str]) -> dict:
         sides = [side for raw in system.split(";") for side in raw.strip().split("=", 1)]
         asked = [str(s) for s in syms]
         alone = names_alone(sides, asked)
-        eqs = []
+        eqs, notes = [], []
         for raw in system.split(";"):
             raw = raw.strip()
             if not raw:
@@ -537,10 +537,10 @@ def _solve_linear(system: str, variables: str | list[str]) -> dict:
                     if _cls:
                         return errors.error_result(
                             errors.code_for_safe_expr_category(_cls[0]), _cls[1])
-                lhs_val, err = _parse_solve_piece(lhs, evaluate=True, alone=alone)
+                lhs_val, err = _parse_solve_piece(lhs, evaluate=True, alone=alone, notes=notes)
                 if err:
                     return err
-                rhs_val, err = _parse_solve_piece(rhs, evaluate=True, alone=alone)
+                rhs_val, err = _parse_solve_piece(rhs, evaluate=True, alone=alone, notes=notes)
                 if err:
                     return err
                 eqs.append(sp.Eq(lhs_val, rhs_val))
@@ -549,7 +549,7 @@ def _solve_linear(system: str, variables: str | list[str]) -> dict:
                 if _cls:
                     return errors.error_result(
                         errors.code_for_safe_expr_category(_cls[0]), _cls[1])
-                val, err = _parse_solve_piece(raw, evaluate=False, alone=alone)
+                val, err = _parse_solve_piece(raw, evaluate=False, alone=alone, notes=notes)
                 if err:
                     return err
                 eqs.append(val)
@@ -567,11 +567,9 @@ def _solve_linear(system: str, variables: str | list[str]) -> dict:
         out = {"ok": True, "solutions": [str(s) for s in sol], "count": len(sol)}
         if unsolved and sol:
             out["unsolved"] = unsolved
-            out["note"] = (f"the system does not determine {', '.join(unsolved)}; "
-                           f"the solution covers the remaining variable(s) only")
-        if names:
-            out["note"] = f"{out['note']}; {names}" if "note" in out else names
-        return out
+            notes.append(f"the system does not determine {', '.join(unsolved)}; "
+                         f"the solution covers the remaining variable(s) only")
+        return {**out, **join_notes(notes, names)}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 

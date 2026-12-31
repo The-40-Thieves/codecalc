@@ -48,7 +48,7 @@ import math
 from . import errors
 from .guarded import guarded_call
 from .optional import require
-from .safe_expr import classify_unsafe, names_alone, read_names, safe_parse
+from .safe_expr import classify_unsafe, join_notes, names_alone, read_names, safe_parse
 
 #: Same DoS cap as logic.py/exact.py's expression-length guards, applied per
 #: CELL rather than to one big string — there is no single string here to cap.
@@ -122,7 +122,7 @@ def _screen_entry(entry, row_i: int, col_i: int):
         f"got {type(entry).__name__}")
 
 
-def _parse_entry(value: str, row_i: int, col_i: int, alone: frozenset):
+def _parse_entry(value: str, row_i: int, col_i: int, alone: frozenset, notes: list):
     """(parsed sympy value, error dict) for one already-`classify_unsafe`-clean
     string entry.
 
@@ -148,7 +148,7 @@ def _parse_entry(value: str, row_i: int, col_i: int, alone: frozenset):
     the `entry [i][j]:` cell context this function's callers already depend
     on, so the result shape is unchanged.
     """
-    parsed, err = safe_parse(value, alone=alone)
+    parsed, err = safe_parse(value, alone=alone, notes=notes)
     if err is None:
         return parsed, None
     category, message = err
@@ -159,16 +159,17 @@ def _parse_entry(value: str, row_i: int, col_i: int, alone: frozenset):
 
 def _matrix(rows, op: str) -> dict:
     """`_compute`, plus how the names in the entries were read."""
-    result = _compute(rows, op)
+    notes: list = []
+    result = _compute(rows, op, notes)
     if not result["ok"]:
         return result
     note, refusal = read_names([e for row in rows for e in row if isinstance(e, str)])
     if refusal:
         return errors.error_result(errors.VALIDATION, refusal)
-    return {**result, "note": note} if note else result
+    return {**result, **join_notes(notes, note)}
 
 
-def _compute(rows, op: str) -> dict:
+def _compute(rows, op: str, notes: list) -> dict:
     """The actual work. Runs inside the guard, never called directly."""
     if not isinstance(op, str) or op not in _ALL_OPS:
         return errors.error_result(
@@ -202,7 +203,7 @@ def _compute(rows, op: str) -> dict:
         conv_row = []
         for j, value in enumerate(row):
             if isinstance(value, str):
-                parsed, err = _parse_entry(value, i, j, alone)
+                parsed, err = _parse_entry(value, i, j, alone, notes)
                 if err:
                     return err
                 conv_row.append(parsed)
