@@ -244,6 +244,8 @@ class Recorded:
     position: int = 0
     depends_on: tuple[UUID, ...] = ()
     float_rule: FloatRule = FloatRule()  # noqa: RUF009 - frozen, so one shared default is safe
+    #: The rest that a save writes over: the types, the commit, and the two reports.
+    others: tuple[str | None, ...] = ()
     cases: tuple[tuple[str, str, str, str, bool], ...] = ()
 
     def besides(self, plan: Plan) -> list[str]:
@@ -1364,7 +1366,8 @@ def saved_split(tx: Tx, unit: Unit) -> SavedSplit:
 def recorded(tx: Tx, project_id: UUID, file_path: str, name: str) -> Recorded:
     """What the project holds of this function now. For an owner's key. An empty one if
     there is none."""
-    found = tx.row("select id, source_hash, position, float_rule from codecalc.units "
+    found = tx.row("select id, source_hash, position, float_rule, params::text as params, returns, git_commit, "
+                   "not_recordable_reason, unexercised::text as unexercised from codecalc.units "
                    "where project_id = %s and file_path = %s and name = %s", project_id, file_path, name)  # fmt: skip
     if found is None:
         return Recorded()
@@ -1373,7 +1376,9 @@ def recorded(tx: Tx, project_id: UUID, file_path: str, name: str) -> Recorded:
                     "select hash, input, expected, origin, true from codecalc.hidden_cases where unit_id = %s "
                     "order by 1", found["id"], found["id"])  # fmt: skip
     return Recorded(found["id"], found["source_hash"], found["position"], tuple(row["depends_on"] for row in calls),
-                    FloatRule(**found["float_rule"]), tuple(tuple(row.values()) for row in cases))
+                    FloatRule(**found["float_rule"]),
+                    tuple(found[name] for name in ("params", "returns", "git_commit", "not_recordable_reason", "unexercised")),
+                    tuple(tuple(row.values()) for row in cases))
 
 
 def drop_cases(plan: Plan, ids: Iterable[int], *, show_held_back: bool = False) -> Plan:

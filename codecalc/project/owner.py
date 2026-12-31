@@ -233,9 +233,9 @@ def _read_inside(folder: Path, path: str) -> bytes | None:
     return data if len(data) <= _MAX_CODE else None
 
 
-def _plain(text: str, most: int = 200) -> str:
+def _plain(text: str) -> str:
     """What others wrote, for a terminal: no control characters, not endless."""
-    return "".join(ch if ch.isprintable() else "?" for ch in text[:most])
+    return "".join(ch if ch.isprintable() else "?" for ch in text[:200])
 
 
 def port_name(language: str, name: str, code: str) -> str:
@@ -280,7 +280,7 @@ class _Work:
     calls: tuple[str, ...] = ()
 
     def fits(self, only: str | None, language: str | None) -> bool:
-        place = f"{self.unit['file_path']}:{self.unit['name']}"
+        place = f"{_tidy(self.unit['file_path'])}:{self.unit['name']}"
         return only in (None, place) and language in (None, self.check.language)
 
     def __str__(self) -> str:
@@ -400,6 +400,10 @@ def judge(db: keys.OwnerDatabase, runner: confined.Runner, repository: Path, *, 
     return settled and not left
 
 
+#: What this command has saved. Whatever stops it later must not deny that.
+_saved: list[str] = []
+
+
 @contextlib.contextmanager
 def _saving(what: str) -> Iterator[None]:
     """A Ctrl-C in here may come before or after the moment that counts."""
@@ -408,6 +412,7 @@ def _saving(what: str) -> Iterator[None]:
     except KeyboardInterrupt:
         raise TimedOut(f"stopped while it saved, so {what} may be saved or not, all or none. Give the command again to "
                        "see") from None
+    _saved.append(what)
 
 
 def _until_full(passed: float) -> float:
@@ -532,7 +537,7 @@ def _depends_on(tx: Tx, project_id: UUID, names: Iterable[str]) -> tuple[UUID, .
     for name in names:
         path, _, function = name.rpartition(":")
         found = tx.value("select id from codecalc.units where project_id = %s and file_path = %s and name = %s",
-                         project_id, _tidy(path), function)
+                         project_id, _as_recorded(tx, project_id, _tidy(path), function), function)
         if found is None:
             raise NotFound(f"the project has no function {_plain(name)}. Record it first, as path:name")
         out.append(found)
@@ -542,6 +547,17 @@ def _depends_on(tx: Tx, project_id: UUID, names: Iterable[str]) -> tuple[UUID, .
 def _tidy(path: str) -> str:
     """One spelling for each file, since the path is part of what a function is known by: ./a//b.py is a/b.py."""
     return str(PurePosixPath(path)) if path else path
+
+
+def _as_recorded(tx: Tx, project_id: UUID, path: str, function: str) -> str:
+    """`path` (_tidy) in the spelling that this function has in the project. These
+    commands write only tidy ones, but record.put_unit takes any."""
+    found = [row["file_path"] for row in tx.rows("select file_path from codecalc.units where project_id = %s and name = %s "
+                                                 "order by file_path", project_id, function) if _tidy(row["file_path"]) == path]
+    if len(found) > 1:
+        raise ChooseOne(f"the project has {_plain(function)} several times for one file: {', '.join(map(_plain, found))}. "
+                        "Only one of them can be meant, so remove the others first")
+    return found[0] if found else path
 
 
 _HELP = ("yes: save exactly this. no: save nothing. drop 3 5: leave out these cases. "
@@ -564,7 +580,7 @@ def review(plan: recording.Plan, ask: Callable[[str], str], say: Callable[[str],
                 say("REMOVED FROM THE PROJECT after a yes:" if replace_existing else
                     "RECORDED, and not in this list. A yes is refused without --replace, which removes them:")
                 for text in gone:
-                    say(f"  {_plain(text, 2000)}")
+                    say(f"  {json.dumps(text)}")        # Whole, as the new ones are shown.
         if named := plan.preview()["sent"]["shown_after_held_back"]:
             say("HELD BACK UNTIL NOW, and visible to agents after a yes:")
             for text in named:
@@ -656,23 +672,26 @@ def main(argv: list[str]) -> int:
     """0: done. 1: something was left, refused or not settled, and it was said what. 2: not a
     command."""
     args = _parser().parse_args(argv)
+    _saved.clear()
     try:
         return (_main_judge if args.command == "judge" else _main_record)(args)
     except KeyboardInterrupt:
-        why = "stopped, and saved nothing"
+        why = "stopped" if _saved else "stopped, and saved nothing"
     except Exception as exc:
         # An error of ours never holds a case. What another one says may.
         why = str(exc) if args.command == "record" or isinstance(exc, (ProjectError, OSError)) else (
-            f"it failed with {type(exc).__name__}, and saved nothing")
-        if isinstance(exc, Unavailable) and not exc.outcome_unknown:
+            f"it failed with {type(exc).__name__}" + ("" if _saved else ", and saved nothing"))
+        if isinstance(exc, Unavailable) and not exc.outcome_unknown and not _saved:
             why += ". Nothing was saved"
+    if _saved:
+        why += f". Before that, {_saved[-1]} had been saved"
     print(f"codecalc project {args.command}: {why}", file=sys.stderr)
     return 1
 
 
 def _main_judge(args: argparse.Namespace) -> int:
     repository = args.repo.resolve(strict=True)
-    with _opened(key_from_stdin=args.key_from_stdin) as (db, runner):
+    with _opened(key_from_stdin=args.key_from_stdin, language=args.language) as (db, runner):
         _say_languages(runner)
         done = judge(db, runner, repository, project_id=args.project, function=args.function, only=_place(args.only),
                      language=args.language, timeout=args.timeout, counts=sys.stdout.isatty())
@@ -710,8 +729,9 @@ def _main_record(args: argparse.Namespace) -> int:
     with _opened(language=args.language) as (db, _):
         def begin(tx: Tx) -> tuple[recording.Unit, recording.SavedSplit, recording.Recorded]:
             project_id = record.project(tx, args.project)["id"]
-            seen = recording.recorded(tx, project_id, args.file, args.function)
-            unit = recording.Unit(project_id, spec, args.file, commit, record.source_hash(text),
+            path = _as_recorded(tx, project_id, args.file, args.function)
+            seen = recording.recorded(tx, project_id, path, args.function)
+            unit = recording.Unit(project_id, spec, path, commit, record.source_hash(text),
                                   seen.position if args.position is None else args.position,
                                   seen.depends_on if args.calls is None else _depends_on(tx, project_id, args.calls))
             return unit, recording.saved_split(tx, unit), seen

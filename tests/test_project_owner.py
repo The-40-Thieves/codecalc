@@ -192,6 +192,22 @@ for command in ("judge", "record"):
         command, raised(interrupted))), said)
 
 
+def saves_first(exc: BaseException):
+    def work(_: object) -> int:
+        with owner._saving("the verdicts"):
+            pass
+        raise exc
+    return work
+
+
+for exc in (KeyboardInterrupt(), Unavailable("the connection was lost"), RuntimeError("x")):
+    with swapped(owner, "_main_judge", saves_first(exc)), contextlib.redirect_stderr(io.StringIO()) as said:
+        code = owner.main(["judge"])
+    check(f"stopped after it saved, by {type(exc).__name__}: it does not deny that", code == 1 and "the verdicts had been saved" in said.getvalue()
+          and "saved nothing" not in said.getvalue() and "Nothing was saved" not in said.getvalue(), said.getvalue())
+check("... and the next command starts afresh", "saved nothing" in said_by_main("judge", KeyboardInterrupt()))
+
+
 def finish() -> None:
     print(f"{COUNT[0]} checks, {len(FAILS)} failed: {FAILS or 'none'}")
     raise SystemExit(1 if FAILS else 0)
@@ -245,6 +261,10 @@ for what, started, wanted in (("the language of `record` does not run here", Sta
     with nothing_missing(), swapped(confined, "start", lambda started=started: started), swapped(owner.keys, "owner_key", never):
         exc = raised(lambda wanted=wanted: owner._opened(language=wanted).__enter__())
     check(f"refused before the key: {what}", isinstance(exc, owner.NotHere) and "not installed" in str(exc), exc)
+with nothing_missing(), swapped(confined, "start", lambda: Started("python3")), swapped(owner.keys, "owner_key", never), \
+        contextlib.redirect_stderr(io.StringIO()) as said:  # fmt: skip
+    code = owner.main(["judge", "--repo", ".", "--language", "node"])
+check("... the language that `judge` was given does not run here", code == 1 and "not installed" in said.getvalue(), said.getvalue())
 import socket
 
 place = pathlib.Path(tempfile.mkdtemp()) / "docker.sock"
@@ -397,7 +417,15 @@ def meanwhile() -> str:
 code, said = at_terminal([*RECORD, "--replace"], [(ASKED, KEY), (SAVE, "drop 3"), (SAVE, meanwhile)])
 check("cases that came while the question was there are not removed by the yes", code == 1 and "somebody else recorded" in said
       and tables() == (visible + 1, hidden), said[-2000:])
+for what, column, value in (("the commit", "git_commit", "'" + "b" * 40 + "'"), ("a type", "returns", "'float'"), ("the types", "params", "'[\"float\"]'")):
+    before = query(url, f"select {column}::text from codecalc.units")[0][0]  # noqa: S608
+    code, said = at_terminal([*RECORD, "--replace"], [(ASKED, KEY), (SAVE, lambda column=column, value=value: query(
+        url, f"update codecalc.units set {column} = {value} returning 'yes'")[0][0])])  # noqa: S608
+    check(f"nor is {what} written over that somebody else recorded meanwhile", code == 1 and "somebody else recorded" in said, said[-2000:])
+    query(url, f"update codecalc.units set {column} = '{before}' returning 1")  # noqa: S608
+LONG = 10**2999 + 7
 with db.transaction() as tx:
+    record._insert_cases(tx, main_unit, [record.NewCase([LONG], 2 * LONG, "real")])
     helper = record.put_unit(tx, project, name="helper", params=["int"], returns="int", float_rule=FloatRule(), file_path="src/h.py",
                              git_commit="a" * 40, source_hash="sha256:" + "1" * 64)
     tx.execute("insert into codecalc.unit_dependencies (unit_id, depends_on) values (%s, %s)", main_unit, helper)
@@ -412,15 +440,28 @@ def settings() -> list[tuple]:
 code, said = at_terminal([*RECORD, "--replace"], [(ASKED, KEY), (SAVE, "drop 1"), (SAVE, "yes")])
 check("--replace shows what goes, and removes it", code == 0 and "REMOVED FROM THE PROJECT" in said and "twice_or_zero(123456) returns 246912" in said
       and encode([123456]) not in {row[0] for row in query(url, "select input from codecalc.cases")}, said[-2000:])
+check("... the whole of it, however long", f"twice_or_zero({LONG}) returns {2 * LONG}" in said, said[-2000:])
 check("recording again keeps what it calls, its position and its rule for floats", settings() == [(7, "2", 1)], settings())
 code, said = at_terminal([*RECORD, "--replace", "--no-calls", "--position", "0", "--ulps", "0"], [(ASKED, KEY), (SAVE, "drop 1"), (SAVE, "yes")])
 check("... unless it is told otherwise", code == 0 and settings() == [(0, "0", 0)], (settings(), said[-2000:]))
 query(url, "delete from codecalc.units where name = 'helper' returning 1")
+# A path that somebody else's program wrote with another spelling.
+query(url, "update codecalc.units set file_path = './src//twice.py' returning 1")
+code, said = at_terminal([*RECORD, "--replace"], [(ASKED, KEY), (SAVE, "drop 1"), (SAVE, "yes")])
+check("a function whose path is spelled in another way is the same one", code == 0
+      and query(url, "select id, file_path from codecalc.units") == [(main_unit, "./src//twice.py")], said[-2000:])
+with db.transaction() as tx:
+    record.put_unit(tx, project, name="twice_or_zero", params=["int"], returns="int", float_rule=FloatRule(), file_path="src/./twice.py",
+                    git_commit="a" * 40, source_hash="sha256:" + "1" * 64)
+code, said = at_terminal(RECORD, [(ASKED, KEY)])
+check("... and if there are two, it says so and touches neither", code == 1 and "several times for one file" in said, said[-2000:])
+query(url, "delete from codecalc.units where file_path = 'src/./twice.py' returning 1")
+query(url, "update codecalc.units set file_path = 'src/twice.py' returning 1")
 visible, hidden = tables()
 cases = query(url, "select input, expected from codecalc.cases union all select input, expected from codecalc.hidden_cases where origin <> 'trap'")
 again = ["./src//twice.py" if part == "src/twice.py" else part for part in RECORD]
 code, said = at_terminal(again, [(ASKED, KEY), (SAVE, "drop 3"), (SAVE, "yes")])
-check("another spelling of the same path is the same function", code == 1 and "--replace" in said
+check("another spelling of the same path is the same function", code == 1 and "--replace" in said and tables() == (visible, hidden)
       and query(url, "select file_path from codecalc.units") == [("src/twice.py",)], said[-2000:])
 code, said = at_terminal(["twise_or_zero" if part == "twice_or_zero" else part for part in RECORD], [])
 check("a function that is not in the file is refused, before the key", code == 1 and "twise_or_zero" in said
