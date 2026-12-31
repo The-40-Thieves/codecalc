@@ -32,8 +32,10 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections.abc import Awaitable
 from typing import Any
 
+import anyio
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.shared.exceptions import MCPError
 
@@ -202,6 +204,54 @@ def _tool_name(ctx: ServerRequestContext) -> str | None:
     return getattr(params, "name", None)
 
 
+#: Seconds that a cancelled call gets to end what it started, such as a program.
+CANCEL_GRACE_SECONDS = 5.0
+
+#: Calls that went on past their deadline. The event loop itself keeps no hold on a task.
+_LEFT_BEHIND: set[asyncio.Task] = set()
+
+
+def _forget(task: asyncio.Task) -> None:
+    _LEFT_BEHIND.discard(task)
+    if not task.cancelled():
+        task.exception()  # looked at, so that asyncio does not report it
+
+
+def _leave(task: asyncio.Task, scope: anyio.CancelScope) -> None:
+    """Cancel a call, and keep hold of it until it has ended."""
+    _LEFT_BEHIND.add(task)
+    task.add_done_callback(_forget)
+    scope.cancel()
+
+
+async def _within(limit: float, call: Awaitable[HandlerResult]) -> HandlerResult:
+    """What `call` returns, or TimeoutError once `limit` seconds have passed.
+
+    Not `asyncio.wait_for`: that cancels the call and then waits for it to end, and
+    a tool's thread does not end for being cancelled. Up to anyio 4.16 the wait for
+    the thread did, which hid this. So the call has a task of its own, which is
+    cancelled at the deadline and then left to itself.
+    """
+    scope = anyio.CancelScope()  # reaches the tasks that the call has started, too
+
+    async def run() -> HandlerResult:
+        with scope:
+            return await call
+
+    task = asyncio.ensure_future(run())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=limit)
+    except asyncio.CancelledError:  # the caller has gone
+        _leave(task, scope)
+        with anyio.CancelScope(shield=True):
+            await asyncio.wait({task}, timeout=CANCEL_GRACE_SECONDS)
+        raise
+    if done:
+        return task.result()
+    _leave(task, scope)
+    raise TimeoutError
+
+
 async def timeout_middleware(ctx: ServerRequestContext, call_next: CallNext) -> HandlerResult:
     """Enforce a per-tool response deadline.
 
@@ -216,7 +266,7 @@ async def timeout_middleware(ctx: ServerRequestContext, call_next: CallNext) -> 
     limit = TOOL_TIMEOUTS.get(name or "", DEFAULT_TIMEOUT_SECONDS)
     started = time.monotonic()
     try:
-        return await asyncio.wait_for(call_next(ctx), timeout=limit)
+        return await _within(limit, call_next(ctx))
     except TimeoutError as exc:
         elapsed = time.monotonic() - started
         # MCPError, not a bare TimeoutError. Any other exception is caught by the

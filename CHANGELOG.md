@@ -33,6 +33,12 @@ behind it.
 
 ## [Unreleased]
 
+## [0.13.1] — 2026-12-30
+
+### Fixed
+
+- **A tool's response deadline holds with every version of `anyio` (`codecalc/mcp_middleware.py`):** with `anyio` 4.17, which a new install gets, a call past its deadline was answered only once its work had ended. It is now answered at the deadline, and the process of a `z3_check` or `branch_reachability` call ends then too. This is the only change since 0.13.0.
+
 ## [0.13.0] — 2026-09-21
 
 ### Fixed
@@ -4074,7 +4080,8 @@ it, so there was no upgrade path to describe — only what the thing is.
   `ok: false` through the sandbox. Tracked, with a dated reproduction, at
   [#42](https://github.com/The-40-Thieves/codecalc/issues/42).
 
-[Unreleased]: https://github.com/The-40-Thieves/codecalc/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/The-40-Thieves/codecalc/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.13.1
 [0.13.0]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.13.0
 [0.12.0]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.12.0
 [0.11.0]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.11.0
