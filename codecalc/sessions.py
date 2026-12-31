@@ -2580,7 +2580,7 @@ def _session_unenforced(w: Worker | None) -> list[str]:
         # metadata syscalls and (below ABI 10) UDP alone at every version, and
         # saying "confined" without that reads as more than it is.
         out.extend(landlock.unenforced_reasons(scope="session"))
-    return out
+    return out + w.limit_notes
 
 
 def execute(session_id: str, code: str, language: str | None = None,
@@ -3631,8 +3631,26 @@ def _jail_nofollow(path: str) -> list[str]:
 
 # ── REPL workers ───────────────────────────────────────────────────────────
 
+#: The longest reply the server reads from a worker. A worker cuts stdout and
+#: stderr at `executor.MAX_OUTPUT_BYTES` each, and a byte of them takes at most
+#: six in JSON, so its own replies stay under 800 KiB.
+_MAX_REPLY_BYTES = 1024 * 1024
+_CUT_MARK = "\n...[truncated]"
+
+
+def _cap_reply(out: dict) -> None:
+    """Hold a reply to the output cap that the worker's own code applies. The
+    reply comes from the process that runs the session's program."""
+    for key in ("stdout", "stderr"):
+        text = out.get(key, "")
+        if len(text) > executor.MAX_OUTPUT_BYTES + len(_CUT_MARK):
+            out[key] = text[:executor.MAX_OUTPUT_BYTES] + _CUT_MARK
+            out["output_truncated"], out["verdict"] = True, "OLE"
+
+
 def _readline_timeout(stream, timeout: float) -> str | None:
     """Read one line from a pipe with a wall-clock timeout. None on timeout.
+    ValueError for a line longer than `_MAX_REPLY_BYTES`, which is not read on.
 
     Uses a reader THREAD rather than select(). On Windows `select.select` is
     provided by WinSock and accepts sockets only — handing it a subprocess pipe
@@ -3651,7 +3669,7 @@ def _readline_timeout(stream, timeout: float) -> str | None:
 
     def _read():
         try:
-            line = stream.readline()
+            line = stream.readline(_MAX_REPLY_BYTES + 1)
         except Exception:
             line = b""
         try:
@@ -3667,6 +3685,8 @@ def _readline_timeout(stream, timeout: float) -> str | None:
         return None
     if not line:
         return ""  # EOF: the worker closed its stdout
+    if len(line) > _MAX_REPLY_BYTES:
+        raise ValueError(f"a reply longer than {_MAX_REPLY_BYTES} bytes")
     return line.decode(errors="replace").rstrip("\r\n")
 
 
@@ -3682,6 +3702,8 @@ class Worker:
         #: result can say which filesystem guarantee the caller actually got
         #: rather than describing the one the code hoped to apply.
         self.confined = False
+        #: Limits that the worker did not get as asked, for `unenforced`.
+        self.limit_notes: list[str] = []
         #: Where RESPONSES arrive. Four routes, and on none of them can output
         #: written to fd 1 by a child process land in the protocol stream:
         #:
@@ -3719,7 +3741,8 @@ class Worker:
 
     def _drain_stderr(self):
         try:
-            for line in self.proc.stderr:
+            # In pieces: a line may have no end.
+            for line in iter(lambda: self.proc.stderr.readline(8192), b""):
                 self._stderr_log.append(line.decode(errors="replace").rstrip())
                 if len(self._stderr_log) > 200:
                     self._stderr_log.pop(0)
@@ -3732,7 +3755,7 @@ class Worker:
         written by a background process started several calls earlier — so it is
         dropped rather than reported against whichever request is in flight."""
         try:
-            for _ in self.proc.stdout:
+            while self.proc.stdout.read1(65536):
                 pass
         except Exception:
             # Pipe closes on worker exit; stop draining stdout silently.
@@ -3765,7 +3788,11 @@ class Worker:
                 if line == "":
                     return {"ok": False, "error": "worker closed", "verdict": "RTE"}
                 out = json.loads(line)
-            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                if not isinstance(out, dict):
+                    raise ValueError("the reply is not an object")
+                if not all(isinstance(out.get(key, ""), str) for key in ("stdout", "stderr")):
+                    raise ValueError("the reply's output is not text")
+            except (OSError, ValueError, RecursionError) as exc:
                 # OSError, not just BrokenPipeError. Writing to a worker that has
                 # already exited raises EPIPE on POSIX and EINVAL on Windows, and
                 # EINVAL is a plain OSError — so on Windows this escaped run()
@@ -3791,6 +3818,7 @@ class Worker:
                                   f"{req_id!r} was outstanding; session terminated "
                                   f"rather than return another call's result")}
             out.pop("id", None)
+        _cap_reply(out)
         out.setdefault("session", True)
         return out
 
@@ -3870,14 +3898,15 @@ class _TailReader:
         self._offset = 0
         self._buf = b""
 
-    def readline(self) -> bytes:
+    def readline(self, size: int = -1) -> bytes:
+        """A line, or its first `size` bytes, as `BufferedReader.readline`."""
         import time as _time
 
         while True:
             try:
                 with self._path.open("rb") as fh:
                     fh.seek(self._offset)
-                    chunk = fh.read()
+                    chunk = fh.read(max(0, size - len(self._buf)) if size >= 0 else -1)
             except OSError:
                 chunk = b""
             if chunk:
@@ -3886,6 +3915,9 @@ class _TailReader:
             if b"\n" in self._buf:
                 line, self._buf = self._buf.split(b"\n", 1)
                 return line + b"\n"
+            if 0 <= size <= len(self._buf):
+                line, self._buf = self._buf, b""
+                return line
             if self._proc.poll() is not None and not chunk:
                 return b""          # worker exited and wrote nothing more
             _time.sleep(0.005)
@@ -3980,8 +4012,9 @@ def _confinement_paths(workdir: Path, proto_file: Path | None) -> tuple[list[str
     return ro, rw
 
 
-def _worker_preexec(workdir: Path, proto_file: Path | None):
-    """preexec_fn applying rlimits and then Landlock, or None where neither runs.
+def _worker_preexec(workdir: Path, proto_file: Path | None, base):
+    """preexec_fn applying `base` (`executor.session_worker_limits()`) and then
+    Landlock, or None where neither runs.
 
     Order matters only in that both must happen before exec; Landlock is
     applied last because it is irreversible and a failed setrlimit should not
@@ -3994,7 +4027,6 @@ def _worker_preexec(workdir: Path, proto_file: Path | None):
     that confinement is unavailable rather than broken, because
     `landlock.available()` is checked before the spawn, not inside the child.
     """
-    base = executor.session_worker_limits()
     if not landlock.available():
         return base
     ro, rw = _confinement_paths(workdir, proto_file)
@@ -4036,6 +4068,7 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
     pipe = _proto_pipe() if language != "python3" else None
     proto = None
     try:
+        limits = executor.session_worker_limits()
         if language == "python3":
             env = _worker_env(workdir)
             proto_file: Path | None = None
@@ -4055,7 +4088,7 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
-                preexec_fn=_worker_preexec(workdir, proto_file),
+                preexec_fn=_worker_preexec(workdir, proto_file, limits),
             )
             if proto_file is not None:
                 proto = _TailReader(proto_file, proc)
@@ -4081,7 +4114,7 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
             # Computed after the branch, because the ruleset has to grant the
             # protocol FILE when that is the channel — and which channel it is
             # is only settled above.
-            pre = _worker_preexec(workdir, proto_file)
+            pre = _worker_preexec(workdir, proto_file, limits)
             if pre is not None:
                 extra["preexec_fn"] = pre
             proc = subprocess.Popen(
@@ -4101,6 +4134,8 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
                 proto = _TailReader(proto_file, proc)
         w = Worker(language, proc, proto=proto)
         w.confined = landlock.available()
+        if limits is not None:
+            w.limit_notes = limits.unenforced()
         # warm up: verify the worker answers before returning. Both failure
         # paths go through w.close(), which reaps the process group and closes
         # the protocol pipe — `proc.kill()` alone left the read end open on

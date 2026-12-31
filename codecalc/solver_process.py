@@ -112,20 +112,6 @@ def _command() -> list[str]:
             guarded.FIND_PACKAGE + "from codecalc._solver_worker import main; main()", guarded._REPO_PARENT]
 
 
-def _without_launcher(command: list[str], env: dict[str, str]) -> None:
-    """Start the real interpreter, not the python.exe of a virtual environment.
-
-    On Windows that one starts the interpreter as a process of its own, which
-    could be running before the first is in the job, and so outlive it. The
-    variable tells the interpreter which environment it belongs to;
-    `multiprocessing` does the same.
-    """
-    base = getattr(sys, "_base_executable", None) or sys.executable
-    if command[0] == sys.executable and os.path.normcase(base) != os.path.normcase(sys.executable):
-        command[0] = base
-        env["__PYVENV_LAUNCHER__"] = sys.executable
-
-
 def _env() -> dict[str, str]:
     from . import executor
 
@@ -213,7 +199,7 @@ def _start(seconds: float) -> tuple[subprocess.Popen, int | None]:
             raise OSError("nobody is waiting for the answer")
         command, env = [*_command(), str(seconds), str(os.getpid())], _env()
         if os.name == "nt":
-            _without_launcher(command, env)
+            guarded.without_launcher(command, env)
         with guarded.FORK_LOCK:
             proc = subprocess.Popen(  # nosec B603  # nosemgrep
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

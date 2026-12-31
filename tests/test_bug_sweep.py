@@ -1052,9 +1052,14 @@ _PAIRS = [
 # asserted in its own right: it must appear exactly when the platform cannot
 # fork, and never when it can. That turns the Windows path from something this
 # test tripped over into something it checks.
+# macOS adds the other one: memory is not limited there, on any guarded result.
+_MACOS_NOTE = (["memory_limit_not_enforced_on_macos"]
+               if _guarded.CAN_FORK and _guarded.sys.platform == "darwin" else [])
+
+
 def _without_guard_marker(result: dict) -> dict:
     rest = [u for u in (result.get("unenforced") or [])
-            if u != _guarded.UNENFORCED_NO_FORK]
+            if u not in (_guarded.UNENFORCED_NO_FORK, *_MACOS_NOTE)]
     out = {k: v for k, v in result.items() if k != "unenforced"}
     if rest:
         out["unenforced"] = rest
@@ -1069,6 +1074,8 @@ for _label, _pub, _priv, _args in _PAIRS:
     _marked = _guarded.UNENFORCED_NO_FORK in (_g.get("unenforced") or [])
     check("  ...and enforces the bound for public symbolic tools on ALL platforms",
           _marked is False, f"-> can_fork={_guarded.CAN_FORK} marked={_marked}")
+    check("  ...and reports just what this platform does not limit",
+          (_g.get("unenforced") or []) == _MACOS_NOTE, f"-> {_g.get('unenforced')}")
 
 _closure_res = _guarded.run_guarded(lambda: {"ok": True})
 _closure_marked = _guarded.UNENFORCED_NO_FORK in (_closure_res.get("unenforced") or [])

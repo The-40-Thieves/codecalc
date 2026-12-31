@@ -310,7 +310,7 @@ def check_memory_watch() -> None:
 
 def check_launcher() -> None:
     """A virtual environment's python.exe is not what runs in the job on Windows."""
-    from codecalc import solver_process
+    from codecalc import guarded
 
     kept = getattr(sys, "_base_executable", None)
     env: dict[str, str] = {}
@@ -318,7 +318,7 @@ def check_launcher() -> None:
         for base, want in ((sys.executable + "-base", sys.executable + "-base"), (sys.executable, sys.executable)):
             sys._base_executable = base
             command = [sys.executable, "-P"]
-            solver_process._without_launcher(command, env)
+            guarded.without_launcher(command, env)
             check(f"the interpreter that is started is {'the base one' if base != sys.executable else 'this one'}",
                   command == [want, "-P"], f"-> {command}")
         check("...and it is told its environment", env == {"__PYVENV_LAUNCHER__": sys.executable}, f"-> {env}")
