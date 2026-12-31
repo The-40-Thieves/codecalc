@@ -48,6 +48,8 @@ windows-sys = { version = "0.101", features = [
     "Win32_Security_Authorization",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
+    # GetSystemDirectoryW: the cmd.exe that a batch file is started through.
+    "Win32_System_SystemInformation",
     # Thread32First/Next. The child is created suspended and assigned to the job
     # before its first instruction, but `std::process::Command` does not expose
     # the initial thread handle, so the thread to resume is found by snapshotting

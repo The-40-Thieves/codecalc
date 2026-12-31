@@ -4049,7 +4049,7 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
                 proto_file = Path(name)
                 env["CODECALC_PROTO_PATH"] = str(proto_file)
             proc = subprocess.Popen(
-                ["python3", "-u", str(bootstrap)],
+                [registry.program("python3", registry.which("python3")), "-u", str(bootstrap)],
                 cwd=str(workdir),
                 env=env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -4085,7 +4085,7 @@ def _spawn_worker(language: str, workdir: Path) -> tuple[Worker | None, str | No
             if pre is not None:
                 extra["preexec_fn"] = pre
             proc = subprocess.Popen(
-                ["node", "-e", _WORKER_BOOTSTRAP_NODE],
+                [registry.program("node", registry.which("node")), "-e", _WORKER_BOOTSTRAP_NODE],
                 cwd=str(workdir),
                 env=env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
