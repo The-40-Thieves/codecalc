@@ -9,7 +9,7 @@ name: release
 #
 # This workflow builds a PLATFORM-TAGGED wheel per target (hatch_build.py at
 # the repo root force_includes the binary, sets pure_python=False and takes
-# the tag from CODECALC_WHEEL_TAG — see that file), a standalone archive (binary + shim + LICENSE) per target
+# the tag from CODECALC_WHEEL_TAG — see that file), a standalone archive (binary + shim + licences) per target
 # for anyone not using pip, a SHA256SUMS file, and attaches all of it to the
 # GitHub release. A `verify` job then installs each wheel into a clean venv —
 # the way a user actually gets it — and asserts `executor.backend() == "rust"`
@@ -381,7 +381,7 @@ jobs:
             exit 1
           fi
 
-      - name: build the standalone archive (binary + shim + LICENSE)
+      - name: build the standalone archive (binary + shim + licences)
         shell: bash
         run: |
           set -euo pipefail
@@ -391,7 +391,7 @@ jobs:
           cp "bin/codecalc-exec${{ matrix.exe_ext }}" "$stage"/
           if [ -f bin/blocknet.so ]; then cp bin/blocknet.so "$stage"/; fi
           if [ -f bin/blocknet.dylib ]; then cp bin/blocknet.dylib "$stage"/; fi
-          cp LICENSE "$stage"/
+          cp LICENSE THIRD_PARTY_NOTICES.md "$stage"/
           if [ "${{ runner.os }}" = "Windows" ]; then
             7z a -tzip "dist/${stage}.zip" "$stage" >/dev/null
           else
