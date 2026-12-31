@@ -847,7 +847,7 @@ for _bad in "&|<>^%!\"\n\r":
     try:
         _passed.append(executor.batch_command(["k.bat", f"a{_bad}b"], "cmd.exe"))
     except OSError:
-        pass
+        pass  # refused, as it should be
 check("batch: a character that cannot be passed as plain text is refused", not _passed, f"-> {_passed}")
 _line = executor.batch_command(
     ["k.bat", "C:\\a) else b & c\\.codecalc-run\\m.kt", "C:\\a) else b & c/out.jar"],
@@ -859,7 +859,7 @@ for _bad in ("\\\\host\\share\\w", "\\\\?\\C:\\w", "//host/share", "\\/host/s", 
     try:
         _passed.append(executor.batch_command(["k.bat"], "cmd.exe", _bad))
     except OSError:
-        pass
+        pass  # refused, as it should be
 check("batch: a network work folder is refused", not _passed, f"-> {_passed}")
 _passed = [executor.batch_command(["k.bat", _arg], "cmd.exe", _cwd).split(" ", 6)[-1]
            for _arg, _cwd in (("-IC:\\a b\\.codecalc-run/..", "C:\\a b\\.codecalc-run"),
