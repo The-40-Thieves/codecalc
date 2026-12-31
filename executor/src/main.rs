@@ -16,7 +16,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -456,9 +456,13 @@ fn canonical(name: &str) -> Option<&'static Lang> {
 /// this process's own PATH: with CODECALC_RUNTIME_PATH set the two differ, and
 /// the probe then offered tools a run could not find and hid the ones it could.
 fn on_path(cmd: &str) -> bool {
+    find_on_path(cmd).is_some()
+}
+
+fn find_on_path(cmd: &str) -> Option<PathBuf> {
     // absolute or contains a separator: just check it exists
     if cmd.contains('/') || cmd.contains('\\') {
-        return Path::new(cmd).is_file();
+        return Some(PathBuf::from(cmd)).filter(|p| p.is_file());
     }
     let path_var = search_path();
     // split_paths, NOT split(':'). Windows separates with ';' and its entries
@@ -469,11 +473,11 @@ fn on_path(cmd: &str) -> bool {
         for candidate in executable_names(cmd) {
             let p = dir.join(&candidate);
             if p.is_file() && is_executable(&p) {
-                return true;
+                return Some(p);
             }
         }
     }
-    false
+    None
 }
 
 /// Names to try for `cmd` on this platform. Unix uses the bare name; Windows
@@ -561,6 +565,9 @@ fn probe() -> serde_json::Value {
             // `java`) resolves too — see `secondary_cmd`'s doc comment.
             primary_available && secondary_cmd(lang).is_none_or(on_path)
         };
+        #[cfg(windows)]
+        let available = available
+            && !find_on_path(probe_cmd(lang)).is_some_and(|p| platform::cut_off_in_container(&p));
         out.insert(lang.name.to_string(), json!(available));
     }
     serde_json::Value::Object(out)
