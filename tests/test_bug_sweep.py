@@ -1010,6 +1010,7 @@ if os.name != "nt":
 # programs it runs still make their files with the umask it was started with.
 if os.name != "nt":
     from codecalc import providers as _providers
+    from codecalc import registry as _registry
     from codecalc import sessions as _sessions
 
     _new_file = ("import os\nopen('new', 'w').close()\n"
@@ -1043,7 +1044,7 @@ if os.name != "nt":
     _new_file_c = ("#include <fcntl.h>\n#include <stdio.h>\n#include <sys/stat.h>\n"
                    "int main(void) {\n    struct stat s;\n    open(\"new\", O_CREAT | O_WRONLY, 0777);\n"
                    "    stat(\"new\", &s);\n    printf(\"0o%o\\n\", s.st_mode & 0777);\n}\n")
-    if _shutil.which("gcc"):
+    if _registry.which("gcc"):  # where the executors look
         for _name, _binary in (("fallback", None), ("rust", _saved_rust)):
             if _name == "fallback" or _binary:
                 _cases.append((f"{_name}, compiled", _binary, lambda: _ex.execute("c", _new_file_c),
