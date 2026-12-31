@@ -19,14 +19,18 @@ a choice is used (`PREFERRED`), and what each artifact is made of (`ARTIFACTS`).
 
 THE GATE compares names and versions, both ways. A crate in a lockfile and not
 in the file fails, and so does the reverse, and so does a moved Rust or Zig
-pin. It also recomputes the hash in each text's heading, so an edited licence
-fails. It does NOT resolve the dependency graph, which needs cargo: a crate that
+pin. A part or a text that was REMOVED leaves nothing in the file to check, so
+the gate also holds the file to two lists kept outside it: `COPIED` below, and
+scripts/data/third_party_parts.json, which --write records and which names every
+part with the hash of its entry and of each of its texts. It does NOT resolve the dependency graph, which needs cargo: a crate that
 moves from "build only" to "compiled in" at the same version is seen by --write
 alone.
 
 --write needs cargo, the toolchain in executor/rust-toolchain.toml with its
 `rust-src` component, network access, and --zig: an unpacked Zig of the
 release's version (the `ziglang` package of the same version on PyPI is one).
+Two more files come from the toolchain's share/doc/rust. They belong to its
+`rustc` component, which every installation has; `rust-docs` is not needed.
 """
 
 from __future__ import annotations
@@ -34,8 +38,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -46,6 +52,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 NOTICES = "THIRD_PARTY_NOTICES.md"
+#: What --write last put in the file, for the gate to miss what is taken out.
+PARTS = "scripts/data/third_party_parts.json"
 
 #: Lockfile -> what is built from it.
 CRATES = {"executor": "codecalc-exec", "calculators": "codecalc-calculators"}
@@ -71,7 +79,7 @@ PREFERRED = ["MIT", "Apache-2.0"]
 NO_CHOICE = {"MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)"}
 
 #: Source copied into codecalc/, read at a pinned commit. (name, version, licence,
-#: where it is here, [(url path, sha256)])
+#: where it is here, repository and commit, {file: sha256})
 COPIED = [
     ("OpenAI Codex CLI", "commit e13c1d569d95", "Apache-2.0",
      "`codecalc/sandbox_macos.py`, the macOS sandbox profile: rules copied or adapted from three `.sbpl` files",
@@ -197,7 +205,24 @@ def rows(body: str) -> list[list[str]]:
     return table[2:]  # the header and the rule under it
 
 
-def check(repo: Path, document: str) -> list[str]:
+def parts(document: str) -> dict[str, dict]:
+    """Every part in the tables: a hash of its row and entry, and of each text it links to."""
+    texts = {number: digest(body) for number, body in re.findall(
+        r"^### Text (\d+)\n\nSHA-256 .*?\n\n`{4}text\n(.*?)\n`{4}$", document, re.S | re.M)}
+    entries = dict(re.findall(r"^### (.+?)\n(.*?)(?=^### |\Z)", section(document, "Each part") + "\n", re.S | re.M))
+    found = {}
+    for row in rows(section(document, "Compiled in")) + rows(section(document, "Copied into the Python source")):
+        entry = entries.get(name := f"{row[0]} {row[1]}", "")
+        links = re.findall(r"`([^`]+)` is \[text (\d+)\]\(#text-(\d+)\)", entry)
+        found[name] = {
+            "entry": digest(" | ".join(row) + "\n" + entry.strip()),
+            "texts": {file: texts.get(n, "no such text") if n == to else "a link to another text"
+                      for file, n, to in links},
+        }
+    return found
+
+
+def check(repo: Path, document: str, recorded: dict[str, dict]) -> list[str]:
     """Everything in which the notices file and the repository disagree."""
     problems = []
     compiled = rows(section(document, "Compiled in"))
@@ -215,20 +240,30 @@ def check(repo: Path, document: str) -> list[str]:
         if versions.get(what) != want:
             problems.append(f"{what} is {versions.get(what)} in {NOTICES}; the release builds with {want}")
 
-    texts = {}
-    for number, recorded, body in re.findall(
+    for number, heading, body in re.findall(
             r"^### Text (\d+)\n\nSHA-256 `([0-9a-f]{64})`.*?\n\n`{4}text\n(.*?)\n`{4}$",
             document, re.S | re.M):
-        texts[number] = body
-        if digest(body) != recorded:
+        if digest(body) != heading:
             problems.append(f"licence text {number} is not the text that was generated")
-    sections = {}
-    for heading, body in re.findall(r"^### (?!Text \d)(.+?)\n(.*?)(?=^##)", document, re.S | re.M):
-        sections[heading] = re.findall(r"\[text (\d+)\]", body)
-    for row in compiled + rows(section(document, "Copied into the Python source")):
-        used = sections.get(f"{row[0]} {row[1]}")
-        if not used or not all(n in texts for n in used):
-            problems.append(f"{row[0]} {row[1]} has no licence text in {NOTICES}")
+
+    held = parts(document)
+    for name in sorted(recorded.keys() | held.keys()):
+        if name not in held:
+            problems.append(f"{name} is in {PARTS} and not in {NOTICES}")
+        elif name not in recorded:
+            problems.append(f"{name} is in {NOTICES} and not in {PARTS}")
+        elif not held[name]["texts"]:
+            problems.append(f"{name} has no licence text in {NOTICES}")
+        elif held[name] != recorded[name]:
+            problems.append(f"{name}: its entry or its licence texts are not the ones that were generated")
+    # COPIED holds the hash of the upstream file, which ends in the line break
+    # that the fence takes the place of.
+    upstream = {digest(body): digest(body + "\n") for body in re.findall(r"^`{4}text\n(.*?)\n`{4}$", document, re.S | re.M)}
+    for name, version, _, _, _, files in COPIED:
+        texts = held.get(f"{name} {version}", {"texts": {}})["texts"]
+        for file, sha in files.items():
+            if upstream.get(texts.get(file)) != sha:
+                problems.append(f"{name} {version}: its {file} is not in {NOTICES}")
     return problems
 
 
@@ -330,12 +365,21 @@ def crate_components(where_of: dict, checksums: dict) -> list[Component]:
     return made
 
 
+def rust_sources(library: Path, docs: Path, channel: str) -> None:
+    """Stop before any work if a file that is read from the toolchain is not there."""
+    if not library.is_dir():
+        die(f"no {library}: rustup component add rust-src --toolchain {channel}")
+    for file in ("COPYRIGHT-library.html", "licenses/Unicode-3.0.txt"):
+        if not (docs / file).is_file():
+            die(f"no {docs / file}: it belongs to the rustc component, so reinstall toolchain {channel}")
+
+
 def rust_components(channel: str) -> list[Component]:
     root = Path(subprocess.run(["rustc", f"+{channel}", "--print", "sysroot"],
                                check=True, capture_output=True, text=True).stdout.strip())
     library = root / "lib/rustlib/src/rust/library"
-    if not library.is_dir():
-        die(f"no {library}: rustup component add rust-src --toolchain {channel}")
+    docs = root / "share/doc/rust"
+    rust_sources(library, docs, channel)
     in_std: dict[tuple[str, str], list[str]] = {}
     for targets in TARGETS.values():
         for platform, triples in targets.items():
@@ -344,11 +388,11 @@ def rust_components(channel: str) -> list[Component]:
                     if platform not in in_std.setdefault(key, []):
                         in_std[key].append(platform)
 
-    page = (root / "share/doc/rust/COPYRIGHT-library.html").read_text(encoding="utf-8")
+    page = (docs / "COPYRIGHT-library.html").read_text(encoding="utf-8")
     texts = [(f"library/{f}", (library / f).read_text(encoding="utf-8"))
              for f in ("stdarch/LICENSE-MIT", "portable-simd/LICENSE-MIT", "backtrace/LICENSE-MIT")]
     texts.append(("licenses/Unicode-3.0.txt",
-                  (root / "share/doc/rust/licenses/Unicode-3.0.txt").read_text(encoding="utf-8")))
+                  (docs / "licenses/Unicode-3.0.txt").read_text(encoding="utf-8")))
     made = [Component(
         "Rust standard library", channel, "MIT OR Apache-2.0; Unicode-3.0 for its character tables",
         "MIT; Unicode-3.0", ", ".join(PLATFORMS), "Rust toolchain",
@@ -373,7 +417,10 @@ def rust_components(channel: str) -> list[Component]:
 
 
 def zig_components(zig: Path, version: str) -> list[Component]:
-    found = subprocess.run([str(zig / "zig"), "version"], check=True, capture_output=True, text=True).stdout.strip()
+    # Absolute first: `./zig` as a Path is `zig`, which is looked up on PATH.
+    zig = zig.resolve()
+    program = shutil.which("zig", path=str(zig)) or die(f"no zig in {zig}")
+    found = subprocess.run([program, "version"], check=True, capture_output=True, text=True).stdout.strip()
     if found != version:
         die(f"{zig} is Zig {found}; release.yml links with {version}")
     made = []
@@ -485,7 +532,10 @@ def main() -> int:
         if not args.zig:
             parser.error("--write needs --zig")
         path.write_text(generate(args.zig), encoding="utf-8", newline="\n")
-    problems = check(REPO, path.read_text(encoding="utf-8"))
+        written = json.dumps(parts(path.read_text(encoding="utf-8")), indent=2, ensure_ascii=False)
+        (REPO / PARTS).write_text(written + "\n", encoding="utf-8", newline="\n")
+    recorded = json.loads((REPO / PARTS).read_text(encoding="utf-8"))
+    problems = check(REPO, path.read_text(encoding="utf-8"), recorded)
     for problem in problems:
         print(f"::error::{problem}")
     if problems:
