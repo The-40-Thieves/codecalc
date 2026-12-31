@@ -1425,7 +1425,7 @@ if os.name != "nt":  # there the job object ends it, and a number can be in use 
             # Where nothing collects orphans, it stays listed as a zombie.
             _stat = pathlib.Path(f"/proc/{_pid}/stat")
             _gone = _stat.exists() and _stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
-        except ProcessLookupError:
+        except (ProcessLookupError, FileNotFoundError):  # collected between the two looks
             _gone = True
         time.sleep(0.02)
     check("a helper that a version check leaves running ends with the check",

@@ -519,6 +519,7 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
     deadline = deep_start + budget_s if deep else None
     budget_skipped = 0
     listed = None  # what the binary says is available, once it was asked
+    cut_short = False  # whether the budget ran out before it answered
     runtimes = []
     for name in langs:
         cmd = primary_command(registry.LANGUAGES[name], name)
@@ -581,6 +582,7 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
             listed = executor.probe(timeout=15 if deadline is None else
                                     min(15, max(0.001, deadline - time.monotonic())),
                                     fallback=False)
+            cut_short = not listed and _budget_spent(deadline)
         if contained_batch and not (listed or {}).get(name, True):
             # Known for Kotlin alone. Any other "no" is a runtime that the binary did
             # not find, such as one installed since it was asked.
@@ -601,7 +603,7 @@ def report(deep: bool = False, deep_budget_s: float | None = None) -> dict:
             row["detail"] = (_BATCH_IN_APPCONTAINER if name in (listed or {})
                              else _CONTAINER_NOT_CHECKED)
         if (probe_error and _BUDGET_TAG in probe_error) or (
-                contained_batch and not listed and _budget_spent(deadline) and not probe_error
+                contained_batch and (listed is None or cut_short) and not probe_error
                 and name not in _HELLO):  # those are counted below
             budget_skipped += 1
         if second_detail:
