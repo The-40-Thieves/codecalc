@@ -269,9 +269,10 @@ def load_tool_schemas(tools_group: str) -> dict[str, dict]:
 
     env = dict(os.environ)
     env["CODECALC_TOOLS"] = tools_group
+    env["PYTHONIOENCODING"] = "utf-8"  # read back as such below
     proc = subprocess.run(
         [sys.executable, "-c", _SCHEMA_PROBE],
-        cwd=REPO, env=env, capture_output=True, text=True, timeout=180,
+        cwd=REPO, env=env, capture_output=True, encoding="utf-8", timeout=180,
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -692,6 +693,9 @@ def _print_summary(report: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Not the console's code page, which has no room for every prompt.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__,
                                       formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--models", default=",".join(DEFAULT_MODELS),
