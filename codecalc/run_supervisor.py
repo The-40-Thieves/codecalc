@@ -17,7 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from . import contract, errors, executor
+from . import capabilities, contract, errors, executor
 from .providers import (
     ComputationSpec,
     ExecutionProvider,
@@ -747,7 +747,8 @@ class RunSupervisor:
                     self._write(run)
                 except OSError as exc:
                     raise RunStateUnavailable(self.state_dir, exc) from exc
-                run.future = self._pool.submit(operation, *arguments)
+                run.future = self._pool.submit(
+                    capabilities.run_decided, capability_decision, operation, *arguments)
             except Exception as failure:
                 # cross-vendor review: `self._pool.submit()` CAN raise —
                 # ThreadPoolExecutor spawns worker threads lazily, and "cannot

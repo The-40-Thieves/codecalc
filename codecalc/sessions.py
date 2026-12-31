@@ -2595,7 +2595,7 @@ def _worker_refused(language: str) -> tuple[capabilities.CapabilityPolicy, str] 
     that is the one to use. Where nothing can, the worker is no different from any
     other run: it goes on and `unenforced` names `no_net`, unless `strict`.
     """
-    policy = capabilities.policy_from_env()
+    policy = capabilities.policy_in_force()
     if policy is None or not capabilities.network_withheld(policy):
         return None
     if executor.network_can_be_blocked():

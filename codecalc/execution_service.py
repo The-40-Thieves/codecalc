@@ -323,7 +323,7 @@ class ExecutionService:
                         # One the strict service reported is settled now.
                         result.pop("cleanup_error", None)
                 else:
-                    result = dict(provider.execute(run_spec))
+                    result = dict(capabilities.run_decided(decision, provider.execute, run_spec))
             except UnsupportedCapability as exc:
                 return contract.stamp(errors.error_result(
                     errors.VALIDATION,
@@ -405,7 +405,8 @@ class ExecutionService:
                 result = attach_dependency_metadata(
                     dict(failure), dep_entries, dep_specs, dep_implicit=dep_implicit)
                 return contract.stamp(result)
-        result = dict(session_service.execute(session_id, run_spec))
+        result = dict(capabilities.run_decided(
+            decision, session_service.execute, session_id, run_spec))
         if result.get("provider_error") == capabilities.CAPABILITY_UNENFORCEABLE:
             # A receipt says that something ran, and the worker was not asked to.
             # The worker saw the narrowed spec; the request is the one before that.
@@ -491,7 +492,8 @@ class ExecutionService:
 
         try:
             try:
-                result = dict(await provider.execute_stream(run_spec, on_progress=on_progress))
+                with capabilities.decided(decision):
+                    result = dict(await provider.execute_stream(run_spec, on_progress=on_progress))
             except UnsupportedCapability as exc:
                 return contract.stamp(errors.error_result(
                     errors.VALIDATION,
@@ -724,7 +726,12 @@ class SessionService:
         if dep_specs:
             policy = capabilities.policy_from_env()
             if dependencies_module.network_refused(no_net=False, policy=policy):
-                return dependencies_module.refusal_result(False, policy)
+                refused = dependencies_module.refusal_result(False, policy)
+                self.audit.emit(
+                    audit_module.CAPABILITY_REJECTED, session_id=session_id, decision="rejected",
+                    reason=refused["error"], provider_error=refused["provider_error"],
+                    requested=refused["requested_capabilities"], policy=policy.source or None)
+                return refused
             dep_entries, failure = dependencies_module.install_dependencies(
                 language, dep_specs, session_id=session_id, workdir=None,
                 audit=self.audit)

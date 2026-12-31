@@ -1917,29 +1917,60 @@ def network_can_be_blocked() -> bool:
     return _rust is not None and no_net_kernel_enforcement_available()
 
 
-#: What the policy did to the local runs of one tool call: "open" (a program ran
-#: and could reach the network) or "refused". `tool_policy.gate` sets it and reads
-#: it afterwards, because only here is it known that there was a program to run.
-network_of_call: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+class RunRefused(Exception):
+    """The policy refused a run of a tool call that `tool_policy.gate` watches. An
+    exception, so that the tool stops there and reports nothing as run."""
+
+
+@dataclasses.dataclass(slots=True)
+class NetworkOfCall:
+    """What the policy did to the local runs of one tool call, for its gate: only
+    here is it known that there was a program to run."""
+
+    open: bool = False  # one ran and could reach the network
+    refused: dict | None = None
+
+
+network_of_call: contextvars.ContextVar[NetworkOfCall | None] = contextvars.ContextVar(
     "network_of_call", default=None)
 
 
-def _under_policy(no_net: bool) -> tuple[bool, bool, dict | None]:
+def _under_policy(no_net: bool, code: str = "", stdin: str = "") -> tuple[bool, bool, dict | None]:
     """What the capability policy makes of one local run: its `no_net`, whether the
-    result has to say that the network was open, and the refusal of the run or None."""
+    result has to say that the network was open, and the refusal of the run or None.
+
+    Not asked for a run that a service has decided, nor for text that no program can
+    be given: that is refused for itself, and starts nothing."""
+    if capabilities.is_decided():
+        return no_net, False, None
     policy = capabilities.policy_from_env()
-    if policy is None or not capabilities.network_withheld(policy):
+    if (policy is None or not capabilities.network_withheld(policy)
+            or refuse_unencodable(code, stdin) is not None):
         return no_net, False, None
     if network_can_be_blocked():
         return True, False, None
+    if not policy.strict:
+        return no_net, True, None
+    refused = contract.stamp(capabilities.unenforceable_result(
+        policy, "strict policy: the network is withheld, and this host cannot keep a run from it",
+        no_net=no_net))
     seen = network_of_call.get()
     if seen is not None:
-        seen.add("refused" if policy.strict else "open")
-    if policy.strict:
-        return no_net, False, contract.stamp(capabilities.unenforceable_result(
-            policy, "strict policy: the network is withheld, and this host cannot keep a run from it",
-            no_net=no_net))
-    return no_net, True, None
+        seen.refused = refused
+        raise RunRefused(refused["error"])
+    return no_net, False, refused
+
+
+def refused_by_policy(no_net: bool) -> dict | None:
+    """The refusal that `execute` would give, for a caller with something to prepare first."""
+    return _under_policy(no_net)[2]
+
+
+def _say_open(result: dict) -> dict:
+    seen = network_of_call.get()
+    if seen is not None:
+        seen.open = True
+    return capabilities.disclose_open_network(result)
 
 
 def _name_the_failure(result: dict) -> None:
@@ -2198,9 +2229,10 @@ def execute(language: str, code: str, stdin: str = "", timeout: int = 10,
     The capability policy is asked here as well as in the tools, so that no local
     run is started past it: where it withholds the network, the program runs with
     `no_net`. On a host that cannot enforce that, the result says so, or with
-    `strict` nothing runs.
+    `strict` nothing runs. A service that has decided says so with
+    `capabilities.decided`, and is not asked again.
     """
-    no_net, is_open, refused = _under_policy(no_net)
+    no_net, is_open, refused = _under_policy(no_net, code, stdin)
     if refused is not None:
         return refused
     result = contract.stamp(_execute_uncontracted(
@@ -2208,7 +2240,7 @@ def execute(language: str, code: str, stdin: str = "", timeout: int = 10,
         max_memory_mb=max_memory_mb, max_output_kb=max_output_kb,
         max_cpu=max_cpu, no_net=no_net))
     # Also without a verdict: the program of a run that broke off may have started.
-    return capabilities.disclose_open_network(result) if is_open else result
+    return _say_open(result) if is_open else result
 
 
 def execute_own(language: str, code: str, timeout: int) -> dict:
@@ -2329,15 +2361,14 @@ class _StreamedOutput:
 async def execute_stream(spec, on_progress=None) -> dict:
     """Execute a canonical request and report protocol-neutral progress.
 
-    Asks the capability policy as `execute` does. The tools come through the
-    broker first, which has then answered the same."""
-    no_net, is_open, refused = _under_policy(spec.no_net)
+    Asks the capability policy as `execute` does, unless a service has decided."""
+    no_net, is_open, refused = _under_policy(spec.no_net, spec.code, spec.stdin)
     if refused is not None:
         return refused
     if no_net != spec.no_net:
         spec = dataclasses.replace(spec, no_net=no_net)
     result = await _execute_stream(spec, on_progress)
-    return capabilities.disclose_open_network(result) if is_open else result
+    return _say_open(result) if is_open else result
 
 
 async def _execute_stream(spec, on_progress) -> dict:

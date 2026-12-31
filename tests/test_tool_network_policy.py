@@ -39,7 +39,8 @@ os.environ["CODECALC_AUDIT_LOG"] = str(pathlib.Path(_STATE, "audit.log"))
 os.environ["CODECALC_SESSION_ROOT"] = str(pathlib.Path(_STATE, "sessions"))
 os.environ.pop("CODECALC_CAPABILITY_POLICY", None)
 
-from codecalc import capabilities, executor, packages, providers, runtimes, server, sessions, setup
+from codecalc import capabilities, executor, packages, providers, run_supervisor, runtimes, server, sessions, setup
+from codecalc.execution_service import ExecutionService, SessionService
 from codecalc.tool_policy import NETWORK_USE, NetworkUse
 
 FAILS: list[str] = []
@@ -326,7 +327,9 @@ try:
                 server.session_write_file(sid, "main.py", CONNECT),
                 server.session_run(sid, "main.py", dependencies=["six"]))[1])
         check(f"session_run with dependencies, host can block: {can}: the refusal of the install",
-              result.get("provider_error") == capabilities.CAPABILITY_NOT_REQUESTED and not started,
+              result.get("provider_error") == capabilities.CAPABILITY_NOT_REQUESTED and not started
+              and (_events()[-1]["decision"], _events()[-1]["provider_error"])
+              == ("rejected", capabilities.CAPABILITY_NOT_REQUESTED),
               f"-> {started} {str(result)[:160]}")
     # The native stream asks too, also without the service in front of it.
     if executor.backend() == "rust":
@@ -435,13 +438,103 @@ for language in ("python3", "node"):
         finally:
             executor.network_can_be_blocked, executor.no_net_kernel_enforcement_available = real_can, real_probe
 
+    # `sessions.execute` itself: without a native executor the broker refuses first.
     with mock.patch.object(executor, "network_can_be_blocked", lambda: True), policy("deny-network"):
         begun = server.session_start(language)
         clock = sessions._LAST_ACTIVITY
         clock[begun["session_id"]] = before = clock[begun["session_id"]] - 60
-        server.execute_code(language, code, session_id=begun["session_id"])
-        check(f"a refused call to a {language} session is activity all the same", clock[begun["session_id"]] > before)
+        result = sessions.execute(begun["session_id"], code)
+        check(f"a refused call to a {language} session is activity all the same",
+              _refused({"contract_version": "", **result}) and clock[begun["session_id"]] > before)
         server.session_stop(begun["session_id"])
+
+# ── 3b. a run that a service has decided is not asked again ─────────────────
+def _service_runs(service: ExecutionService) -> dict:
+    spec = providers.ComputationSpec("python3", CONNECT)
+    held = SessionService()
+
+    def in_session(language: str) -> dict:
+        return _in_session(language, lambda sid: service.execute_session(held, sid, spec))
+
+    def without_native() -> dict:
+        with mock.patch.object(executor, "_rust", None):
+            return asyncio.run(service.execute_stream(spec))
+
+    return {"execute": lambda: service.execute(spec),
+            "execute_stream": lambda: asyncio.run(service.execute_stream(spec)),
+            "execute_stream on the fallback": without_native,
+            "a file session": lambda: in_session("bash"), "a worker session": lambda: in_session("python3")}
+
+
+spec = providers.ComputationSpec("python3", CONNECT)
+registry = server._provider_registry
+DENY, STRICT = (capabilities.policy_from_env({capabilities.POLICY_ENV: v})
+                for v in ("deny-network", "deny-network,strict"))
+for can in (True, False):
+    if can and not can_block:
+        print("SKIP a decided run on a host that can block the network (not possible on this host)")
+        continue
+    with mock.patch.object(executor, "no_net_kernel_enforcement_available", lambda answer=can: answer):
+        for ambient in ("deny-network", "deny-network,strict"):
+            for what, service in {"policy_from_env=False": ExecutionService(registry, policy_from_env=False),
+                                  "a policy that grants": ExecutionService(
+                                      registry, policy=capabilities.CapabilityPolicy())}.items():
+                for name, call in _service_runs(service).items():
+                    with policy(ambient):
+                        result, count = _call(call)
+                    check(f"{name}, {what}, host can block: {can}: an ambient {ambient} changes nothing",
+                          count == 1 and result.get("ok") is True and "policy" not in " ".join(
+                              result.get("unenforced") or []), f"-> {count} {str(result)[:300]}")
+            supervisor = run_supervisor.RunSupervisor(registry, state_dir=pathlib.Path(_STATE, f"s{can}{ambient}"))
+            for decision in (capabilities.decide(spec, registry.select("local").describe(), None), None):
+                with policy(ambient):
+                    result, count = _call(lambda s=supervisor, d=decision: s.wait(s.start(
+                        spec, provider_id="local", capability_decision=d).run_id, timeout=30))
+                asked = decision is None
+                check(f"a background run, decided: {not asked}, host can block: {can}, ambient {ambient}",
+                      count == (1 if not asked or (not can and "strict" not in ambient) else 0)
+                      and _refused(result) is (asked and not can and "strict" in ambient)
+                      and (asked or not _says_open(result)), f"-> {count} {str(result)[:200]}")
+        # The other way round: the service's own policy holds with nothing in the environment.
+        for own, strict in ((DENY, False), (STRICT, True)):
+            for name, call in _service_runs(ExecutionService(registry, policy=own)).items():
+                result, count = _call(call)
+                if can and "fallback" in name:
+                    continue  # no host is both
+                refused = strict if not can else name == "a worker session"
+                check(f"{name}, its own {own.source}, host can block: {can}: holds",
+                      _refused(result) is refused and count == (0 if refused or can else 1)
+                      and (refused or can or _says_open(result)), f"-> {count} {str(result)[:300]}")
+
+with mock.patch.object(executor, "no_net_kernel_enforcement_available", lambda: False), policy("deny-network,strict"):
+    check("a provider that is called without a decision is asked",
+          _refused(providers.LocalExecutionProvider().execute(spec)))
+    got: list[dict] = []
+    with capabilities.decided(capabilities.decide(spec, {}, None)):
+        thread = threading.Thread(target=lambda: got.append(executor.execute("python3", "print(1)")))
+        thread.start()
+        thread.join()
+    check("  ...and so is another thread that does not say so", _refused(got[0]), f"-> {str(got)[:200]}")
+    # What a refused call does and reports before the refusal: nothing.
+    said: list[str] = []
+    with (mock.patch.object(server, "_sync_progress", lambda ctx: lambda done, total, message: said.append(message)),
+          mock.patch.object(tempfile, "mkdtemp", side_effect=OSError("no space"))):
+        for name in ("compare_execution", "benchmark", "verify_translation", "compare_edge_cases",
+                     "verify_optimization", "extract_function", "trace_execution"):
+            said.clear()
+            tries: list[int] = []
+            real_ask = executor._under_policy
+            with mock.patch.object(executor, "_under_policy", lambda *a, t=tries, r=real_ask: t.append(1) or r(*a)):
+                result = CALLS[name]()
+            check(f"{name}: a refused call stops at its first program and reports none as run",
+                  _refused({"contract_version": "", **result}) and not said and len(tries) == 1,
+                  f"-> {said} {len(tries)} {str(result)[:160]}")
+with mock.patch.object(executor, "no_net_kernel_enforcement_available", lambda: False), policy("deny-network"):
+    result = server.compare_execution({"python3": "print('\ud800')"})
+    check("text that no program can be given starts nothing, so nothing is said of the network",
+          "unenforced" not in result and "unenforced" not in executor.execute("python3", "'\ud800'")
+          and "unenforced" not in asyncio.run(executor.execute_stream(
+              providers.ComputationSpec("python3", "'\ud800'"))), f"-> {str(result)[:200]}")
 
 # ── 4. the tools that fetch ────────────────────────────────────────────────
 fetched: list[str] = []

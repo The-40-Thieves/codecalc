@@ -4,7 +4,8 @@
 is not in `NETWORK_USE` cannot be registered, so a new one has to be classified
 before the server starts. The other half is in `executor.execute`: under a policy
 that withholds the network it blocks it for every program it starts, whoever
-calls. On a host that cannot block it the result says so in `unenforced`, and with
+calls, unless a service has decided about the run (`capabilities.decided`). On a
+host that cannot block it the result says so in `unenforced`, and with
 `strict` the call is refused. What cannot block it on a host that can (a session's
 worker, a provider without network control) is refused either way.
 
@@ -113,28 +114,29 @@ def _ask(name: str, use: NetworkUse, audit: audit_module.AuditLog,
     return answer(), None
 
 
-def _settled(result: Any, seen: set[str], if_refused: Callable[[], dict | None] | None) -> Any:
+def _settled(result: Any, seen: executor.NetworkOfCall, if_refused: Callable[[], dict | None] | None) -> Any:
     """`result`, after what `executor.execute` did with the programs of the call. A
     list with artifacts holds the result of its one run as JSON, and
     `executor.execute` has said in there that the network was open."""
-    if "refused" in seen and if_refused is not None:
-        return if_refused()
-    if "open" in seen and isinstance(result, dict):
+    if seen.refused is not None:
+        return if_refused() if if_refused is not None else seen.refused
+    if seen.open and isinstance(result, dict):
         return capabilities.disclose_open_network(result)
     return result
 
 
 @contextlib.contextmanager
-def _watched(use: NetworkUse) -> Iterator[set[str]]:
-    """What `executor.execute` does with the programs of one call. Not for a brokered
-    tool, whose own path answers."""
-    seen: set[str] = set()
+def _watched(use: NetworkUse) -> Iterator[executor.NetworkOfCall]:
+    """What `executor.execute` does with the programs of one call. The first one that
+    it refuses ends the call. Not for a brokered tool, whose own path answers."""
+    seen = executor.NetworkOfCall()
     if use is not NetworkUse.RUNS:
         yield seen
         return
     token = executor.network_of_call.set(seen)
     try:
-        yield seen
+        with contextlib.suppress(executor.RunRefused):
+            yield seen
     finally:
         executor.network_of_call.reset(token)
 
@@ -160,6 +162,7 @@ def gate(name: str, fn: Callable[..., Any], audit: Callable[[], audit_module.Aud
             refused, if_refused = ask(args, kwargs)
             if refused is not None:
                 return refused
+            result = None
             with _watched(use) as seen:
                 result = await fn(*args, **kwargs)
             return _settled(result, seen, if_refused)
@@ -169,6 +172,7 @@ def gate(name: str, fn: Callable[..., Any], audit: Callable[[], audit_module.Aud
             refused, if_refused = ask(args, kwargs)
             if refused is not None:
                 return refused
+            result = None
             with _watched(use) as seen:
                 result = fn(*args, **kwargs)
             return _settled(result, seen, if_refused)

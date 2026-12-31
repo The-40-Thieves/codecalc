@@ -36,9 +36,11 @@ when a policy is set, matching how every other `CODECALC_*` knob defaults off.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 
 from . import errors
@@ -107,6 +109,8 @@ class BrokerDecision:
     rejected: bool = False
     reason: str | None = None
     provider_error: str | None = None
+    #: The policy that decided, for `policy_in_force`. Not in the receipt.
+    policy: CapabilityPolicy | None = None
 
     def to_receipt(self) -> dict:
         """The `capabilities` block attached to the execution receipt.
@@ -210,6 +214,7 @@ def broker(requested: frozenset[str], *, policy: CapabilityPolicy,
         effective=approved | unenforceable,
         brokered=True,
         policy_source=policy.source,
+        policy=policy,
     )
 
 
@@ -227,6 +232,7 @@ def _reject(requested: frozenset[str], provider_supported: frozenset[str],
         rejected=True,
         reason=reason,
         provider_error=provider_error,
+        policy=policy,
     )
 
 
@@ -288,6 +294,41 @@ def enforced_spec(spec, decision: BrokerDecision):
             and not getattr(spec, "no_net", False)):
         return dataclasses.replace(spec, no_net=True)
     return spec
+
+
+#: The decision about the run that this thread or task is making, see `decided`.
+_DECISION: contextvars.ContextVar[BrokerDecision | None] = contextvars.ContextVar(
+    "capability_decision", default=None)
+
+
+@contextlib.contextmanager
+def decided(decision: BrokerDecision | None) -> Iterator[None]:
+    """A service has decided about the run made in here, by its own policy, so
+    `executor` does not ask the environment's. Whoever does not say so is asked;
+    another thread has to say it again."""
+    token = _DECISION.set(decision)
+    try:
+        yield
+    finally:
+        _DECISION.reset(token)
+
+
+def run_decided(decision: BrokerDecision | None, operation: Callable, *args):
+    """`operation(*args)`, which starts the run that `decision` is about."""
+    with decided(decision):
+        return operation(*args)
+
+
+def is_decided() -> bool:
+    """Whether this run was decided and allowed."""
+    decision = _DECISION.get()
+    return decision is not None and not decision.rejected
+
+
+def policy_in_force() -> CapabilityPolicy | None:
+    """The policy that decided about this run, else the environment's."""
+    decision = _DECISION.get()
+    return policy_from_env() if decision is None else decision.policy
 
 
 def network_withheld(policy: CapabilityPolicy | None) -> bool:
