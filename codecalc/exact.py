@@ -435,7 +435,7 @@ def _eval_exact(expr: str) -> dict:
         # a resource ceiling reported as a codecalc defect (GH #326,
         # THE-1091). `classify()` special-cases that message to
         # RESOURCE_EXHAUSTED before it reaches the type-only branches.
-        return errors.error_result(errors.classify(exc), str(exc))
+        return errors.error_result(errors.classify(exc), errors.describe(exc))
     approx_consts = sorted(set(_APPROX_CONSTS_USED))
     float_funcs = sorted(set(_FLOAT_FUNCS_USED))
 
@@ -530,9 +530,15 @@ def compare_threshold(a: str, op: str, b: str) -> dict:
         return {"ok": False, "error": "operands must be numeric"}
     holds = _CMP_SYMS[op](fa, fb)
     diff = fa - fb
-    return {"ok": True, "a": str(fa), "b": str(fb), "op": op,
-            "holds": bool(holds), "difference": str(diff),
-            "shortfall": None if holds else str(-diff)}
+    out = {"ok": True, "a": str(fa), "b": str(fb), "op": op,
+           "holds": bool(holds), "difference": str(diff),
+           "shortfall": None if holds else str(-diff)}
+    # A verdict on an approximated side is approximate too (THE-2231).
+    names = {*ra.get("approximated", ()), *rb.get("approximated", ())}
+    if names:
+        out["exact"] = False
+        out.update(_disclosure(sorted(names & _CONSTS.keys()), sorted(names - _CONSTS.keys())))
+    return out
 
 
 #: GH #213(c): a `round()`ed float presented alongside an exact value
@@ -1030,7 +1036,7 @@ def radix_convert(value: str, from_base: int = 10, to_base: int = 10) -> dict:
         # bare dict is still the pattern GH #326/THE-1091's cross-vendor
         # review flagged as worth closing everywhere in this file, not only
         # where it happens to matter today.
-        return errors.error_result(errors.classify(exc), str(exc))
+        return errors.error_result(errors.classify(exc), errors.describe(exc))
     if den == 0:
         return {"ok": True, "value": "0", "non_terminating": False}
 
@@ -1397,7 +1403,7 @@ def _solve_expression(expr: str, var: str = "x") -> dict:
         # errors.classify(), not a bare str(exc) -- see _eval_exact's catch
         # above for why a catch-all that skips it is how a CPython
         # digit-limit ValueError reports as `internal` (GH #326, THE-1091).
-        return errors.error_result(errors.classify(exc), str(exc))
+        return errors.error_result(errors.classify(exc), errors.describe(exc))
     return {"ok": True, "equation": str(eq), "variable": var,
             "solutions": [str(s) for s in solutions],
             **join_notes(notes, note)}
@@ -1471,7 +1477,7 @@ def _limit_expression(expr: str, var: str = "x", point: str = "oo") -> dict:
         # errors.classify(), not a bare str(exc) -- see _eval_exact's catch
         # above for why a catch-all that skips it is how a CPython
         # digit-limit ValueError reports as `internal` (GH #326, THE-1091).
-        return errors.error_result(errors.classify(exc), str(exc))
+        return errors.error_result(errors.classify(exc), errors.describe(exc))
     return {"ok": True, "expression": str(e), "variable": var,
             "point": str(pt), "limit": str(result),
             **join_notes(notes, note)}
@@ -1502,7 +1508,7 @@ def _simplify_expression(expr: str) -> dict:
         # errors.classify(), not a bare str(exc) -- see _eval_exact's catch
         # above for why a catch-all that skips it is how a CPython
         # digit-limit ValueError reports as `internal` (GH #326, THE-1091).
-        return errors.error_result(errors.classify(exc), str(exc))
+        return errors.error_result(errors.classify(exc), errors.describe(exc))
 
 
 # ── the bound (#84) ────────────────────────────────────────────────────────

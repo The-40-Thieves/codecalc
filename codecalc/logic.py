@@ -141,7 +141,7 @@ def _evaluate_expression(expression: str, **variables) -> dict:
         result.update(join_notes(notes, note))
     except _RESOURCE_ERRORS as exc:
         return {"ok": False,
-                "error": f"expression exceeded a resource limit while evaluating: {exc}"}
+                "error": f"expression exceeded a resource limit while evaluating: {errors.describe(exc)}"}
     try:
         result["expanded"] = str(sp.expand(expr))
     except Exception:
@@ -571,7 +571,7 @@ def _solve_linear(system: str, variables: str | list[str]) -> dict:
                          f"the solution covers the remaining variable(s) only")
         return {**out, **join_notes(notes, names)}
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": errors.describe(exc)}
 
 
 def solve_linear(system: str, variables: str | list[str]) -> dict:

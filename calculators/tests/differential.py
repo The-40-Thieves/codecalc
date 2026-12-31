@@ -513,7 +513,8 @@ def threshold_digits(args, py, rs):
     a, b = Fraction(rs["a"]), Fraction(rs["b"])
     holds = bool(exact._CMP_SYMS[py["op"]](a, b))
     expected = {"ok": True, "a": rs["a"], "b": rs["b"], "op": py["op"], "holds": holds,
-                "difference": str(a - b), "shortfall": None if holds else str(b - a)}  # fmt: skip
+                "difference": str(a - b), "shortfall": None if holds else str(b - a),
+                **{k: py[k] for k in ("exact", "approximated", "note")}}  # fmt: skip
     return worst if same(rs, expected) else None
 
 

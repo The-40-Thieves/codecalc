@@ -44,6 +44,16 @@ fn a_threshold_reports_the_shortfall() {
     let out = compare_threshold("1/25", ">", "0.05");
     assert_eq!(out.get("holds"), Some(&false.into()));
     assert_eq!(text(&out, "shortfall"), "1/100");
+    assert_eq!(out.get("exact"), None);
+}
+
+#[test]
+fn a_threshold_on_an_approximated_side_is_not_exact() {
+    let out = compare_threshold("pi", ">", "sin(3)");
+    assert_eq!(out.get("exact"), Some(&false.into()));
+    let names = Value::List(vec!["sin".into(), "pi".into()]);
+    assert_eq!(out.get("approximated"), Some(&names));
+    assert!(text(&out, "note").ends_with("so this result is NOT exact"));
 }
 
 #[test]

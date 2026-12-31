@@ -570,7 +570,8 @@ jobs:
             tests/test_setup.py \
             tests/test_solver_concurrency.py \
             tests/test_solver_process.py \
-            tests/test_trace_execution.py
+            tests/test_trace_execution.py \
+            tests/test_whole_floor.py
           do
             echo "=== $suite ==="
             uv run --no-sync --no-build python "$suite"

@@ -30,6 +30,8 @@ import math
 import operator
 from fractions import Fraction
 
+from . import whole_numbers
+
 #: The operations that jump, by the name in the parsed expression.
 _JUMPS = {"%": "%", "//": "//", "Mod": "Mod()", "floor": "floor()", "ceiling": "ceiling()",
           "frac": "frac()", "Integer": "Integer()", "gcd": "gcd()", "lcm": "lcm()",
@@ -319,7 +321,7 @@ class Watch:
         self._seen: list = []  # per wrapped call: its arguments and its result
         self._wrong: list[str] = []
         self._unsure: list[str] = []
-        self.names = {"_watch": self._watch, "_mod": operator.mod, "_floordiv": operator.floordiv}
+        self.names = {"_watch": self._watch, "_mod": operator.mod, "_floordiv": whole_numbers.quotient}
 
     def _watch(self, _index, _name, _function, /, *args, **kwargs):
         result = _function(*args, **kwargs)

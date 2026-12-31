@@ -52,6 +52,11 @@ behind it.
 
 - **Results of `%`, `//`, `floor` and similar on decimals say when they are not exact (`codecalc/decimal_digits.py`, THE-2225):** a decimal keeps about 15 digits, so `(10.0**30) % 7` is 5 where whole numbers give 1. The value is unchanged; `note` now names the operation and says to write whole numbers without a decimal point. Applies to `%`, `//`, `Mod`, `floor`, `ceiling`, `frac`, `Integer`, `gcd`, `lcm`, `nextprime` and `prevprime` in `evaluate_expression`, `symbolic`, `algebraic_equiv` and `matrix`. Results that agree with the exact ones, such as `5.5 % 2`, have no note. Digits lost where a symbol cancels first are not noticed.
 
+- **`//` rounds down for fractions (`codecalc/whole_numbers.py`, THE-2231):** `(-1/2) // 2` gave 0 and now gives -1, in the same tools. With a decimal, `//` now goes by the digits that were typed: `1 // 0.1` gave 9 and now gives 10. `floor`, `ceiling` and `frac` of a fraction in a `solve_linear` equation without `=` are right too (`floor(-38/10)` stayed -19/5), and such an equation may no longer continue on a second line.
+- **`mod_inverse` refuses decimals (THE-2231):** `mod_inverse(3.0, 7)` gave 0.333; write `mod_inverse(3, 7)`.
+- **`compare_threshold` says when a side is approximated (`codecalc/exact.py`, `calculators/`, THE-2231):** `exact: false`, `approximated` and `note`, as `calc_exact` does.
+- **Parse errors always have a text (THE-2231),** and one that runs out of memory has the code `resource_exhausted`.
+
 - **What codecalc connects to is written down (`SECURITY.md`):** it works offline and connects only when asked, and each part that can connect is named with what turns it on.
 
 - **Rust code is now compiled as edition 2021 (`codecalc/registry.py`, `executor/src/main.rs`, THE-2163):** codecalc called `rustc` without an edition, which means 2015, so ordinary current Rust such as `async fn`, `n.try_into()` or `["a".to_string()].into_iter()` by value did not compile. Both the native executor and the Python fallback now pass `--edition=2021`. Code that is valid only in edition 2015 no longer compiles: for example a trait method with an unnamed parameter, `async` or `dyn` used as a name, or a `use` path that relies on 2015 rules.

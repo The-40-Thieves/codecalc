@@ -97,7 +97,7 @@ import tokenize
 import unicodedata
 from typing import NamedTuple
 
-from . import decimal_digits
+from . import decimal_digits, errors, whole_numbers
 
 #: Keywords that would reintroduce evaluation or control flow. `and`, `or`,
 #: `not`, `True` and `False` are deliberately ABSENT: evaluate_expression is
@@ -2724,6 +2724,7 @@ def _folding_global_dict() -> dict:
     with a base or exponent it cannot size. Their arguments have already
     passed the first scan. The roots stay held back: they have a cap of their
     own, which reads the unevaluated power.
+    `floor` and its kin get undone arithmetic as one number.
     """
     from sympy.parsing.sympy_parser import EvaluateFalseTransformer
 
@@ -2732,7 +2733,7 @@ def _folding_global_dict() -> dict:
         def fold(*args, _real=g[name], evaluate=None):
             return _real(*args)
         g[name] = fold
-    return g
+    return whole_numbers.corrected(g, undone=True)
 
 
 def safe_global_dict() -> dict:
@@ -2825,7 +2826,7 @@ def _deferred_transformer_class():
 
 
 def _parse_deferred(expression: str, *, local_dict: dict | None, global_dict: dict,
-                     transformations: tuple, transform=None):
+                     transformations: tuple, transform=None, undone: bool = False):
     """`parse_expr(expression, local_dict=local_dict, global_dict=global_dict,
     transformations=transformations, evaluate=False)`'s own THREE steps
     (`stringify_expr` -> a transformer -> `compile` -> `eval_expr`),
@@ -2850,10 +2851,20 @@ def _parse_deferred(expression: str, *, local_dict: dict | None, global_dict: di
 
     if local_dict is None:
         local_dict = {}
+    if transform:
+        # An expression cannot use a name that starts with an underscore, and
+        # here one would hide the functions that `transform` puts in.
+        local_dict = {k: v for k, v in local_dict.items() if not k.startswith("_")}
     code_str = stringify_expr(expression, local_dict, global_dict, transformations)
     if transform:
-        tree = ast.parse(code_str.lstrip(" \t"), "<string>", "eval")  # as eval() strips it
-        transformed_expr = ast.Expression(transform(tree.body))
+        # SymPy's `evaluate=False` reads statements and keeps the first one.
+        # Its wording for a syntax error stays; the dropping does not.
+        body = ast.parse(code_str).body if undone else []
+        if len(body) == 1 and isinstance(body[0], ast.Expr):
+            tree = body[0].value
+        else:
+            tree = ast.parse(code_str.lstrip(" \t"), "<string>", "eval").body  # as eval() strips it
+        transformed_expr = ast.Expression(transform(tree))
     else:
         transformed = _deferred_transformer_class()().visit(ast.parse(code_str))
         transformed_expr = ast.Expression(transformed.body[0].value)
@@ -4056,6 +4067,24 @@ _INTERNAL_SCAN_FAILURE_MESSAGE = (
 )
 
 
+def _parse_undone(expression: str, local_dict: dict | None):
+    """The `evaluate=False` parse with the real functions. SymPy's transformer
+    does not look below a `//`, so that side of the tree is evaluated here as it
+    always was; only then does `//` itself become ours."""
+    from sympy.parsing.sympy_parser import EvaluateFalseTransformer
+
+    return _parse_deferred(
+        expression, local_dict=local_dict, global_dict=_folding_global_dict(),
+        transformations=math_transforms(), undone=True,
+        transform=lambda tree: whole_numbers.floor_division(EvaluateFalseTransformer().visit(tree)))
+
+
+def _parse_failure(exc: BaseException) -> tuple[str, str]:
+    """`(category, message)` for an exception out of a parse, never without text."""
+    category = CATEGORY_CEILING if isinstance(exc, MemoryError) else CATEGORY_VALIDATION
+    return category, f"parse error: {errors.describe(exc)}"
+
+
 def _needs_watch(expression: str, local_dict: dict | None) -> bool:
     tokens = _significant_tokens(expression)
     return decimal_digits.needs_watch(
@@ -4068,12 +4097,9 @@ def _parse_watched(expression: str, local_dict: dict | None, notes: list):
     """The real evaluation, for an expression that `_needs_watch`: if a decimal
     lost digits that the answer needed, `notes` says so (THE-2225).
     """
-    # An expression cannot use a name that starts with an underscore, and here
-    # one would hide the functions of the watch.
-    local_dict = {k: v for k, v in (local_dict or {}).items() if not k.startswith("_")}
     watch = decimal_digits.Watch(local_dict)
     value = _parse_deferred(expression, local_dict=local_dict,
-                            global_dict={**safe_global_dict(), **watch.names},
+                            global_dict={**whole_numbers.corrected(safe_global_dict()), **watch.names},
                             transformations=math_transforms(), transform=watch.transform)
     note = watch.note()
     if note and note not in notes:
@@ -4226,7 +4252,6 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
     cls = classify_unsafe(expression)
     if cls:
         return None, cls
-    from sympy.parsing.sympy_parser import parse_expr
 
     # THE-1095 round 2: this MUST be the only parse that runs before a
     # ceiling violation can refuse — see this function's own docstring,
@@ -4279,7 +4304,7 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
         # py`. Fail closed on everything else: `unknown != safe`.
         scan_shape = None
         if _expression_touches_table_or_unprotected_operator(expression):
-            return None, (CATEGORY_VALIDATION, f"parse error: {exc}")
+            return None, _parse_failure(exc)
     else:
         # THE-1095 round-3-follow-up (coordinator review of d3c65c7): a
         # bare class reference is a malformed EXPRESSION (validation), not
@@ -4303,9 +4328,7 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
     # own docstring, step 3).
     real_exc: Exception | None = None
     try:
-        shape = parse_expr(expression, transformations=math_transforms(),
-                           local_dict=local_dict, global_dict=_folding_global_dict(),
-                           evaluate=False)
+        shape = _parse_undone(expression, local_dict)
     except Exception as exc:
         # Saved to a plain variable, not the `except ... as exc` binding
         # itself -- Python deletes that name when the except block exits
@@ -4325,7 +4348,7 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
         if scan_shape is None:
             # BOTH parses failed: `origin/main`'s own error, verbatim —
             # this is what a caller already saw before THE-1095 existed.
-            return None, (CATEGORY_VALIDATION, f"parse error: {real_exc}")
+            return None, _parse_failure(real_exc)
         # THE-1095 round 2 (verify-1095, finding 2): `TypeError` is SymPy's
         # OWN arity/shape validation (`Function.__new__`'s `nargs` check,
         # or a plain Python callable's own argument-count enforcement) —
@@ -4347,7 +4370,7 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
             # vs. message-text narrowing) -- collapsing them into one
             # `or` would bury which reasoning applies to which exception
             # shape.
-            return None, (CATEGORY_VALIDATION, f"parse error: {real_exc}")
+            return None, _parse_failure(real_exc)
         # THE-1095 round-3-follow-up (grok, item E): the class this branch
         # is meant to fall through for is narrow and specific — group B's
         # OWN eager `int`-coercion `ValueError`, always phrased "... is not
@@ -4373,7 +4396,7 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
         # EXACT, previously-verified class proceeds; everything else
         # returns `origin/main`'s own text immediately.
         elif not (isinstance(real_exc, ValueError) and "is not an integer" in str(real_exc)):
-            return None, (CATEGORY_VALIDATION, f"parse error: {real_exc}")
+            return None, _parse_failure(real_exc)
         # Group B's own eager `int`-coercion `ValueError`: `scan_shape`
         # already parsed AND scanned clean above, so every table-driven
         # argument here is proven safe regardless of why the REAL
@@ -4392,15 +4415,17 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
         # `shape` raised the group-B `ValueError` above — see this
         # function's own docstring for why it cannot be reconstructed
         # under `evaluate=False` at all, and returns that same error here.
-        return None, (CATEGORY_VALIDATION, f"parse error: {real_exc}")
+        return None, _parse_failure(real_exc)
     try:
         if notes is not None and _needs_watch(expression, local_dict):
             value = _parse_watched(expression, local_dict, notes)
         else:
-            value = parse_expr(expression, transformations=math_transforms(),
-                               local_dict=local_dict, global_dict=safe_global_dict())
+            value = _parse_deferred(expression, local_dict=local_dict,
+                                    global_dict=whole_numbers.corrected(safe_global_dict()),
+                                    transformations=math_transforms(),
+                                    transform=whole_numbers.floor_division)
     except Exception as exc:
-        return None, (CATEGORY_VALIDATION, f"parse error: {exc}")
+        return None, _parse_failure(exc)
     try:
         symbolic_pow_violation = _evaluated_symbolic_pow_violation(value)
     except Exception:
