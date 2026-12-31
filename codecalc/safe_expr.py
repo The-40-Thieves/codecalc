@@ -97,6 +97,8 @@ import tokenize
 import unicodedata
 from typing import NamedTuple
 
+from . import decimal_digits
+
 #: Keywords that would reintroduce evaluation or control flow. `and`, `or`,
 #: `not`, `True` and `False` are deliberately ABSENT: evaluate_expression is
 #: documented to take boolean expressions and they are the whole point of it.
@@ -2823,7 +2825,7 @@ def _deferred_transformer_class():
 
 
 def _parse_deferred(expression: str, *, local_dict: dict | None, global_dict: dict,
-                     transformations: tuple):
+                     transformations: tuple, transform=None):
     """`parse_expr(expression, local_dict=local_dict, global_dict=global_dict,
     transformations=transformations, evaluate=False)`'s own THREE steps
     (`stringify_expr` -> a transformer -> `compile` -> `eval_expr`),
@@ -2836,6 +2838,11 @@ def _parse_deferred(expression: str, *, local_dict: dict | None, global_dict: di
     directly for any expression with none of the four operators this
     function treats specially (see `tests/test_bug_sweep.py`'s own
     corpus for that comparison).
+
+    `transform` replaces the deferring one: `_parse_watched` evaluates for
+    real, and wants only its own change to the tree. As `parse_expr` does when
+    it evaluates, that reads the text as ONE expression; without it the text
+    after the first statement would be dropped.
     """
     import ast
 
@@ -2844,9 +2851,12 @@ def _parse_deferred(expression: str, *, local_dict: dict | None, global_dict: di
     if local_dict is None:
         local_dict = {}
     code_str = stringify_expr(expression, local_dict, global_dict, transformations)
-    tree = ast.parse(code_str)
-    transformed = _deferred_transformer_class()().visit(tree)
-    transformed_expr = ast.Expression(transformed.body[0].value)
+    if transform:
+        tree = ast.parse(code_str.lstrip(" \t"), "<string>", "eval")  # as eval() strips it
+        transformed_expr = ast.Expression(transform(tree.body))
+    else:
+        transformed = _deferred_transformer_class()().visit(ast.parse(code_str))
+        transformed_expr = ast.Expression(transformed.body[0].value)
     ast.fix_missing_locations(transformed_expr)
     code = compile(transformed_expr, "<string>", "eval")
     try:
@@ -4046,6 +4056,37 @@ _INTERNAL_SCAN_FAILURE_MESSAGE = (
 )
 
 
+def _needs_watch(expression: str, local_dict: dict | None) -> bool:
+    tokens = _significant_tokens(expression)
+    return decimal_digits.needs_watch(
+        {t.text for t in tokens},
+        any(t.kind == tokenize.NUMBER and not t.text.isdigit() for t in tokens)
+        or any(map(decimal_digits.has_decimal, (local_dict or {}).values())))
+
+
+def _parse_watched(expression: str, local_dict: dict | None, notes: list):
+    """The real evaluation, for an expression that `_needs_watch`: if a decimal
+    lost digits that the answer needed, `notes` says so (THE-2225).
+    """
+    # An expression cannot use a name that starts with an underscore, and here
+    # one would hide the functions of the watch.
+    local_dict = {k: v for k, v in (local_dict or {}).items() if not k.startswith("_")}
+    watch = decimal_digits.Watch(local_dict)
+    value = _parse_deferred(expression, local_dict=local_dict,
+                            global_dict={**safe_global_dict(), **watch.names},
+                            transformations=math_transforms(), transform=watch.transform)
+    note = watch.note()
+    if note and note not in notes:
+        notes.append(note)
+    return value
+
+
+def join_notes(notes: list, *more: str | None) -> dict:
+    """`{"note": ...}` with every note there is, or nothing to add."""
+    text = "; ".join([*notes, *(n for n in more if n)])
+    return {"note": text} if text else {}
+
+
 def _reject_explosive_safely(tree) -> str | None:
     """`reject_explosive(tree)`'s own `str | None` contract, except an
     exception raised by OUR OWN post-parse scanning/resolver code
@@ -4069,7 +4110,7 @@ def _reject_explosive_safely(tree) -> str | None:
 
 
 def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | None = None,
-               alone: frozenset | None = None):
+               alone: frozenset | None = None, notes: list | None = None):
     """The full safe-parse pipeline, in one place — the ONLY place
     in this package that calls SymPy's `parse_expr` on a caller string.
     Every symbolic-parsing tool delegates to this: `logic._evaluate_expression`,
@@ -4142,6 +4183,9 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
     `classify_unsafe` then a bare `sp.sympify`, skipping steps 2 and 3
     entirely. This is the anti-regression move: one entry point, so a future
     caller can't do classify_unsafe-but-forget-the-safe-parse.
+
+    `notes`, when given, gets a line for the caller's result if a decimal
+    lost digits that the answer needed (`decimal_digits`).
 
     Returns `(value, None)` on success, or `(None, (category, message))` on
     failure — the SAME `(category, message)` shape `classify_unsafe` returns
@@ -4339,14 +4383,22 @@ def safe_parse(expression: str, *, evaluate: bool = True, local_dict: dict | Non
 
     if not evaluate:
         if shape is not None:
+            if notes is not None and _needs_watch(expression, local_dict):
+                try:
+                    _parse_watched(expression, local_dict, notes)
+                except Exception:
+                    pass  # only the notes were wanted, and there is no value to doubt
             return shape, None
         # `shape` raised the group-B `ValueError` above — see this
         # function's own docstring for why it cannot be reconstructed
         # under `evaluate=False` at all, and returns that same error here.
         return None, (CATEGORY_VALIDATION, f"parse error: {real_exc}")
     try:
-        value = parse_expr(expression, transformations=math_transforms(),
-                           local_dict=local_dict, global_dict=safe_global_dict())
+        if notes is not None and _needs_watch(expression, local_dict):
+            value = _parse_watched(expression, local_dict, notes)
+        else:
+            value = parse_expr(expression, transformations=math_transforms(),
+                               local_dict=local_dict, global_dict=safe_global_dict())
     except Exception as exc:
         return None, (CATEGORY_VALIDATION, f"parse error: {exc}")
     try:
