@@ -13,9 +13,10 @@ With `CODECALC_CAPABILITY_POLICY` unset nothing here changes a call.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from enum import StrEnum
 from typing import Any
 
@@ -72,44 +73,70 @@ _FETCH = {"install_package": "package install", "runtimes_status": "a runtime ve
           "update_runtimes": "a runtime update"}
 
 
-def _ask(name: str, use: NetworkUse, audit: audit_module.AuditLog) -> tuple[dict | None, bool]:
-    """The answer to a call that the policy does not allow, or None; and whether the
-    result has to say that the network was not blocked."""
+def _ask(name: str, use: NetworkUse, audit: audit_module.AuditLog,
+         no_net: bool) -> tuple[dict | None, Callable[[], dict | None] | None]:
+    """The answer to a call that the policy does not allow, or None; and what gives
+    the one for a program that `executor.execute` refused. That one waits, because the
+    call may start no program, or be refused for the packages it declares."""
     if use not in (NetworkUse.RUNS, NetworkUse.FETCHES):
-        return None, False
+        return None, None
     policy = capabilities.policy_from_env()
     if policy is None:
-        return None, False
+        return None, None
     if use is NetworkUse.FETCHES:
         if not dependencies.network_refused(no_net=False, policy=policy):
-            return None, False
+            return None, None
         refused = dependencies.refusal_result(False, policy, what=_FETCH.get(name, name), who="this server")
         audit.emit(audit_module.CAPABILITY_REJECTED, decision="rejected", tool=name,
                    reason=refused["error"], provider_error=refused["provider_error"],
                    requested=refused["requested_capabilities"], policy=policy.source or None)
-        return refused, False
+        return refused, None
     decision = capabilities.broker(
-        frozenset({capabilities.NETWORK}), policy=policy,
+        frozenset() if no_net else frozenset({capabilities.NETWORK}), policy=policy,
         provider_supported=(frozenset({capabilities.NETWORK})
                             if executor.network_can_be_blocked() else frozenset()))
-    event = (audit_module.CAPABILITY_REJECTED if decision.rejected
-             else audit_module.CAPABILITY_DENIED if decision.denied
-             else audit_module.CAPABILITY_APPROVED)
-    audit.emit(event, tool=name, reason=decision.reason, provider_error=decision.provider_error,
-               decision=("rejected" if decision.rejected
-                         else "denied" if decision.denied else "approved"),
-               provider_id="local", requested=sorted(decision.requested),
-               approved=sorted(decision.approved), denied=sorted(decision.denied),
-               policy=policy.source or None)
-    if decision.rejected:
-        return capabilities.rejection_result(decision, provider_id="local"), False
-    return None, bool(decision.denied & decision.effective)
+
+    def answer() -> dict | None:
+        event = (audit_module.CAPABILITY_REJECTED if decision.rejected
+                 else audit_module.CAPABILITY_DENIED if decision.denied
+                 else audit_module.CAPABILITY_APPROVED)
+        audit.emit(event, tool=name, reason=decision.reason, provider_error=decision.provider_error,
+                   decision=("rejected" if decision.rejected
+                             else "denied" if decision.denied else "approved"),
+                   provider_id="local", requested=sorted(decision.requested),
+                   approved=sorted(decision.approved), denied=sorted(decision.denied),
+                   policy=policy.source or None)
+        return capabilities.rejection_result(decision, provider_id="local") if decision.rejected else None
+
+    if decision.provider_error == capabilities.CAPABILITY_UNENFORCEABLE:
+        return None, answer
+    return answer(), None
 
 
-def _disclosed(result: Any) -> Any:
-    """`result`, saying that the network was open. A list with artifacts holds the
-    result of its one run as JSON, and `executor.execute` has said it in there."""
-    return capabilities.disclose_open_network(result) if isinstance(result, dict) else result
+def _settled(result: Any, seen: set[str], if_refused: Callable[[], dict | None] | None) -> Any:
+    """`result`, after what `executor.execute` did with the programs of the call. A
+    list with artifacts holds the result of its one run as JSON, and
+    `executor.execute` has said in there that the network was open."""
+    if "refused" in seen and if_refused is not None:
+        return if_refused()
+    if "open" in seen and isinstance(result, dict):
+        return capabilities.disclose_open_network(result)
+    return result
+
+
+@contextlib.contextmanager
+def _watched(use: NetworkUse) -> Iterator[set[str]]:
+    """What `executor.execute` does with the programs of one call. Not for a brokered
+    tool, whose own path answers."""
+    seen: set[str] = set()
+    if use is not NetworkUse.RUNS:
+        yield seen
+        return
+    token = executor.network_of_call.set(seen)
+    try:
+        yield seen
+    finally:
+        executor.network_of_call.reset(token)
 
 
 def gate(name: str, fn: Callable[..., Any], audit: Callable[[], audit_module.AuditLog]) -> Callable[..., Any]:
@@ -121,18 +148,30 @@ def gate(name: str, fn: Callable[..., Any], audit: Callable[[], audit_module.Aud
             f"tool {name!r} is not in codecalc.tool_policy.NETWORK_USE. Every tool "
             f"says there what it does with the network: {', '.join(NetworkUse)}.")
 
+    takes_no_net = "no_net" in inspect.signature(fn).parameters
+
+    def ask(args, kwargs):
+        no_net = takes_no_net and inspect.signature(fn).bind(*args, **kwargs).arguments.get("no_net", False)
+        return _ask(name, use, audit(), no_net)
+
     if inspect.iscoroutinefunction(fn):
         @functools.wraps(fn)
         async def gated(*args, **kwargs):
-            refused, is_open = _ask(name, use, audit())
-            result = refused if refused is not None else await fn(*args, **kwargs)
-            return _disclosed(result) if is_open else result
+            refused, if_refused = ask(args, kwargs)
+            if refused is not None:
+                return refused
+            with _watched(use) as seen:
+                result = await fn(*args, **kwargs)
+            return _settled(result, seen, if_refused)
     else:
         @functools.wraps(fn)
         def gated(*args, **kwargs):
-            refused, is_open = _ask(name, use, audit())
-            result = refused if refused is not None else fn(*args, **kwargs)
-            return _disclosed(result) if is_open else result
+            refused, if_refused = ask(args, kwargs)
+            if refused is not None:
+                return refused
+            with _watched(use) as seen:
+                result = fn(*args, **kwargs)
+            return _settled(result, seen, if_refused)
     # `functools.wraps` hands it on, so a registered tool shows that it came by.
     gated.network_use = use
     return gated

@@ -91,9 +91,10 @@ class BrokerDecision:
     """The outcome of one brokering. `approved subset-of-or-equal requested` always holds.
 
     `effective` is the capability posture the run actually HAS: every approved
-    capability, plus any DENIED capability whose denial the provider could not
-    enforce (disclosed rather than hidden — `strict` rejects that case before it
-    can happen).
+    capability, plus any that the policy withholds and the provider cannot block
+    (disclosed rather than hidden — `strict` rejects that case before it can
+    happen). A request that set `no_net` itself does not have it in `denied`, and
+    it is open all the same.
     """
 
     requested: frozenset[str]
@@ -206,7 +207,7 @@ def broker(requested: frozenset[str], *, policy: CapabilityPolicy,
         approved=approved,
         provider_supported=provider_supported,
         denied=denied,
-        effective=approved | (denied - provider_supported),
+        effective=approved | unenforceable,
         brokered=True,
         policy_source=policy.source,
     )
@@ -310,13 +311,13 @@ def disclose_open_network(result: dict) -> dict:
 
 def network_left_open(decision: BrokerDecision | None) -> bool:
     """Whether the policy withholds the network from this run and nothing blocks it."""
-    return decision is not None and NETWORK in decision.denied & decision.effective
+    return decision is not None and NETWORK in decision.effective - decision.approved
 
 
-def unenforceable_result(policy: CapabilityPolicy, reason: str) -> dict:
+def unenforceable_result(policy: CapabilityPolicy, reason: str, *, no_net: bool = False) -> dict:
     """The rejection of a local run that cannot be kept from the network, for the
-    places that start one without a provider's descriptor."""
-    requested = frozenset({NETWORK})
+    places that start one without a provider's descriptor. `no_net` as the caller set it."""
+    requested = frozenset() if no_net else frozenset({NETWORK})
     return rejection_result(_reject(requested, frozenset(), policy, reason=reason,
                                     provider_error=CAPABILITY_UNENFORCEABLE), provider_id="local")
 

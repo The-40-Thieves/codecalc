@@ -408,6 +408,8 @@ class ExecutionService:
         result = dict(session_service.execute(session_id, run_spec))
         if result.get("provider_error") == capabilities.CAPABILITY_UNENFORCEABLE:
             # A receipt says that something ran, and the worker was not asked to.
+            # The worker saw the narrowed spec; the request is the one before that.
+            result["requested_capabilities"] = sorted(decision.requested)
             self.audit.emit(
                 audit_module.CAPABILITY_REJECTED, session_id=session_id, decision="rejected",
                 reason=result["error"], provider_id=provider.provider_id,

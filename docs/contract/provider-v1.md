@@ -87,7 +87,7 @@ policy may narrow the capabilities a job asked for, never add to them.
 | `requested` | Capabilities the job asked for, read from the request as written. `network` is requested when `no_net` is false (its default). |
 | `approved` | The policy-approved subset — always ⊆ `requested`. |
 | `provider_supported` | Capabilities the selected provider can enforce a decision about (`network` when the descriptor's `network_control` is true). |
-| `effective` | The capabilities actually in force: every approved one, plus any DENIED one that nothing here can enforce. The result's `unenforced` says so too. |
+| `effective` | The capabilities actually in force: every approved one, plus any the policy withholds that nothing here can block, also when the run set `no_net` itself. The result's `unenforced` says so too. |
 | `denied` | `requested − approved`. |
 | `brokered` | `false` when no policy was active (pure disclosure, run unchanged); `true` when a policy decided. |
 | `policy` | The `CODECALC_CAPABILITY_POLICY` directive string that produced the decision, or null when brokering was off. |

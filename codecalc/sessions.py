@@ -2664,7 +2664,8 @@ def execute(session_id: str, code: str, language: str | None = None,
             return {"ok": False, "error": f"session is {w.language}, not {language}"}
         refused = _worker_refused(w.language)
         if refused is not None:
-            return capabilities.unenforceable_result(*refused)
+            _note_activity(session_id)  # as below: a refused call is a call
+            return capabilities.unenforceable_result(*refused, no_net=no_net)
         asked = {"max_memory_mb": max_memory_mb, "max_cpu": max_cpu,
                  "no_net": no_net, "max_output_kb": max_output_kb}
         out = w.run(code, stdin=stdin, timeout=timeout)

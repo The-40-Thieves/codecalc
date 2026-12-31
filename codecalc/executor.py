@@ -22,6 +22,8 @@ enforced.
 from __future__ import annotations
 
 import contextlib
+import contextvars
+import dataclasses
 import errno
 import json
 import math
@@ -1915,6 +1917,31 @@ def network_can_be_blocked() -> bool:
     return _rust is not None and no_net_kernel_enforcement_available()
 
 
+#: What the policy did to the local runs of one tool call: "open" (a program ran
+#: and could reach the network) or "refused". `tool_policy.gate` sets it and reads
+#: it afterwards, because only here is it known that there was a program to run.
+network_of_call: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+    "network_of_call", default=None)
+
+
+def _under_policy(no_net: bool) -> tuple[bool, bool, dict | None]:
+    """What the capability policy makes of one local run: its `no_net`, whether the
+    result has to say that the network was open, and the refusal of the run or None."""
+    policy = capabilities.policy_from_env()
+    if policy is None or not capabilities.network_withheld(policy):
+        return no_net, False, None
+    if network_can_be_blocked():
+        return True, False, None
+    seen = network_of_call.get()
+    if seen is not None:
+        seen.add("refused" if policy.strict else "open")
+    if policy.strict:
+        return no_net, False, contract.stamp(capabilities.unenforceable_result(
+            policy, "strict policy: the network is withheld, and this host cannot keep a run from it",
+            no_net=no_net))
+    return no_net, True, None
+
+
 def _name_the_failure(result: dict) -> None:
     """Give a native result that says nothing was started its `error`, for a
     binary older than this package. Both native paths use it.
@@ -2173,19 +2200,15 @@ def execute(language: str, code: str, stdin: str = "", timeout: int = 10,
     `no_net`. On a host that cannot enforce that, the result says so, or with
     `strict` nothing runs.
     """
-    policy = capabilities.policy_from_env()
-    withheld = policy is not None and capabilities.network_withheld(policy)
-    can_block = withheld and network_can_be_blocked()
-    if withheld and policy.strict and not can_block:
-        return contract.stamp(capabilities.unenforceable_result(
-            policy, "strict policy: the network is withheld, and this host cannot keep a run from it"))
+    no_net, is_open, refused = _under_policy(no_net)
+    if refused is not None:
+        return refused
     result = contract.stamp(_execute_uncontracted(
         language, code, stdin=stdin, timeout=timeout, workdir=workdir,
         max_memory_mb=max_memory_mb, max_output_kb=max_output_kb,
-        max_cpu=max_cpu, no_net=no_net or can_block))
-    if withheld and not can_block and "verdict" in result:
-        capabilities.disclose_open_network(result)
-    return result
+        max_cpu=max_cpu, no_net=no_net))
+    # Also without a verdict: the program of a run that broke off may have started.
+    return capabilities.disclose_open_network(result) if is_open else result
 
 
 def execute_own(language: str, code: str, timeout: int) -> dict:
@@ -2304,7 +2327,21 @@ class _StreamedOutput:
 
 
 async def execute_stream(spec, on_progress=None) -> dict:
-    """Execute a canonical request and report protocol-neutral progress."""
+    """Execute a canonical request and report protocol-neutral progress.
+
+    Asks the capability policy as `execute` does. The tools come through the
+    broker first, which has then answered the same."""
+    no_net, is_open, refused = _under_policy(spec.no_net)
+    if refused is not None:
+        return refused
+    if no_net != spec.no_net:
+        spec = dataclasses.replace(spec, no_net=no_net)
+    result = await _execute_stream(spec, on_progress)
+    return capabilities.disclose_open_network(result) if is_open else result
+
+
+async def _execute_stream(spec, on_progress) -> dict:
+    """The work of `execute_stream`."""
     import asyncio
 
     if _rust is None:

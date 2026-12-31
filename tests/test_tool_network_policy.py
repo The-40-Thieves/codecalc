@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -38,7 +39,7 @@ os.environ["CODECALC_AUDIT_LOG"] = str(pathlib.Path(_STATE, "audit.log"))
 os.environ["CODECALC_SESSION_ROOT"] = str(pathlib.Path(_STATE, "sessions"))
 os.environ.pop("CODECALC_CAPABILITY_POLICY", None)
 
-from codecalc import capabilities, executor, packages, providers, runtimes, server, setup
+from codecalc import capabilities, executor, packages, providers, runtimes, server, sessions, setup
 from codecalc.tool_policy import NETWORK_USE, NetworkUse
 
 FAILS: list[str] = []
@@ -126,6 +127,23 @@ def _file_run(session_id: str) -> dict:
     return server.session_run(session_id, "main.py")
 
 
+class _IgnoresNoNet(providers.LocalExecutionProvider):
+    """Has no control over the network and does not say that `no_net` was not kept."""
+
+    provider_id = "ignores"
+
+    def describe(self) -> dict:
+        described = super().describe()
+        return {**described, "provider_id": self.provider_id,
+                "capabilities": {**described["capabilities"], "network_control": False}}
+
+    def execute(self, spec) -> dict:
+        return {"ok": True, "verdict": "OK", "stdout": "", "stderr": "", "exit_code": 0, "unenforced": []}
+
+    async def execute_stream(self, spec, on_progress=None) -> dict:
+        return self.execute(spec)
+
+
 class _LosesTheAnswer(providers.LocalExecutionProvider):
     """Runs the program and then raises."""
 
@@ -146,8 +164,8 @@ class _LosesTheAnswer(providers.LocalExecutionProvider):
         raise self.error("the answer was lost")
 
 
-def _submitted(provider: str | None = None) -> dict:
-    first = server.run_submit("python3", CONNECT, provider=provider)
+def _submitted(provider: str | None = None, no_net: bool = False) -> dict:
+    first = server.run_submit("python3", CONNECT, provider=provider, no_net=no_net)
     for _ in range(200):
         if not first.get("ok"):
             return first
@@ -213,6 +231,23 @@ for name, call in CALLS.items():
     else:
         print(f"SKIP {name}: deny-network runs it without the network (not possible on this host)")
 
+def _events() -> list[dict]:
+    lines = pathlib.Path(os.environ["CODECALC_AUDIT_LOG"]).read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
+
+
+# trace_execution is the one tool behind the gate that takes the caller's own no_net.
+with policy("allow-network"):
+    result, count = _call(lambda: server.trace_execution("python3", CONNECT, no_net=True))
+check("trace_execution: no_net=True under allow-network is refused, as in execute_code",
+      count == 0 and result.get("provider_error") == capabilities.CAPABILITY_NOT_REQUESTED
+      and result.get("requested_capabilities") == [] and "events" not in result, f"-> {str(result)[:160]}")
+check("  ...and the audit log has no approval for it",
+      _events()[-1].get("decision") == "rejected" and _events()[-1].get("requested") == [], f"-> {_events()[-1]}")
+with policy("allow-network"):
+    result, count = _call(lambda: server.trace_execution("python3", CONNECT))
+check("  ...while a call without it runs", count > 0 and result.get("ok") is True)
+
 started: list[str] = []
 real_probe, real_run = executor.no_net_kernel_enforcement_available, executor._execute_uncontracted
 executor.no_net_kernel_enforcement_available = lambda: False
@@ -256,6 +291,59 @@ try:
     check("  ...also for a caller who set no_net", _refused(asked) and not started, f"-> {str(asked)[:160]}")
     with policy("deny-network,strict"):
         canaries = setup.run_canaries()
+    # A caller's own no_net is no reason to be silent about a provider that cannot keep it.
+    server._provider_registry.register(_IgnoresNoNet())
+    for name, call in {
+        "execute_code": lambda: server.execute_code("python3", CONNECT, provider="ignores", no_net=True),
+        "execute_code_stream": lambda: asyncio.run(
+            server.execute_code_stream("python3", CONNECT, provider="ignores", no_net=True)),
+        "run_submit": lambda: _submitted("ignores", no_net=True),
+    }.items():
+        with policy("deny-network"):
+            result = call()
+        posture = (result.get("provider") or {}).get("capabilities") or {}
+        check(f"{name}: no_net=True with a provider that cannot keep it: says so",
+              result.get("ok") is True and _says_open(result)
+              and posture.get("effective") == ["network"] and posture.get("requested") == [],
+              f"-> {result.get('unenforced')} {posture}")
+    # What starts no program is not refused, and has nothing to disclose.
+    script = "function f() {\n  return 1;\n}\n"
+    for value in ("deny-network", "deny-network,strict"):
+        with policy(value):
+            result = server.extract_function(script, "node", "f")
+        check(f"extract_function that runs nothing: {value} leaves it as it is",
+              result.get("ok") is True and result.get("executed") is False
+              and "unenforced" not in result
+              and (_events()[-1].get("tool"), _events()[-1].get("decision")) != ("extract_function", "rejected"),
+              f"-> {str(result)[:200]}")
+    # The install of declared packages is refused with one code, whatever the host can do.
+    for can in (True, False):
+        with (mock.patch.object(executor, "no_net_kernel_enforcement_available", lambda answer=can: answer),
+              mock.patch.object(packages, "install", lambda *a, **k: started.append("install")),
+              policy("deny-network,strict")):
+            started.clear()
+            result = _in_session("bash", lambda sid: (
+                server.session_write_file(sid, "main.py", CONNECT),
+                server.session_run(sid, "main.py", dependencies=["six"]))[1])
+        check(f"session_run with dependencies, host can block: {can}: the refusal of the install",
+              result.get("provider_error") == capabilities.CAPABILITY_NOT_REQUESTED and not started,
+              f"-> {started} {str(result)[:160]}")
+    # The native stream asks too, also without the service in front of it.
+    if executor.backend() == "rust":
+        spec = providers.ComputationSpec("python3", CONNECT)
+        with policy("deny-network"):
+            result, count = _call(lambda: asyncio.run(executor.execute_stream(spec)))
+        check("a stream that no tool started says that the network is open", count > 0 and _says_open(result))
+        with policy("deny-network,strict"):
+            result, count = _call(lambda: asyncio.run(executor.execute_stream(spec)))
+        check("  ...and is refused with strict", _refused(result) and count == 0, f"-> {count} {str(result)[:160]}")
+        with mock.patch.object(executor, "network_can_be_blocked", lambda: True), policy("deny-network"):
+            args: list = []
+            real_spawn = asyncio.create_subprocess_exec
+            with mock.patch.object(asyncio, "create_subprocess_exec",
+                                   lambda *a, **k: args.extend(a) or real_spawn(*a, **k)):
+                asyncio.run(executor.execute_stream(spec))
+        check("  ...and gets --no-net where that can be enforced", "--no-net" in args)
     # A provider that raises after its program ran. The three brokered tools say it.
     lost = _LosesTheAnswer()
     server._provider_registry.register(lost)
@@ -285,6 +373,17 @@ try:
             server.session_run(sid, "main.py"))[1])
     check("session_run with an artifact: a list, and it says so too",
           isinstance(listed, list) and _says_open(json.loads(listed[0].text)), f"-> {str(listed)[:200]}")
+    # The same for a run that made a file and then broke off, so that it has no verdict.
+    def _breaks_off(*args, **kwargs):
+        real_run(*args, **kwargs)
+        return {"ok": False, "error": "executor timed out", "timed_out": True, "exit_code": None}
+
+    with mock.patch.object(executor, "_execute_uncontracted", _breaks_off), policy("deny-network"):
+        listed = _in_session("bash", lambda sid: (
+            server.session_write_file(sid, "main.py", "open('t.csv', 'w').write('a')"),
+            server.session_run(sid, "main.py"))[1])
+    check("  ...also when the run broke off after it made the file",
+          isinstance(listed, list) and _says_open(json.loads(listed[0].text)), f"-> {str(listed)[:300]}")
     check("codecalc's own test programs in setup and doctor still run",
           canaries["execute_code"]["ok"] is True, f"-> {str(canaries['execute_code'])[:160]}")
 finally:
@@ -327,10 +426,22 @@ for language in ("python3", "node"):
                 else:
                     check(f"{what}: refused, and not run", count == 0 and _refused(result)
                           and "provider" not in result, f"-> {count} {str(result)[:200]}")
+                    asked = [] if no_net else ["network"]
+                    check("  ...and neither the result nor the audit log makes up a request",
+                          result.get("requested_capabilities") == asked
+                          and _events()[-1].get("requested") == asked, f"-> {_events()[-1]}")
                     if can and executor.backend() == "rust":
                         check("  ...with session_run named as the way", "session_run" in result["error"])
         finally:
             executor.network_can_be_blocked, executor.no_net_kernel_enforcement_available = real_can, real_probe
+
+    with mock.patch.object(executor, "network_can_be_blocked", lambda: True), policy("deny-network"):
+        begun = server.session_start(language)
+        clock = sessions._LAST_ACTIVITY
+        clock[begun["session_id"]] = before = clock[begun["session_id"]] - 60
+        server.execute_code(language, code, session_id=begun["session_id"])
+        check(f"a refused call to a {language} session is activity all the same", clock[begun["session_id"]] > before)
+        server.session_stop(begun["session_id"])
 
 # ── 4. the tools that fetch ────────────────────────────────────────────────
 fetched: list[str] = []
