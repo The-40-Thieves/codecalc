@@ -331,6 +331,13 @@ try:
               and (_events()[-1]["decision"], _events()[-1]["provider_error"])
               == ("rejected", capabilities.CAPABILITY_NOT_REQUESTED),
               f"-> {started} {str(result)[:160]}")
+    with (mock.patch.object(executor, "no_net_kernel_enforcement_available", lambda: False),
+          policy("deny-network,strict")):
+        result = server.run_submit("python3", "print(1)", dependencies=["six"])
+    check("run_submit with dependencies: the log has the code and the reason of the answer",
+          result.get("provider_error") == _events()[-1]["provider_error"]
+          == capabilities.CAPABILITY_NOT_REQUESTED and result["error"] == _events()[-1]["reason"],
+          f"-> {str(result)[:160]} {_events()[-1]}")
     # The native stream asks too, also without the service in front of it.
     if executor.backend() == "rust":
         spec = providers.ComputationSpec("python3", CONNECT)

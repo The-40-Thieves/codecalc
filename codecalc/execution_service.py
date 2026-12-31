@@ -138,19 +138,22 @@ def broker_run(spec: ComputationSpec, provider, *,
     decision = capabilities.decide(spec, provider.describe(), policy,
                                    host_can_block=host_can_block)
     if decision.rejected:
+        refusal = (dependencies_module.refusal_result(spec.no_net, policy)
+                   if installs and decision.provider_error == capabilities.CAPABILITY_UNENFORCEABLE
+                   else None)
         audit.emit(
             audit_module.CAPABILITY_REJECTED,
             session_id=session_id,
             decision="rejected",
-            reason=decision.reason,
+            # What the caller is told, so that the log and the answer agree.
+            reason=refusal["error"] if refusal else decision.reason,
             provider_id=provider.provider_id,
-            provider_error=decision.provider_error,
+            provider_error=refusal["provider_error"] if refusal else decision.provider_error,
             requested=sorted(decision.requested),
             policy=decision.policy_source or None,
         )
-        if installs and decision.provider_error == capabilities.CAPABILITY_UNENFORCEABLE:
-            return spec, decision, contract.stamp(
-                dependencies_module.refusal_result(spec.no_net, policy))
+        if refusal:
+            return spec, decision, contract.stamp(refusal)
         rejection = contract.stamp(capabilities.rejection_result(
             decision, provider_id=provider.provider_id))
         return spec, decision, rejection

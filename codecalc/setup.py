@@ -40,7 +40,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import doctor, executor, logic, optional, registry
+from . import capabilities, doctor, executor, logic, optional, registry
 
 #: Every client this command knows how to configure. Ordered to match the
 #: README's own client-config table, so `--client` help text and detection
@@ -728,6 +728,12 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
       f"{'passed' if ec['ok'] else 'FAILED — ' + str(ec['result'])}")
     p(f"{'✓' if ee['ok'] else '✗'} canary: evaluate_expression "
       f"{'passed' if ee['ok'] else 'FAILED — ' + str(ee['result'])}")
+
+    # The canaries run a fixed program outside the policy, so they cannot show this.
+    try:
+        capabilities.policy_from_env()
+    except ValueError as exc:
+        unwritten.append(f"the server does not start with this setting: {exc}")
 
     # 8. security level
     p(f"\n  security: default rlimit sandbox is ALWAYS on "
