@@ -518,8 +518,7 @@ def _probe_shape(name: str, shape_name: str) -> tuple[str, float, int]:
     try:
         proc = subprocess.run(
             [sys.executable, "-c", child_src],
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-            capture_output=True, encoding="utf-8", timeout=PROBE_TIMEOUT_S,
+            capture_output=True, text=True, timeout=PROBE_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired:
         return "TIMEOUT", PROBE_TIMEOUT_S * 1000.0, -1
@@ -760,7 +759,7 @@ def refresh_excluded() -> tuple[dict, dict, list[str]]:
     process_wall_ms = PROBE_TIMEOUT_S * 1000.0
     marginal_floor_ms = FAST_MS
     marginal_ceiling_ms = FAST_MS * 3.0
-    raw_results = _prune_handled_names(json.loads(RAW_REPORT_PATH.read_text(encoding="utf-8")))
+    raw_results = _prune_handled_names(json.loads(RAW_REPORT_PATH.read_text()))
     targets = sorted(
         name for name, rec in raw_results.items()
         if not rec["allowlisted"] and any(
@@ -817,7 +816,7 @@ def refresh_names(names: list[str]) -> tuple[dict, dict, list[str]]:
     accepted positional parameters for), so a caller does not have to
     hand-enumerate it.
     """
-    raw_results = (_prune_handled_names(json.loads(RAW_REPORT_PATH.read_text(encoding="utf-8")))
+    raw_results = (_prune_handled_names(json.loads(RAW_REPORT_PATH.read_text()))
                    if RAW_REPORT_PATH.exists() else {})
     for i, name in enumerate(names):
         raw_results[name] = measure_name(name)
@@ -930,7 +929,7 @@ def resample_check(sample_size: int) -> bool:
     a loaded runner instead of re-applying `FAST_MS` at full strictness
     (see that function's own docstring for why).
     """
-    data = json.loads(DATA_PATH.read_text(encoding="utf-8"))
+    data = json.loads(DATA_PATH.read_text())
     names = data["allowlist"]
     sample = sorted(
         names,
@@ -1051,7 +1050,7 @@ def shard_check(num_shards: int = NUM_SHARDS) -> list[str]:
     # human reading CI output does not have to re-derive "was this
     # ever fast at all?" from the raw shape data by hand.
     process_wall_ms = PROBE_TIMEOUT_S * 1000.0
-    data = json.loads(DATA_PATH.read_text(encoding="utf-8"))
+    data = json.loads(DATA_PATH.read_text())
     names = sorted(data["allowlist"])
     shard_id = _shard_id(num_shards)
     my_shard = [n for i, n in enumerate(names) if i % num_shards == shard_id]
@@ -1161,15 +1160,15 @@ def main() -> int:
                       "was not given -- nothing to generate it from", file=sys.stderr)
                 return 1
             names = _names_with_min_positional_args(args.min_positional_args)
-            target_file.write_text("\n".join(names) + "\n", encoding="utf-8")
+            target_file.write_text("\n".join(names) + "\n")
             print(f"wrote {target_file} -- {len(names)} names with >= "
                   f"{args.min_positional_args} positional args", file=sys.stderr)
         else:
-            names = [line.strip() for line in target_file.read_text(encoding="utf-8").splitlines()
+            names = [line.strip() for line in target_file.read_text().splitlines()
                       if line.strip() and not line.strip().startswith("#")]
         data, raw_results, refreshed = refresh_names(names)
-        DATA_PATH.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        RAW_REPORT_PATH.write_text(json.dumps(raw_results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        DATA_PATH.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+        RAW_REPORT_PATH.write_text(json.dumps(raw_results, indent=2, sort_keys=True) + "\n")
         newly = sorted(n for n in refreshed if raw_results[n]["allowlisted"])
         print(f"refreshed {len(refreshed)} named targets; {len(newly)} "
               f"allowlisted: {newly}", file=sys.stderr)
@@ -1179,8 +1178,8 @@ def main() -> int:
 
     if args.refresh_excluded:
         data, raw_results, refreshed = refresh_excluded()
-        DATA_PATH.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        RAW_REPORT_PATH.write_text(json.dumps(raw_results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        DATA_PATH.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+        RAW_REPORT_PATH.write_text(json.dumps(raw_results, indent=2, sort_keys=True) + "\n")
         newly = sorted(n for n in refreshed if raw_results[n]["allowlisted"])
         print(f"refreshed {len(refreshed)} previously excluded names; "
               f"{len(newly)} now allowlisted: {newly}", file=sys.stderr)
@@ -1201,8 +1200,8 @@ def main() -> int:
     data, raw_results = measure_all()
     text = json.dumps(data, indent=2, sort_keys=True) + "\n"
     if args.write:
-        DATA_PATH.write_text(text, encoding="utf-8")
-        RAW_REPORT_PATH.write_text(json.dumps(raw_results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        DATA_PATH.write_text(text)
+        RAW_REPORT_PATH.write_text(json.dumps(raw_results, indent=2, sort_keys=True) + "\n")
         print(f"wrote {DATA_PATH} -- {len(data['allowlist'])} names allowlisted "
               f"of {data['candidates_measured']} measured", file=sys.stderr)
         print(f"wrote {RAW_REPORT_PATH} (raw per-shape probe log, not shipped)",

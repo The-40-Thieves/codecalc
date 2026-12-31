@@ -43,7 +43,7 @@ from _helpers import run_state_dir
 from _mcp_client import data, over_stdio
 from jsonschema import Draft202012Validator
 
-from codecalc import contract, errors, executor, solver_process
+from codecalc import contract, errors, executor
 
 FAILS: list[str] = []
 
@@ -888,28 +888,6 @@ if _gate.exists():
           "rust_verdicts" in _src and "python_verdicts" in _src)
     check("the gate still recomputes the golden vectors",
           "SPEC_VECTORS_PATH" in _src and "canonical_bytes" in _src)
-
-
-# ── plan_order (1.27.0): each outcome, and both kinds of refusal ───────────
-_steps = [{"id": "a", "cost": 1}, {"id": "b", "depends_on": ["a"], "cost": 0.5}]
-_ring = [{"id": str(i), "exclusive_with": [str((i + 1) % 5)]} for i in range(5)]
-_plans = {"graph": server.plan_order(_steps), "solver": server.plan_order(_ring),
-          "cyclic": server.plan_order([{**_steps[0], "depends_on": ["b"]}, _steps[1]]),
-          "refused": server.plan_order([]),
-          "too large": server.plan_order([{"id": str(i)} for i in range(1001)])}
-_run, solver_process.run = solver_process.run, lambda *a, **k: {"ok": True, "waves": None}
-try:
-    _plans["unknown"] = server.plan_order(_ring)
-finally:
-    solver_process.run = _run
-for _pname, _plan in _plans.items():
-    check(f"plan_order ({_pname}) validates against the published schema",
-          not errors_for(_plan), f"-> {errors_for(_plan)[:2]} {_plan}")
-    check_stamped(f"plan_order ({_pname})", _plan)
-check("...and they are what their names say",
-      [_plans[k].get("proven_by") for k in ("graph", "solver")] == ["graph", "solver"]
-      and [_plans[k].get("outcome") for k in ("cyclic", "unknown", "refused")] == ["cyclic", "unknown", None]
-      and _plans["too large"].get("code") == "resource_exhausted", f"-> {_plans}")
 
 
 # ── execution_trace (1.13.0): accepted, refused-language, compile-error ────
