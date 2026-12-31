@@ -448,15 +448,17 @@ def check_wrapper_names() -> None:
 
 
 def check_no_shared_context() -> None:
-    """Neither tool may create z3's process-global context."""
+    """No solver tool may create z3's process-global context."""
     code = (
         "import z3\n"
-        "from codecalc import branch_reachability, logic\n"
+        "from codecalc import branch_reachability, logic, plan_order\n"
         f"assert logic._z3_check({SMT!r}, 5000, lambda: None)['result'] == 'sat'\n"
         f"assert branch_reachability._analyze({SRC!r}, None, 30, 64)['reachable_count'] == 3\n"
         "s = 'def f(s: str, b: bool):\\n    if len(s) > 2 and b:\\n        return 1\\n'\n"
         "s += '    for i in range(40):\\n        if i > 3:\\n            return 2\\n'\n"
         "assert branch_reachability._analyze(s, None, 30, 64)['ok']\n"
+        "ring = [[1, 4], [0, 2], [1, 3], [2, 4], [0, 3]]\n"
+        "assert len(plan_order._search([[]] * 5, ring, 2, 2, 30)['waves']) == 3\n"
         "raise SystemExit(0 if z3.z3._main_ctx is None else 5)\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, capture_output=True,
