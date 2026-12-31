@@ -20,6 +20,7 @@ Standalone runner (check()/FAILS/sys.exit), no pytest.
 
 from __future__ import annotations
 
+import ast
 import math
 import random
 import sys
@@ -100,6 +101,20 @@ check("an integral is not worked out again", noted(r) and SAYS in r["note"] and 
 started = time.monotonic()
 r = ev("x" + "".join(f"+floor(0.{i}+{integral})" for i in range(1, 8)))
 check("seven of them are answered", r.get("ok") is True and noted(r), f"-> {time.monotonic() - started:.1f}s {r}")
+# The digits decide, not a distance: 10**-100 above 3 it is 4, and 3 if nothing is.
+for expr in ("ceiling(3 + sqrt(2.0)*10**-100)", "floor((sqrt(3.0)**2 - 3)*10**20 + 5)",
+             "floor(sqrt(2.0)*10**60 + 2 - sqrt(2.0)*10**60)"):
+    r = ev(expr)
+    check(f"{expr} is NOT exact", noted(r) and "is NOT exact" in r["note"], f"-> {r}")
+# The same where the size limits let nothing through: what is left of 0 and of 2.
+known, minus = decimal_digits._KNOWN, decimal_digits._OPERATORS[ast.Sub]
+pi = decimal_digits._twice(lambda ctx: +ctx.pi)
+large = decimal_digits._OPERATORS[ast.Mult](known["sqrt"](Fraction(2)), Fraction(10**290))
+two = minus(decimal_digits._OPERATORS[ast.Add](large, Fraction(2)), large)
+check("sin(pi) is 0", known["sin"](pi) == 0, f"-> {known['sin'](pi)}")
+check("2 is left where 10**290 cancels", two == 2, f"-> {two}")
+tiny = decimal_digits._OPERATORS[ast.Mult](known["sqrt"](Fraction(2)), Fraction(1, 10**3000))
+check("10**-3000 is above 0", known["ceiling"](tiny) == 1 and known["floor"](-tiny) == -1)
 r = ev("Max((10.0**30) % 7, 100)")
 check("the note is about the operation, not the whole result", noted(r) and "so its result is NOT exact" in r["note"]
       and "this result" not in r["note"], f"-> {r}")
@@ -123,7 +138,13 @@ for expr, want in (("5.5 % 2", "1.50000000000000"), ("(1000.0**3) % 7", "6.00000
                    ("7 % 2.0**0.5", None), ("2.5 % E", None), ("primorial(150) + floor(2.5)", None),
                    ("nextprime(6.999999999999999999)", "7"),
                    ("floor(2.7*sec(0.0))", "2"), ("floor(Max(sqrt(2), 10.0**3))", "1000"),
-                   ("floor(Min(sqrt(2), 10.0**3))", "1"), ("(5.5*sec(0.0)) % 2", None), ("floor(2.5)" + "+x" * 480, "480*x + 2"),
+                   ("floor(Min(sqrt(2), 10.0**3))", "1"),
+                   # Next to nothing is not nothing, at any size, and what
+                   # rounding leaves of nothing is.
+                   ("ceiling(sqrt(2.0)*10**-100)", "1"), ("floor(-sqrt(2.0)*10**-100)", "-1"),
+                   ("floor(sqrt(2.0)*10**-100)", "0"),
+                   ("sign(sqrt(2.0)*10**-100) + floor(2.5)", "3"), ("(-sqrt(2.0)*10**-100) // 1", "-1"),
+                   ("floor(3 + sqrt(2.0)*10**-100)", "3"), ("(5.5*sec(0.0)) % 2", None), ("floor(2.5)" + "+x" * 480, "480*x + 2"),
                    ("(2.0**64) % 2**64", None), ("(1.1*3) % 1.1", None)):
     r = ev(expr)
     check(f"{expr} has no note", r.get("ok") is True and "note" not in r
