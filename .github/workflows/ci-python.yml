@@ -308,6 +308,10 @@ jobs:
       - name: MCP protocol conformance (2026-07-28)
         shell: bash
         run: uv run --no-sync --no-build python tests/test_mcp_protocol.py
+      # A raw client, because the SDK's own refuses to send what this sends.
+      - name: every stdio request gets a reply
+        shell: bash
+        run: uv run --no-sync --no-build python tests/test_stdio_replies.py
       # The result contract, validated rather than described. scripts/check_contract.py (in
       # ci-security) proves the published schema matches the module that generates it; this proves
       # the schema is a loadable JSON Schema 2020-12 document and that real results — every verdict,

@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import anyio
-from mcp.server import CacheHint, MCPServer
+from mcp.server import CacheHint
 from mcp.server.apps import APP_MIME_TYPE
 from mcp.server.mcpserver import Context
 from mcp.types import (
@@ -73,6 +73,7 @@ from . import (
     tracing,
     translation,
     units,
+    wire,
 )
 from . import (
     audit as audit_module,
@@ -487,7 +488,7 @@ _SERVER_ICON = _svg_icon(
 #: `_svg_icon`'s xmlns above.
 _WEBSITE_URL = "https://github.com/The-40-Thieves/codecalc"
 
-mcp = MCPServer(
+mcp = wire.Server(  # an MCPServer whose stdio transport answers every request
     name="codecalc",
     version=__version__,
     icons=[_SERVER_ICON],
@@ -737,12 +738,12 @@ def _coded(fn):
     if inspect.iscoroutinefunction(fn):
         @functools.wraps(fn)
         async def _async(*args, **kwargs):
-            return contract.stamp(errors.ensure_code(await fn(*args, **kwargs)))
+            return wire.encodable(contract.stamp(errors.ensure_code(await fn(*args, **kwargs))))
         return _async
 
     @functools.wraps(fn)
     def _sync(*args, **kwargs):
-        return contract.stamp(errors.ensure_code(fn(*args, **kwargs)))
+        return wire.encodable(contract.stamp(errors.ensure_code(fn(*args, **kwargs))))
     return _sync
 
 
@@ -2718,7 +2719,7 @@ def session_run(session_id: Annotated[str, Field(description="Id of the session 
     # module) stamps a dict result but cannot see inside a list, so the
     # contract stamp has to happen HERE, before wrapping — see `_coded`'s own
     # docstring for the general rule this is an instance of.
-    result = contract.stamp(errors.ensure_code(result))
+    result = wire.encodable(contract.stamp(errors.ensure_code(result)))
     blocks, truncated = _inline_artifact_blocks(session_id, created)
     if truncated:
         result["truncated_inline"] = True
