@@ -106,6 +106,12 @@ def units(label: str, url: str) -> None:
         check(f"{label}: a project has the design's defaults", (row["name"], row["tries_per_job"], row["cost_cap_usd"],
               row["host"], row["expires_at"], row["rules_version"]) == ("p", 5, None, "postgres", None,
               record.RULES_VERSION), f"-> {row}")
+        for path, said in (("./src/a.py", "'src/a.py'"), ("src//a.py", "'src/a.py'"), ("src/./a.py", "'src/a.py'"), ("src/a.py/", "'src/a.py'"),
+                           ("/src/a.py", "folder"), ("src/../a.py", "folder"), ("", "folder"), (".", "folder")):
+            exc = raised(ValueError, record.put_unit, tx, w.project, name="spelled", params=[], returns="int", float_rule=RULE,
+                         file_path=path, git_commit="a" * 40, source_hash="sha256:" + "0" * 64)
+            check(f"{label}: a unit has one spelling of its path, and not {path!r}", exc is not None and said in str(exc), f"-> {exc}")
+        check(f"{label}: ... and none of them was written", tx.value("select count(*) from codecalc.units where name = 'spelled'") == 0)
         check(f"{label}: an unknown project is NotFound",
               raised(errors.NotFound, record.project, tx, uuid.uuid4()) is not None)
         member = tx.row("select * from codecalc.members")

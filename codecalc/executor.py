@@ -115,7 +115,8 @@ def _usable_binary(path: str) -> bool:
 def _rust_binary() -> str | None:
     env = os.environ.get("CODECALC_EXEC_BIN")
     if env and _usable_binary(env):
-        return env
+        # Asked for once, at import. Whoever changes the folder later means the same file.
+        return str(Path(env).absolute())
     return next(filter(_usable_binary, _binary_candidates()), None)
 
 

@@ -235,7 +235,7 @@ bare = rec.record(unit("def f():\n    return 1", ()), [Input([], "edge")])
 check("a function without inputs: nothing to hold back, and the plan says so",
       not any(c.held_back for c in bare.cases) and any("only 0 case(s)" in w for w in bare.warnings), bare)  # fmt: skip
 check("holding nothing back is warned about", any("held_back is 0" in w for w in many.warnings), many.warnings)
-narrow = rec.record(unit('def f(s):\n    if s not in ("a", "b", "c", "0"):\n        raise OSError\n    return s', ("str",), "str"),
+narrow = rec.record(unit('def f(s):\n    if s not in ("a", "b", "c"):\n        raise OSError\n    return s', ("str",), "str"),
                     [Input([c], "edge") for c in "abc"])  # fmt: skip
 check("edge values held back only when there is nothing else, with a warning",
       sum(c.held_back for c in narrow.cases) == 1 and any("easy to guess" in w for w in narrow.warnings)

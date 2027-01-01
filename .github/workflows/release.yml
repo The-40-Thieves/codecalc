@@ -204,7 +204,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ matrix.kind }}" = "musl" ]; then
-            cargo zigbuild --release --target ${{ matrix.rust_target }}
+            cargo zigbuild --release --locked --target ${{ matrix.rust_target }}
           else
             cargo build --release --locked --target ${{ matrix.rust_target }}
           fi

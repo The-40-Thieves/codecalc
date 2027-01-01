@@ -46,6 +46,7 @@ what language it is running.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import math
@@ -53,7 +54,8 @@ import re
 import secrets
 import struct
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from typing import ClassVar
 
@@ -1478,7 +1480,8 @@ class _Result:
     that did not happen. `alone` says the case ran in a program of its own after an
     earlier one stopped or hung. `gap` says why that program's output is not all
     there, and `cut` that it was cut. `unenforced` holds the limits that program
-    was asked for and ran without.
+    was asked for and ran without. `unstarted` says that the caller's code never
+    came as far as its first call; without `wrong`, that need not be its fault.
     """
 
     text: str | None = None
@@ -1489,6 +1492,7 @@ class _Result:
     gap: str = ""
     cut: bool = False
     unenforced: tuple[str, ...] = ()
+    unstarted: bool = False
 
 
 @dataclass(frozen=True)
@@ -1525,9 +1529,26 @@ class _Run:
         return kept or self.raw.get("phase") == "compile" or self.raw.get("stdout_bytes") == 0
 
 
+#: What runs the programs instead of executor.execute, if anything. See `running_with`.
+_execute: ContextVar[Callable[..., dict] | None] = ContextVar("execute", default=None)
+
+
+@contextlib.contextmanager
+def running_with(execute: Callable[..., dict]) -> Iterator[None]:
+    """In this block every program goes to `execute`, called like
+    executor.execute. An owner command hands them to another process this way,
+    because the one that holds the key starts none (project/confined.py)."""
+    before = _execute.set(execute)
+    try:
+        yield
+    finally:
+        _execute.reset(before)
+
+
 def _run(function: _Function, calls: list[list[str]], timeout: int, no_net: bool = False) -> _Run:
     marker = f"codecalc-{secrets.token_hex(16)}"
-    raw = executor.execute(function.language, function.program(calls, marker), timeout=timeout, no_net=no_net)
+    execute = _execute.get() or executor.execute
+    raw = execute(function.language, function.program(calls, marker), timeout=timeout, no_net=no_net)
     stdout = raw.get("stdout") or ""
     if raw.get("output_truncated"):
         # The executor ends a cut stream with "\n...[truncated]". That newline is
@@ -1619,17 +1640,19 @@ def _why_missing(run: _Run, function: _Function) -> _Result:
         return _Result(problem=f"lost this result: {run.gap}")
     if raw.get("timed_out"):
         if raw.get("phase") == "compile":
-            return _Result(problem="ran out of time compiling")
+            return _Result(problem="ran out of time compiling", unstarted=True)
         if function.builder.compiles_when_run and run.never_loaded:
-            return _Result(problem="ran out of time compiling or loading")
+            return _Result(problem="ran out of time compiling or loading", unstarted=True)
         return _Result(problem="timed out")
     if raw.get("error"):
-        return _Result(problem=f"could not be run: {raw['error']!s:.200}")
+        # `was_running`: it was ended from inside, so it had started (project/confined.py).
+        return _Result(problem=f"could not be run: {raw['error']!s:.200}", unstarted=not (run.loaded or raw.get("was_running")))
     if raw.get("ok") and not raw.get("stdout"):
         # _run_side has already tried twice. Silence is not evidence either way.
-        return _Result(problem="succeeded and printed nothing, not even that it had loaded, so its output may be lost")
+        return _Result(problem="succeeded and printed nothing, not even that it had loaded, so its output may be lost",
+                       unstarted=True)
     if not run.loaded:
-        return _Result(problem=_why_not_loaded(raw, function), wrong=True)
+        return _Result(problem=_why_not_loaded(raw, function), wrong=True, unstarted=True)
     return _Result(problem="stopped before returning", wrong=True)
 
 

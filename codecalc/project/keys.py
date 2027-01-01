@@ -510,6 +510,10 @@ class OwnerDatabase:
         than once, so it must have no effect outside the database."""
         return run_past_guests(self._db, work)
 
+    def disconnect(self) -> None:
+        """Until the next `run`. Others can see that a connection exists."""
+        self._db.close()
+
     def remove_guests(self, project_id: UUID, members: Iterable[UUID] | None = None) -> Removed:
         return remove_guests(self._db, project_id, members)
 
@@ -594,7 +598,8 @@ def owner_key(*, stdin: bool = False) -> Iterator[OwnerDatabase]:
     For the commands that a PERSON gives in a process of their own: create or
     migrate a project, add or remove a guest, set or read hidden cases, and
     record.put_unit, add_job and adopt_rules, claims.reopen, withheld, expire and
-    next_check. Not for the server: no tool may call this. In the block no
+    next_check, and owner.py's `judge` and `record`, whose programs another process
+    runs. Not for the server: no tool may call this. In the block no
     program can be started.
 
     TYPING IT IS NOT SAFE where codecalc has run foreign code, and codecalc must

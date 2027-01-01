@@ -134,6 +134,17 @@ class HeldBackBefore(ProjectError):
         self.count = count
 
 
+class ChangedMeanwhile(ProjectError):
+    """The function is not recorded as it was when the person looked. Nothing was
+    saved: a yes to what was shown is no yes to what is there now."""
+
+    code = codes.VALIDATION
+
+    def __init__(self) -> None:
+        super().__init__("somebody else recorded this function meanwhile, so what was shown is out of date. Nothing was "
+                         "saved. Record it again")
+
+
 class ExistingCases(ProjectError):
     """The unit has `count` cases that the plan does not. Saving removes them only
     with `replace_existing=True`."""
@@ -221,6 +232,27 @@ class SavedSplit:
         """And never visible, so agents have not seen it."""
         return self.unit_id is not None and not self.was_shown(text) and (
             _shown_key(self.unit_id, text) in self.held or text in dict(self.hidden))
+
+
+@dataclass(frozen=True)
+class Recorded:
+    """All that `save` would replace, from `recorded`: the settings of the unit and
+    its cases as (hash, encoded input, encoded answer, origin, hidden), in order."""
+
+    unit_id: UUID | None = None
+    source_hash: str = ""
+    position: int = 0
+    depends_on: tuple[UUID, ...] = ()
+    float_rule: FloatRule = FloatRule()  # noqa: RUF009 - frozen, so one shared default is safe
+    #: The rest that a save writes over: the types, the commit, and the two reports.
+    others: tuple[str | None, ...] = ()
+    cases: tuple[tuple[str, str, str, str, bool], ...] = ()
+
+    def besides(self, plan: Plan) -> list[str]:
+        """The cases that are not in the plan, for the PERSON to read: hidden ones too."""
+        planned = {rows.case_hash(c.input, c.expected, c.origin, c.held_back) for c in plan.cases}
+        return [_readable(plan.unit.spec.name, PlannedCase(0, given, answer, origin)) + (" (held back)" if hidden and origin != "trap" else "")
+                for text, given, answer, origin, hidden in self.cases if text not in planned]
 
 
 def _shown_key(unit_id: UUID, text: str) -> str:
@@ -1331,6 +1363,24 @@ def saved_split(tx: Tx, unit: Unit) -> SavedSplit:
                       tuple((row["input"], row["origin"]) for row in hidden), frozenset(row["hash"] for row in held))  # fmt: skip
 
 
+def recorded(tx: Tx, project_id: UUID, file_path: str, name: str) -> Recorded:
+    """What the project holds of this function now. For an owner's key. An empty one if
+    there is none."""
+    found = tx.row("select id, source_hash, position, float_rule, params::text as params, returns, git_commit, "
+                   "not_recordable_reason, unexercised::text as unexercised from codecalc.units "
+                   "where project_id = %s and file_path = %s and name = %s", project_id, file_path, name)  # fmt: skip
+    if found is None:
+        return Recorded()
+    calls = tx.rows("select depends_on from codecalc.unit_dependencies where unit_id = %s order by depends_on", found["id"])
+    cases = tx.rows("select hash, input, expected, origin, false as hidden from codecalc.cases where unit_id = %s union all "
+                    "select hash, input, expected, origin, true from codecalc.hidden_cases where unit_id = %s "
+                    "order by 1", found["id"], found["id"])  # fmt: skip
+    return Recorded(found["id"], found["source_hash"], found["position"], tuple(row["depends_on"] for row in calls),
+                    FloatRule(**found["float_rule"]),
+                    tuple(found[name] for name in ("params", "returns", "git_commit", "not_recordable_reason", "unexercised")),
+                    tuple(tuple(row.values()) for row in cases))
+
+
 def drop_cases(plan: Plan, ids: Iterable[int], *, show_held_back: bool = False) -> Plan:
     """The plan without these cases. Traps are made again from what is left.
     PlanRefused if only held-back ones would be left, unless `show_held_back` says
@@ -1664,7 +1714,7 @@ class Saved:
     removed: int
 
 
-def save(tx: Tx, confirmed: ConfirmedPlan, *, replace_existing: bool = False) -> Saved:
+def save(tx: Tx, confirmed: ConfirmedPlan, *, replace_existing: bool = False, seen: Recorded | None = None) -> Saved:
     """Write the confirmed plan. Never commits. Call it through
     OwnerDatabase.run, or a guest that holds a job locked can keep it out.
 
@@ -1672,6 +1722,8 @@ def save(tx: Tx, confirmed: ConfirmedPlan, *, replace_existing: bool = False) ->
     ExistingCases is raised and nothing is written, unless `replace_existing`.
     AlreadyShown if a case that is to be held back was visible before, and
     HeldBackBefore for the opposite, but for the inputs that the plan names.
+    `seen` is what `recorded` said when the person was shown what would be replaced:
+    ChangedMeanwhile if it is not so any more.
     A changed set of cases makes the unit's matched jobs stale.
     """
     digest = _confirmed.get(confirmed) if type(confirmed) is ConfirmedPlan else None
@@ -1686,6 +1738,11 @@ def save(tx: Tx, confirmed: ConfirmedPlan, *, replace_existing: bool = False) ->
         rows.case_hash(c["input"], c["expected"], c["origin"], c["held_back"]): c for c in content["cases"]
     }  # fmt: skip
     with tx.savepoint():
+        if seen is not None:
+            # As put_unit does first, so nobody else writes to the project's units from here on.
+            tx.execute("select 1 from codecalc.projects where id = %s for no key update", project_id)
+            if recorded(tx, project_id, content["file_path"], content["name"]) != seen:
+                raise ChangedMeanwhile
         # put_unit locks the row, so the count sees what another machine saved a
         # moment ago, and nobody adds a case between the count and the insert.
         unit_id = rows.put_unit(

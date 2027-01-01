@@ -3739,6 +3739,8 @@ def main() -> None:
             "  status [--json]                    session/workspace operational snapshot (read-only)\n"
             "  cleanup [--dry-run|--write] [--include-unmarked]\n"
             "                                      reclaim disk from abandoned session workspaces\n"
+            "  project judge|record [ARGS]        for the owner of a shared project (Linux);\n"
+            "                                      asks for its full key. --help lists ARGS\n"
             "  serve-strict [ARGS]                authenticated HTTP execution service\n"
             "  serve-http [--host H] [--port P] [--oauth-issuer URL]\n"
             "             [--oauth-audience URL] [--oauth-jwks-url URL]\n"
@@ -3789,6 +3791,11 @@ def main() -> None:
         # "the stronger flag wins" rule --deep/--json already follow above.
         raise SystemExit(_cleanup_cmd(write="--write" in rest,
                                       include_unmarked="--include-unmarked" in rest))
+    if len(sys.argv) > 1 and sys.argv[1] == "project":
+        # Only for a person: it asks for the full key of a shared project. Imported
+        # here, so that nothing that serves a client has it.
+        from .project import owner
+        raise SystemExit(owner.main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "serve-strict":
         # the authenticated `/v1` strict execution service — the server
         # half of RemoteStrictExecutionProvider. Its own module and stdlib

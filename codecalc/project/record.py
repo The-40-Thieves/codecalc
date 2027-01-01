@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from decimal import Decimal
+from pathlib import PurePosixPath
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -125,23 +126,30 @@ def adopt_rules(tx: Tx, project_id: UUID) -> bool:
 
 
 def join(tx: Tx, project_id: UUID, *, name: str, kind: Literal["machine", "agent"],
-         languages: dict[str, str], access: Literal["owner", "guest"] = "owner") -> UUID:
+         languages: dict[str, str], access: Literal["owner", "guest"] = "owner", quietly: bool = False) -> UUID:
     """Add a member, or refresh the one with this name. System and codecalc
-    version are filled in here."""
+    version are filled in here. `quietly` leaves last_seen_at of one that is
+    there as it was: every member can read it."""
     uname = platform.uname()
     return tx.value(
-        "insert into codecalc.members (project_id, name, kind, access, system, codecalc_version, languages) "
+        "insert into codecalc.members as m (project_id, name, kind, access, system, codecalc_version, languages) "
         "values (%s, %s, %s, %s, %s, %s, %s::jsonb) on conflict on constraint members_name_unique do update set "
         "kind = excluded.kind, access = excluded.access, db_role = excluded.db_role, system = excluded.system, "
-        "codecalc_version = excluded.codecalc_version, languages = excluded.languages, last_seen_at = now() "
+        "codecalc_version = excluded.codecalc_version, languages = excluded.languages, "
+        "last_seen_at = case when %s then m.last_seen_at else now() end "
         "returning id", project_id, name, kind, access, f"{uname.system} {uname.machine}", __version__,
-        to_json(languages))
+        to_json(languages), quietly)
 
 
 def seen(tx: Tx, member_id: UUID) -> None:
     """Set last_seen_at to the database's time. NotFound if it is gone."""
     if not tx.execute("update codecalc.members set last_seen_at = now() where id = %s", member_id):
         raise NotFound("this machine is no longer a member of the project; join again")
+
+
+def tidy_path(path: str) -> str:
+    """The one spelling of a path that `put_unit` takes: ./a//b.py is a/b.py."""
+    return str(PurePosixPath(path)) if path else path
 
 
 def put_unit(tx: Tx, project_id: UUID, *, name: str, params: Iterable[str], returns: str,
@@ -152,7 +160,14 @@ def put_unit(tx: Tx, project_id: UUID, *, name: str, params: Iterable[str], retu
     replaces the list. For an owner, through OwnerDatabase.run: it writes to the
     unit's jobs, and a guest may hold one of them locked. A changed source also clears not_recordable_reason and
     unexercised, which were measured on the old one. Its cases stay, but nothing
-    of the unit is handed out or matched until they are recorded again."""
+    of the unit is handed out or matched until they are recorded again.
+
+    The path is part of what a unit is known by, so there is one spelling for each:
+    ValueError for any that is not `tidy_path`, or not a path from the repository's folder on."""
+    if file_path in ("", ".") or file_path.startswith("/") or ".." in PurePosixPath(file_path).parts:
+        raise ValueError(f"file_path has to lead from the repository's folder to a file, without ..: not {file_path!r:.200}")
+    if file_path != (tidy := tidy_path(file_path)):
+        raise ValueError(f"file_path has to be written {tidy!r:.200}, not {file_path!r:.200}")
     wanted = list(dict.fromkeys(depends_on))
     # The project first, as in claims._lock: one match or change of calls at a time.
     tx.execute("select 1 from codecalc.projects where id = %s for no key update", project_id)

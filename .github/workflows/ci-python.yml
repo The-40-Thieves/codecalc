@@ -1105,3 +1105,46 @@ jobs:
             passed=$(grep -c '^PASS' "$RUNNER_TEMP/suite.log" || true)
             [ "$passed" -ge 50 ] || { echo "::error::$suite made only $passed checks"; exit 1; }
           done
+      # The commands of a project's owner run ports, and only with the native
+      # executor. Built after the suites above, which test the fallback too.
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: executor
+      - name: the executor for the owner's commands
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path executor/Cargo.toml
+          mkdir -p bin
+          cp executor/target/release/codecalc-exec bin/
+          cc -shared -fPIC -O2 -o bin/blocknet.so executor/blocknet.c
+      # Ubuntu 24.04 restricts the namespaces that these commands need. So they are
+      # tested twice: that they refuse with the setting as it is, and, with it
+      # lifted on this throwaway runner and in this step only, that they work.
+      # That is for a test machine, and no advice for a computer in use.
+      - name: the owner's commands (record, judge) refuse where namespaces are restricted
+        shell: bash
+        env:
+          CODECALC_TEST_CONFINED: refused
+          # A failure, not a skip, once this image does not restrict them any more:
+          # then nothing here would test the refusal.
+          CODECALC_TEST_RESTRICTED: required
+        run: |
+          set -euo pipefail
+          uv run --no-sync --no-build python tests/test_project_owner.py
+      - name: the owner's commands (record, judge) and how they close a program in
+        shell: bash
+        env:
+          # Without Landlock, namespaces or the executor they would skip nearly everything.
+          CODECALC_TEST_CONFINED: required
+        run: |
+          set -euo pipefail
+          setting=kernel.apparmor_restrict_unprivileged_userns
+          before=$(sysctl -n "$setting" 2>/dev/null || true)
+          if [ -n "$before" ]; then
+            trap 'sudo sysctl -w "$setting=$before"' EXIT
+            sudo sysctl -w "$setting=0"
+          fi
+          uv run --no-sync --no-build python tests/test_project_confined.py
+          uv run --no-sync --no-build python tests/test_project_owner.py

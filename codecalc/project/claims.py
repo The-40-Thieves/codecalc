@@ -553,19 +553,36 @@ def next_check(tx: Tx, member_id: UUID) -> Check | None:
     Nothing is reserved: two owners may get the same one, and `submit_check`
     makes that harmless. Picked at random, so that they seldom do, and so that
     one whose code cannot be fetched does not stand in front of the rest."""
+    first, then = _checks(tx, member_id, 1)
+    return next(iter(first or then), None)
+
+
+def all_checks(tx: Tx, member_id: UUID) -> tuple[list[Check], list[Check]]:
+    """Every one that `next_check` could give now, for an owner who makes them
+    together. The second list is those that come only once none of the first is
+    left."""
+    return _checks(tx, member_id, None)
+
+
+def _checks(tx: Tx, member_id: UUID, most: int | None) -> tuple[list[Check], list[Check]]:
     project_id = _owner(tx, member_id)["project_id"]
-    row = _waiting(tx, member_id, set())
-    if row is None:
-        loops = _loops(tx, project_id)
-        row = _waiting(tx, member_id, loops) if loops else None
-    return None if row is None else Check(
+    first = [_check_of(row) for row in _waiting(tx, member_id, set(), most)]
+    if first and most is not None:
+        return first, []
+    loops = _loops(tx, project_id)
+    then = [_check_of(row) for row in _waiting(tx, member_id, loops, most)] if loops else []
+    return first, [check for check in then if check not in first]
+
+
+def _check_of(row: Row) -> Check:
+    return Check(
         job_id=row["id"], unit_id=row["unit_id"], language=row["language"], attempt_id=row["attempt_id"],
         file_path=row["file_path"], git_commit=row["git_commit"], code_hash=row["code_hash"], built_on=row["built_on"],
         reopening=row["reopenings"])
 
 
-def _waiting(tx: Tx, member_id: UUID, ignored: set[tuple[str, str]]) -> Row | None:
-    return tx.row(
+def _waiting(tx: Tx, member_id: UUID, ignored: set[tuple[str, str]], most: int | None) -> list[Row]:
+    return tx.rows(
         "select j.id, j.unit_id, j.language, j.reopenings, a.id as attempt_id, a.file_path, a.git_commit, a.code_hash, "
         "codecalc.ports_below(j.unit_id, j.language) as built_on "
         "from codecalc.members m join codecalc.jobs j on j.project_id = m.project_id "
@@ -578,7 +595,7 @@ def _waiting(tx: Tx, member_id: UUID, ignored: set[tuple[str, str]]) -> Row | No
         "     and (d.unit_id, d.depends_on) not in (select * from unnest(%s::uuid[], %s::uuid[])) "
         "     and not exists (select 1 from codecalc.jobs needed where needed.unit_id = d.depends_on "
         "                        and needed.language = j.language and needed.status = 'matched')) "
-        "order by random() limit 1", member_id, *_columns(ignored))
+        "order by random() limit %s", member_id, *_columns(ignored), most)
 
 
 def submit_check(tx: Tx, member_id: UUID, job_id: UUID, attempt_id: UUID, code_hash: str, run: Run, *,
