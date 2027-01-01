@@ -69,6 +69,20 @@ REMEDIES = {
 }
 
 
+def describe(exc: BaseException) -> str:
+    """The text of an exception, or what its type says when it has none."""
+    text = str(exc)
+    if text.strip():
+        return text
+    if isinstance(exc, ZeroDivisionError):
+        return "division by zero"
+    if isinstance(exc, MemoryError):
+        return "it needs more memory than there is"
+    if type(exc).__name__ == "PrecisionExhausted":  # SymPy's
+        return "a number in it could not be worked out precisely enough"
+    return f"{type(exc).__name__}, with no further explanation"
+
+
 def classify(exc: BaseException) -> str:
     """Map an exception to a code. Pure, and exception-type first.
 

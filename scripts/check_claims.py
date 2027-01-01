@@ -232,10 +232,12 @@ test_files = sorted((REPO / "tests").glob("test_*.py"))
 claimed_files = [int(n) for n in re.findall(r"(\d+) test files", README)]
 if not claimed_files:
     fail("no 'N test files' claim found in README.md — the check matched nothing")
-elif any(c != len(test_files) for c in claimed_files):
-    fail(f"README claims {sorted(set(claimed_files))} test files; tests/ holds {len(test_files)}")
+elif any(not 0 <= len(test_files) - c < 25 for c in claimed_files):
+    # "More than N", not N itself: an exact number is one line that every pull request
+    # with a new test file changes, so each merge broke all the others.
+    fail(f"README claims more than {sorted(set(claimed_files))} test files; tests/ holds {len(test_files)}")
 else:
-    print(f"ok   test files: README and tests/ agree on {len(test_files)}")
+    print(f"ok   test files: README says more than {claimed_files[0]}, tests/ holds {len(test_files)}")
 
 claimed_asserts = [int(n) for n in re.findall(r"\*\*(\d+) assertions\*\*", README)]
 if not claimed_asserts:

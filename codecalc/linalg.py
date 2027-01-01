@@ -216,7 +216,7 @@ def _compute(rows, op: str, notes: list) -> dict:
     try:
         m = sp.Matrix(built)
     except Exception as exc:
-        return errors.error_result(errors.VALIDATION, f"could not build matrix: {exc}")
+        return errors.error_result(errors.VALIDATION, f"could not build matrix: {errors.describe(exc)}")
 
     shape = [n_rows, n_cols]
     try:
@@ -246,9 +246,9 @@ def _compute(rows, op: str, notes: list) -> dict:
                     "eigenvalues": {str(k): int(v) for k, v in eigvals.items()}}
     except _RESOURCE_ERRORS as exc:
         return {"ok": False,
-                "error": f"'{op}' exceeded a resource limit while evaluating: {exc}"}
+                "error": f"'{op}' exceeded a resource limit while evaluating: {errors.describe(exc)}"}
     except Exception as exc:
-        return errors.error_result(errors.VALIDATION, f"'{op}' failed: {exc}")
+        return errors.error_result(errors.VALIDATION, f"'{op}' failed: {errors.describe(exc)}")
 
     # Unreachable: op was checked against _ALL_OPS above.
     return errors.error_result(errors.INTERNAL, f"unhandled op {op!r}")

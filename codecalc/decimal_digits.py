@@ -30,6 +30,8 @@ import math
 import operator
 from fractions import Fraction
 
+from . import whole_numbers
+
 #: The operations that jump, by the name in the parsed expression.
 _JUMPS = {"%": "%", "//": "//", "Mod": "Mod()", "floor": "floor()", "ceiling": "ceiling()",
           "frac": "frac()", "Integer": "Integer()", "gcd": "gcd()", "lcm": "lcm()",
@@ -319,7 +321,7 @@ class Watch:
         self._seen: list = []  # per wrapped call: its arguments and its result
         self._wrong: list[str] = []
         self._unsure: list[str] = []
-        self.names = {"_watch": self._watch, "_mod": operator.mod, "_floordiv": operator.floordiv}
+        self.names = {"_watch": self._watch, "_mod": operator.mod, "_floordiv": whole_numbers.quotient_of}
 
     def _watch(self, _index, _name, _function, /, *args, **kwargs):
         result = _function(*args, **kwargs)
@@ -510,9 +512,10 @@ class _Wrap(ast.NodeTransformer):
         # Not generic_visit: that is one more frame for each level, and a sum
         # that the scan gets through has to get through here.
         node.left, node.right = self.visit(node.left), self.visit(node.right)
-        for kind, name, function in ((ast.Mod, "%", "_mod"), (ast.FloorDiv, "//", "_floordiv")):
-            if isinstance(node.op, kind):
-                return self._wrapped(name, ast.Name(function, ast.Load()), [node.left, node.right], [])
+        if isinstance(node.op, ast.Mod):
+            return self._wrapped("%", ast.Name("_mod", ast.Load()), [node.left, node.right], [])
+        if isinstance(node.op, ast.FloorDiv):
+            return self._wrapped("//", whole_numbers.quotient_call("_floordiv", node), [node.left, node.right], [])
         return node
 
     def visit_Call(self, node):

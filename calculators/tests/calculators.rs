@@ -44,6 +44,21 @@ fn a_threshold_reports_the_shortfall() {
     let out = compare_threshold("1/25", ">", "0.05");
     assert_eq!(out.get("holds"), Some(&false.into()));
     assert_eq!(text(&out, "shortfall"), "1/100");
+    assert_eq!(out.get("exact"), None);
+}
+
+#[test]
+fn a_threshold_on_an_approximated_side_is_not_exact() {
+    let out = compare_threshold("pi", ">", "sin(3)");
+    assert_eq!(out.get("exact"), Some(&false.into()));
+    let names = Value::List(vec!["sin".into(), "pi".into()]);
+    assert_eq!(out.get("approximated"), Some(&names));
+    let note = text(&out, "note");
+    assert_eq!(
+        note,
+        "sin has no exact rational form, and pi is irrational; the values used are binary64 \
+         approximations, so this result is NOT exact"
+    );
 }
 
 #[test]
@@ -145,15 +160,13 @@ fn digits(count: usize, base: u32) -> String {
 }
 
 #[test]
-fn a_long_fraction_is_refused_before_it_is_reduced() {
-    let value = format!("0.{}", digits(200_000, 36));
-    let start = std::time::Instant::now();
-    let out = codecalc_calculators::radix_convert(&value, 36, 2);
-    assert_eq!(text(&out, "code"), "resource_exhausted");
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
-    // A long one whose reduction is cheap still answers.
-    let out = codecalc_calculators::radix_convert(&format!("0.{}", digits(2_000, 36)), 36, 2);
-    assert!(out.is_ok());
+fn digits_to_convert_have_a_limit() {
+    let convert = |count| {
+        let value = format!("0.{}", digits(count, 36));
+        codecalc_calculators::radix_convert(&value, 36, 2)
+    };
+    assert_eq!(text(&convert(9_999), "code"), "resource_exhausted");
+    assert!(convert(9_998).is_ok());
 }
 
 #[test]

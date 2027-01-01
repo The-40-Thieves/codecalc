@@ -3,17 +3,19 @@ import math
 import pathlib
 import re
 import sys
+import time
 from decimal import Decimal, localcontext
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
-from codecalc import exact, logic, server
+from codecalc import errors, exact, logic, server
 
 FAILS = []
 
 
 def check(name, cond, detail=""):
-    print(f"{'PASS' if cond else 'FAIL':4} {name} {detail}")
+    line = f"{'PASS' if cond else 'FAIL':4} {name} {detail}"
+    print(line.encode("ascii", "backslashreplace").decode())  # a Windows console is cp1252
     if not cond:
         FAILS.append(name)
 
@@ -53,7 +55,6 @@ for _expr, _want in (("0xdeadbeef ^ 0xcafebabe", 0xDEADBEEF ^ 0xCAFEBABE),
 # bound is checked before the shift runs. For a non-zero left operand the result
 # has exactly ai.bit_length() + bi bits, so the boundary is exact: `1 << 49999`
 # (50000 bits) fits and `1 << 50000` (50001 bits) does not.
-import time
 from fractions import Fraction
 
 _t0 = time.monotonic()
@@ -88,6 +89,12 @@ check("cmp 1/25 > 0.05 false", r["ok"] and r["holds"] is False and r["shortfall"
 r = exact.compare_threshold("6", ">=", "6")
 check("cmp 6>=6", r["holds"] is True)
 
+for _a, _b in (("1/25", "-10**4299"), ("1e4000/7", "1e-4000/3")):
+    r = exact.compare_threshold(_a, ">", _b)
+    check(f"cmp {_a} > {_b}: a difference too long to print is refused, coded",
+          r["ok"] is False and r.get("code") == "resource_exhausted"
+          and "too large to format" in r["error"], f"-> {str(r)[:160]}")
+
 # percentage
 r = exact.percentage("3", "8")
 check("pct 3/8", r["ok"] and abs(r["percent"] - 37.5) < 1e-6)
@@ -95,6 +102,47 @@ check("pct 3/8", r["ok"] and abs(r["percent"] - 37.5) < 1e-6)
 # EXACT `share` fraction — nothing used to say which of the two was which.
 check("pct discloses percent is rounded, and to how many digits",
       r.get("rounding") == {"percent": 6}, f"-> {r}")
+# A power of ten past 10000 is refused before the number is built, on either
+# side and in either direction. `calculators/` answers all of these the same way.
+for _part, _total in (("1e999999999", "1"), ("1", "1e999999999"), ("-2.5e-999999999", "3"),
+                      ("1e10_001", "3"), ("1e" + "0" * 30 + "10001", "1"),
+                      # int() and Fraction() read the digits of every script.
+                      ("1e" + "\u0660" * 25 + "500000", "1"), ("1", "1e-" + "\uff10" * 25 + "500000"),
+                      ("1e+" + "\uff10" * 25 + "\uff15\uff10\uff10\uff10\uff10\uff10", "1"),
+                      ("1e-" + "\u0660" * 25 + "\u0665\u0660\u0660\u0660\u0660\u0660", "1")):
+    _t0 = time.perf_counter()
+    r = exact.percentage(_part, _total)
+    _dt = time.perf_counter() - _t0
+    check(f"pct refuses {_part[:16]} of {_total}, coded and at once",
+          r["ok"] is False and r.get("code") == "resource_exhausted" and "exponent" in r["error"]
+          and _dt < 0.2, f"-> {_dt:.2f}s {str(r)[:120]}")
+for _part, _total in (("1." + "0" * 3_000_000, "1"), ("1", "9" * 10_001)):
+    _t0 = time.perf_counter()
+    r = exact.percentage(_part, _total)
+    _dt = time.perf_counter() - _t0
+    check(f"pct refuses a text of {max(len(_part), len(_total))} characters, coded and at once",
+          r == errors.error_result(errors.RESOURCE_EXHAUSTED, "a number is too long (max 10000 chars)")
+          and _dt < 0.2, f"-> {_dt:.2f}s {str(r)[:120]}")
+r = exact.percentage("1e" + "\u0660" * 25 + "\u0663", "4e3")
+check("pct reads an exponent in another script's digits", r["ok"] and r["percent"] == 25.0, f"-> {str(r)[:120]}")
+for _part, _total in (("1e5000", "1"), ("1e-4000", "1e4000")):
+    r = exact.percentage(_part, _total)
+    check(f"pct {_part} of {_total}: a result too long to print is refused, coded",
+          r["ok"] is False and r.get("code") == "resource_exhausted", f"-> {str(r)[:120]}")
+r = exact.percentage("1e400", "1")
+check("pct past the largest double is null with a note, and share stays exact",
+      r["ok"] and r["percent"] is None and "note" in r and r["share"] == "1" + "0" * 400 + "/1",
+      f"-> {str(r)[:120]}")
+for _part, _total, _percent in (("1_000", "2_000", 50.0), (" 1e3 ", "4E3", 25.0), ("0e99999", "1", 0.0), ("0e" + "0" * 4300, "1", 0.0),
+                                ("1.5e-2", "3e-2", 50.0), ("1/3", "2/3", 50.0), ("1e-" + "0" * 30 + "2", "0.02", 50.0), (".5", "1.", 50.0)):
+    r = exact.percentage(_part, _total)
+    check(f"pct {_part!r} of {_total!r} = {_percent}",
+          r["ok"] and r["percent"] == _percent and "note" not in r, f"-> {r}")
+for _bad in ("x", "", "1/3e5", "1e5e6", "1 e5", "1e", "1/0", "e99999999", "1__0e99999999",
+             "1e" + "9" * 5000, "0e" + "0" * 4301):
+    r = exact.percentage(_bad, "1")
+    check(f"pct {_bad!r} is not a number", r == {"ok": False, "error": "part and total must be numbers"},
+          f"-> {r}")
 
 # percent_change (GH #329): before/after change, distinct from percentage's
 # PART/TOTAL share. Exact rational relative to abs(from_value) — see
@@ -256,6 +304,31 @@ check("stats mean", r["mean"] == 3.0)
 # sample stdev = sqrt(2.5) = 1.5811; CV = 1.5811/3 = 0.527
 check("stats cv", abs(r["cv"] - 0.527046) < 1e-4)
 
+# A width for `repr` is an answer of that many digits, several times over.
+r = exact.base_repr(-5, 14_000)
+check("base width 14000 is answered", r["ok"] and len(r["two_complement_bin"]) == 14_000)
+for _width in (14_001, 10**6, 10**30):
+    r = exact.base_repr(-5, _width)
+    check(f"base width {_width} is refused, coded",
+          r == errors.error_result(errors.RESOURCE_EXHAUSTED, "width is over the limit of 14000 bits"),
+          f"-> {str(r)[:120]}")
+
+# The time to convert digits grows with the square of their number.
+r = exact.radix_convert("z" * 10_000, 36, 2)
+check("radix takes 10000 characters", r["ok"] and len(r["value"]) == 51_700, f"-> {str(r)[:80]}")
+for _value in ("z" * 10_001, "0." + "1" * 9_999, " " * 10_001):
+    r = exact.radix_convert(_value, 36, 2)
+    check(f"radix refuses {len(_value)} characters, coded",
+          r == errors.error_result(errors.RESOURCE_EXHAUSTED, "value is too long (max 10000 chars)"),
+          f"-> {str(r)[:160]}")
+
+r = exact.data_sizes(10**308)
+check("sizes of 1e308 bytes", r["ok"] and r["decimal"]["KB"] == 1e305, f"-> {str(r)[-160:]}")
+r = exact.data_sizes(10**320)
+check("sizes past the largest double are refused, coded",
+      r == errors.error_result(errors.RESOURCE_EXHAUSTED,
+                               "n is too large: its size in KB is past the largest double"), f"-> {str(r)[:160]}")
+
 # percentiles
 r = exact.percentiles(list(range(1, 101)))
 check("pctl p50 nearest", r["percentiles"]["p50"]["nearest_rank"] == 50)
@@ -286,6 +359,15 @@ def _collision_ref(items, bits):
         x = Decimal(items * items) / (2 * Decimal(2) ** bits)
         return float(1 - (-x).exp())
 
+# A hash of any width is answered without building 2**bits.
+for n, b, want in [(2, 1023, 2.0 ** -1022), (2, 1024, 2.0 ** -1023), (10, 10**12, 0.0), (2, 10**30, 0.0),
+                   (10**200, 8, 1.0), (10**200, 1328, _collision_ref(10**200, 1328))]:
+    _t0 = time.perf_counter()
+    r = exact.collision_prob(n, b)
+    _dt = time.perf_counter() - _t0
+    check(f"collide {n:.0e} items in {b} bits = {want}",
+          r["ok"] and math.isclose(r["probability"], want, rel_tol=1e-12, abs_tol=0) and _dt < 1.0,
+          f"-> {_dt:.2f}s {r['probability']!r}")
 r = exact.collision_prob(1000000, 128)
 check("collide 1e6/128 ~1.4693679385e-27 (#351)",
       math.isclose(r["probability"], 1.4693679385e-27, rel_tol=1e-9, abs_tol=0), f"-> {r['probability']!r}")

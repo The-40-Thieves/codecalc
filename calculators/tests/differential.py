@@ -62,8 +62,6 @@ sys.dont_write_bytecode = True
 
 from codecalc import errors, exact, logic, safe_expr  # noqa: E402
 
-DIGIT_LIMIT = "Exceeds the limit (4300 digits)"
-
 # ───────────────────────────── the Python side ─────────────────────────────
 
 
@@ -147,17 +145,9 @@ def finite(value):
     return True
 
 
-def astronomical(text):
-    found = re.search(r"[eE][+-]?(\d{6,})\s*$", text)
-    return found is not None and Fraction(text[: found.start()] or "0") != 0
-
-
 def run_python(case):
     """The result, or `{"raised": ...}` for a call that has none."""
     tool, args = case
-    if tool == "percentage" and any(map(astronomical, args.values())):
-        # Building 10**999999999 is one C call that no signal interrupts.
-        return {"raised": "Hang", "text": "not run"}
     signal.signal(signal.SIGALRM, _on_alarm)
     # The outer try: the alarm can go off in an except or finally clause below,
     # and a Hang that gets out of a pool worker kills it and stalls the pool.
@@ -513,7 +503,8 @@ def threshold_digits(args, py, rs):
     a, b = Fraction(rs["a"]), Fraction(rs["b"])
     holds = bool(exact._CMP_SYMS[py["op"]](a, b))
     expected = {"ok": True, "a": rs["a"], "b": rs["b"], "op": py["op"], "holds": holds,
-                "difference": str(a - b), "shortfall": None if holds else str(b - a)}  # fmt: skip
+                "difference": str(a - b), "shortfall": None if holds else str(b - a),
+                **{k: py[k] for k in ("exact", "approximated", "note")}}  # fmt: skip
     return worst if same(rs, expected) else None
 
 
@@ -575,20 +566,6 @@ def nulled(value):
     return value if not isinstance(value, float) or math.isfinite(value) else None
 
 
-#: What this crate adds to a percentage whose percent is past the largest double.
-PERCENT_NOTE = (
-    "percent has no finite float representation and is reported as null; share still "
-    "carries the exact value"
-)
-
-
-def infinity_as_null(tool, py, rs):
-    expected = nulled(py)
-    if tool == "percentage":
-        expected["note"] = PERCENT_NOTE
-    return same(expected, rs)
-
-
 def expected_collision(items, bits):
     """The birthday bound for any width, without Python's float overflow."""
     n = int(items)
@@ -622,13 +599,9 @@ def collision_as_expected(args, rs):
 LARGEST = Fraction(sys.float_info.max)
 
 
-def overflow_handled(tool, args, rs):
+def overflow_handled(args, rs):
     """Where Python raised OverflowError: the one answer that is right, or a
     refusal where no answer fits."""
-    if tool == "collision_probability":
-        return collision_as_expected(args, rs)
-    if tool == "data_sizes":
-        return refused(rs, "resource_exhausted") and Fraction(int(args["n"]), 1000) > LARGEST
     nums = args["nums"]
     if not rs.get("ok"):
         # No answer fits only where the sum or the standard deviation does not.
@@ -637,7 +610,7 @@ def overflow_handled(tool, args, rs):
         variance = sum((x - total / len(values)) ** 2 for x in values) / (len(values) - 1)
         return refused(rs, "resource_exhausted") and (abs(total) > LARGEST or variance > LARGEST**2)
     # The same statistics of the numbers scaled down, scaled back up.
-    small = finished(run_python((tool, {"nums": [x / 1024 for x in nums]})))
+    small = finished(run_python(("calc_stats", {"nums": [x / 1024 for x in nums]})))
     if "raised" in small or small.keys() != rs.keys():
         return False
     for key, value in small.items():
@@ -688,16 +661,8 @@ def ascii_only_refusal(tool, args, rs):
     return bad is not None and int(bad[1], 16) > 127
 
 
-#: This crate's refusal of a power of ten that Python builds and cannot print.
+#: Both sides' refusal of a power of ten too large to write out.
 EXPONENT_WORDS = "an exponent over the limit of 10000 is too large to write out"
-
-
-def long_exponent(text):
-    """Whether `text` is a non-zero number times a power of ten past that limit."""
-    found = re.fullmatch(r"\s*[+-]?([\d_]*)\.?([\d_]*)[eE]([+-]?[\d_]+)\s*", text, re.ASCII)
-    if found is None or not (found[1] + found[2]).strip("0_"):
-        return False
-    return abs(int(found[3]) - len(found[2].replace("_", ""))) > 10_000
 
 
 Known = collections.namedtuple("Known", "name test examples")
@@ -706,28 +671,11 @@ Known = collections.namedtuple("Known", "name test examples")
 #: in exactly that way.
 KNOWN = [
     Known(
-        "Python raises on a number too long to print; Rust refuses it",
-        lambda t, a, py, rs: t in ("percentage", "compare_threshold")
-        and raised(py, "ValueError")
-        and DIGIT_LIMIT in py["text"]
-        and refused(rs, "resource_exhausted")
-        and (
-            any(words in str(rs.get("error")) for words in (DIGIT_LIMIT, "too large to format"))
-            or (rs.get("error") == EXPONENT_WORDS and any(map(long_exponent, a.values())))
-        ),
-        [
-            ("percentage", {"part": "1e10001", "total": "3"}),
-            ("percentage", {"part": "1e5000", "total": "1"}),
-            ("compare_threshold", {"a": "1/25", "op": ">", "b": "-10**4299"}),
-        ],
-    ),
-    Known(
         "Python returns inf, which is not JSON; Rust returns null",
-        lambda t, a, py, rs: t in ("percentage", "percentiles", "calc_stats", "float_repr")
+        lambda t, a, py, rs: t in ("percentiles", "calc_stats", "float_repr")
         and not finite(py)
-        and infinity_as_null(t, py, rs),
+        and same(nulled(py), rs),
         [
-            ("percentage", {"part": "1e310", "total": "1"}),
             ("percentiles", {"nums": [1e308, -1e308]}),
             ("calc_stats", {"nums": [1e300, -1e300, 1e-10]}),
             ("float_repr", {"x": 1.7976931348623157e308}),
@@ -735,23 +683,13 @@ KNOWN = [
     ),
     Known(
         "Python raises OverflowError; Rust refuses, or answers if the answer fits",
-        lambda t, a, py, rs: t in ("calc_stats", "data_sizes", "collision_probability")
+        lambda t, a, py, rs: t == "calc_stats"
         and raised(py, "OverflowError")
-        and overflow_handled(t, a, rs),
+        and overflow_handled(a, rs),
         [
             ("calc_stats", {"nums": [1e308, 1e308]}),
             ("calc_stats", {"nums": [1e308, 1e308, -1e308]}),
-            ("data_sizes", {"n": 10**320}),
-            ("collision_probability", {"items": 2, "bits": 1024}),
         ],
-    ),
-    Known(
-        "Python rounds a 1023-bit collision chance down to 0; Rust gives it",
-        lambda t, a, py, rs: t == "collision_probability"
-        and a["bits"] == 1023
-        and py.get("probability") == 0.0
-        and collision_as_expected(a, rs),
-        [("collision_probability", {"items": 2, "bits": 1023})],
     ),
     Known(
         "Python runs out of stack on deep nesting; Rust answers",
@@ -1033,7 +971,7 @@ def forgeries():
         if right not in (None, answer["value"]):
             sys.exit(f"{expr} is no longer {right}: {answer}")
         yield f"a wrong remainder in {expr}", case, {**answer, "value": wrong, "approx": wrong}
-    for text in ("1e5000", "1.5e10001", "1/3", "\u0661e10001"):
+    for text in ("1e5000", "1.5e10001", "1/3"):
         short = ("percentage", {"part": text, "total": "1"})
         yield f"an exponent refusal of {text}", short, EXPONENT_REFUSAL
     sizes = ("data_sizes", {"n": 10**320})
@@ -1472,7 +1410,7 @@ def edge_cases():
         yield "bits", {"mode": "widths", "n": n}
         for align in (None, 0, -1, 1, 3, 8, 4096):
             yield "bits", {"mode": "analysis", "n": n, **({} if align is None else {"align": align})}
-        for width in (None, 0, -8, 1, 2, 8, 16, 32, 64, 128, 1000, 13999, 14000):
+        for width in (None, 0, -8, 1, 2, 8, 16, 32, 64, 128, 1000, 13999, 14000, 14001, 10**30):
             yield "bits", {"mode": "repr", "n": n, **({} if width is None else {"width": width})}
         for op in ["and", "or", "xor", "nand", "nor", "xnor", "not", "shl", "shr", "sar", "rol", "ror", "XOR", "", "add"]:
             for b in (None, 0, 1, 7, 8, 9, 63, 64, 65, 256, -1, 2**70):
@@ -1496,6 +1434,8 @@ def edge_cases():
     for value, a, b in RADIX:
         yield "radix_convert", {"value": value, "from_base": a, "to_base": b}
     yield "radix_convert", {"value": "12.5"}
+    for value in ["7" * 10_000, "7" * 10_001, "0." + "1" * 9_999]:
+        yield "radix_convert", {"value": value, "from_base": 10, "to_base": 32}
     for text in BOOLEANS:
         yield "truth_table", {"expression": text}
     # Refused, and last digits that depend on the machine's libm: see honest().
@@ -1505,7 +1445,13 @@ def edge_cases():
     for expr in ["1 << expm1(49)", "2**expm1(49)", "((atanh(0.5)-atanh(0.51))*10**30)%7", "(expm1(49)+asin(sin(pi/2)))%7"]:
         yield "calc_exact", {"expr": expr}
     yield "compare_threshold", {"a": "1 << expm1(49)", "op": ">", "b": "1"}
-    for text in ["0e10001", "-0e10001", "+0e+10001", "0e-10001", "-0.000e-20000", "0.0e123456"]:
+    for text in ["1e" + "0" * 30 + "10001", "1e-" + "0" * 30 + "5", "1e" + "9" * 5000, "9" * 10_000, "9" * 10_001,
+                 "1." + "0" * 9_998, "1." + "0" * 9_999, "x" * 10_001]:  # fmt: skip
+        yield "percentage", {"part": text, "total": "3"}
+        yield "percentage", {"part": "3", "total": text}
+        yield "percentage", {"part": text, "total": "x"}
+    for text in ["0e10001", "-0e10001", "+0e+10001", "0e-10001", "-0.000e-20000", "0.0e123456",
+                 "0e" + "0" * 4300, "0e" + "0" * 4301, "0e" + "9" * 5000, "1e" + "0" * 4301]:
         yield "percentage", {"part": text, "total": "1"}
         yield "percentage", {"part": "1", "total": text}
         yield "percent_change", {"from_value": "1", "to_value": text}

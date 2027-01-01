@@ -10,6 +10,8 @@ mod parse;
 pub(crate) mod screen;
 mod token;
 
+use std::collections::BTreeSet;
+
 use crate::errors::{self, Code, Refusal};
 use crate::pyfmt;
 use crate::ratio::{Budget, Ratio};
@@ -100,9 +102,6 @@ pub fn calc_exact(expr: &str) -> Object {
             out.set("ok", true);
             out.set("value", *b);
             out.set("type", "bool");
-            if !exact {
-                out.set("exact", false);
-            }
         }
         Val::Num(n) => {
             let Ok(value) = n.text() else {
@@ -117,24 +116,22 @@ pub fn calc_exact(expr: &str) -> Object {
             out.set("type", "rational");
         }
     }
-    disclose(&outcome, &mut out);
+    disclose(&outcome.floats, &outcome.consts, &mut out);
     out
 }
 
 /// `_disclosure`.
-fn disclose(outcome: &Outcome, out: &mut Object) {
-    let (floats, consts) = (&outcome.floats, &outcome.consts);
+fn disclose(floats: &BTreeSet<&str>, consts: &BTreeSet<&str>, out: &mut Object) {
     if floats.is_empty() && consts.is_empty() {
         return;
     }
+    out.set("exact", false);
     let names = floats.iter().chain(consts);
     out.set(
         "approximated",
         names.map(|n| (*n).into()).collect::<Vec<_>>(),
     );
-    let join = |names: &std::collections::BTreeSet<&str>| {
-        names.iter().copied().collect::<Vec<_>>().join(", ")
-    };
+    let join = |names: &BTreeSet<&str>| names.iter().copied().collect::<Vec<_>>().join(", ");
     out.set(
         "note",
         if consts.is_empty() {
@@ -143,10 +140,17 @@ fn disclose(outcome: &Outcome, out: &mut Object) {
                  binary64 approximation, so this result is NOT exact",
                 join(floats)
             )
-        } else {
+        } else if floats.is_empty() {
             format!(
                 "{} is irrational; the value used is the exact rational form of its binary64 \
                  approximation, so this result is NOT exact",
+                join(consts)
+            )
+        } else {
+            format!(
+                "{} has no exact rational form, and {} is irrational; the values used are \
+                 binary64 approximations, so this result is NOT exact",
+                join(floats),
                 join(consts)
             )
         },
@@ -190,7 +194,7 @@ pub fn compare_threshold(a: &str, op: &str, b: &str) -> Object {
         other => other,
     };
     let (left, right) = match (side(a), side(b)) {
-        (Ok(l), Ok(r)) => (l.value, r.value),
+        (Ok(l), Ok(r)) => (l, r),
         (l, r) => {
             let say = |x: &Result<Outcome, Failure>| match x {
                 Ok(_) => "None".to_owned(),
@@ -199,7 +203,10 @@ pub fn compare_threshold(a: &str, op: &str, b: &str) -> Object {
             return errors::uncoded(format!("left: {}; right: {}", say(&l), say(&r)));
         }
     };
-    let (Val::Num(left), Val::Num(right)) = (left, right) else {
+    // A verdict on an approximated side is approximate too.
+    let floats = left.floats.union(&right.floats).copied().collect();
+    let consts = left.consts.union(&right.consts).copied().collect();
+    let (Val::Num(left), Val::Num(right)) = (left.value, right.value) else {
         return errors::uncoded("operands must be numeric");
     };
     let holds = test(&left, &right);
@@ -218,7 +225,10 @@ pub fn compare_threshold(a: &str, op: &str, b: &str) -> Object {
         Ok(())
     };
     match fill() {
-        Ok(()) => out,
+        Ok(()) => {
+            disclose(&floats, &consts, &mut out);
+            out
+        }
         Err(r) => errors::coded(Code::ResourceExhausted, r.message),
     }
 }

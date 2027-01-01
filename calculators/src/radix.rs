@@ -14,6 +14,8 @@ const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 const TERMINATING_DIGITS: usize = 100;
 /// Fraction digits written when it does not.
 const REPEATING_DIGITS: usize = 64;
+/// The longest value, `_MAX_RADIX_LEN` in Python.
+const MAX_LENGTH: usize = 10_000;
 
 /// Converts a number between bases 2 to 36, fraction included. A fraction
 /// that never ends in the new base is cut short, ends in `…` and is flagged.
@@ -27,6 +29,11 @@ pub fn radix_convert(value: &str, from_base: i64, to_base: i64) -> Object {
 }
 
 fn convert(value: &str, from: u32, to: u32) -> Result<Object, Refusal> {
+    if value.chars().count() > MAX_LENGTH {
+        return Err(Refusal::ceiling(format!(
+            "value is too long (max {MAX_LENGTH} chars)"
+        )));
+    }
     let text = pyfmt::strip(value).to_lowercase();
     let (negative, text) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
