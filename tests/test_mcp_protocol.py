@@ -24,20 +24,25 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import itertools
 import pathlib
 import sys
+import time
+import types
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+import anyio
 from mcp import Client
 from mcp.client.subscriptions import ResourcesListChanged, ResourceUpdated
 from mcp.server.context import ServerRequestContext
+from mcp.shared.exceptions import MCPError
 from mcp.types import ResourceTemplateReference
 
 from codecalc import mcp_middleware, server
-from codecalc.mcp_middleware import DEFAULT_TIMEOUT_SECONDS, TOOL_TIMEOUTS, timeout_middleware
+from codecalc.mcp_middleware import DEFAULT_TIMEOUT_SECONDS, TOOL_TIMEOUT_ERROR, TOOL_TIMEOUTS, timeout_middleware
 
 EXPECTED_PROTOCOL = "2026-07-28"
 
@@ -54,7 +59,7 @@ class _FakeAsyncio:
     """Stand-in for the `asyncio` name inside mcp_middleware's module globals.
 
     Swapped in for the duration of one call, so the `timeout=` argument
-    `asyncio.wait_for` was actually called with can be captured directly —
+    `asyncio.wait` was actually called with can be captured directly —
     without waiting out a real 20s or 900s deadline, and without touching the
     real `asyncio` module that the rest of this suite's event loop still needs
     (this only rebinds the NAME `asyncio` resolves to inside
@@ -64,14 +69,17 @@ class _FakeAsyncio:
     def __init__(self) -> None:
         self.captured: list[float] = []
 
-    async def wait_for(self, coro, timeout):
+    def __getattr__(self, name: str):
+        return getattr(asyncio, name)
+
+    async def wait(self, tasks, timeout=None):
         self.captured.append(timeout)
-        return await coro
+        return await asyncio.wait(tasks)
 
 
 async def _drive_timeout_middleware(tool_name: str) -> float:
     """Run a real `tools/call` for `tool_name` through timeout_middleware and
-    return the `timeout=` it actually handed to `asyncio.wait_for`."""
+    return the `timeout=` it actually handed to `asyncio.wait`."""
     fake = _FakeAsyncio()
     real_asyncio = mcp_middleware.asyncio
     mcp_middleware.asyncio = fake
@@ -91,6 +99,36 @@ async def _drive_timeout_middleware(tool_name: str) -> float:
     finally:
         mcp_middleware.asyncio = real_asyncio
     return fake.captured[0]
+
+
+async def _call_that_goes_on(*, deadline: float, seconds: float,
+                             caller_leaves: bool = False) -> tuple[float, object]:
+    """How long the middleware took over a call that takes no notice of being
+    cancelled, and what it answered."""
+    async def call_next(_ctx):
+        until = time.monotonic() + seconds
+        with anyio.CancelScope(shield=True):
+            while (left := until - time.monotonic()) > 0:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.sleep(left)
+        return {"ok": True}
+
+    ctx = types.SimpleNamespace(method="tools/call", params={"name": "matrix"})
+    limit, TOOL_TIMEOUTS["matrix"] = TOOL_TIMEOUTS["matrix"], deadline
+    started = time.monotonic()
+    try:
+        if caller_leaves:
+            call = asyncio.ensure_future(timeout_middleware(ctx, call_next))
+            await asyncio.sleep(0.1)
+            call.cancel()
+            outcome: object = await call
+        else:
+            outcome = await timeout_middleware(ctx, call_next)
+    except (MCPError, asyncio.CancelledError) as exc:
+        outcome = exc
+    finally:
+        TOOL_TIMEOUTS["matrix"] = limit
+    return time.monotonic() - started, outcome
 
 
 async def main() -> None:
@@ -379,10 +417,23 @@ async def main() -> None:
     # own comment on TOOL_TIMEOUTS explains why; scripts/check_tool_dispatch.py
     # is the structural gate on the precondition).
     # This drives a real tools/call through timeout_middleware and asserts the
-    # limit that was ACTUALLY handed to asyncio.wait_for.
+    # limit that was ACTUALLY handed to asyncio.wait.
     applied = await _drive_timeout_middleware("calc_exact")
     check("calc_exact's applied deadline is its 20s entry, not the 900s default",
           applied == TOOL_TIMEOUTS["calc_exact"] == 20, f"-> {applied}")
+
+    # And that it holds for a call that does not end when it is cancelled. A tool's
+    # thread is such a call from anyio 4.17 on; this one is with any version.
+    took, outcome = await _call_that_goes_on(deadline=0.3, seconds=3)
+    check("the deadline answers while the call is still going on",
+          getattr(outcome, "code", None) == TOOL_TIMEOUT_ERROR and took < 2, f"-> {took:.1f}s {outcome!r}")
+    grace, mcp_middleware.CANCEL_GRACE_SECONDS = mcp_middleware.CANCEL_GRACE_SECONDS, 0.3
+    try:
+        took, outcome = await _call_that_goes_on(deadline=30, seconds=3, caller_leaves=True)
+    finally:
+        mcp_middleware.CANCEL_GRACE_SECONDS = grace
+    check("a cancelled call gets a moment to end, and is not waited for without a limit",
+          isinstance(outcome, asyncio.CancelledError) and took < 2, f"-> {took:.1f}s {outcome!r}")
 
     applied = await _drive_timeout_middleware("not_a_registered_tool")
     check("a tool with no TOOL_TIMEOUTS entry gets the 900s default",
