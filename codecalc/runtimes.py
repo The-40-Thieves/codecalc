@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 from dataclasses import dataclass
 
@@ -103,7 +102,10 @@ class _RunResult:
 
 def _run(cmd: list[str], timeout: int = 60) -> _RunResult:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        exe = registry.program(cmd[0], registry.server_which)
+        env = {**os.environ, registry.NO_CURRENT_FOLDER: "1"} if os.name == "nt" else None
+        p = subprocess.run([exe, *cmd[1:]], capture_output=True, text=True,
+                           timeout=timeout, env=env)
         return _RunResult(True, (p.stdout or "") + (p.stderr or ""), p.returncode)
     except FileNotFoundError as exc:
         return _RunResult(False, "", None, f"{cmd[0]}: not found ({exc})")
@@ -229,7 +231,7 @@ def _apt_names(output: str) -> set[str]:
 
 
 def _on_path(exe: str) -> bool:
-    return shutil.which(exe) is not None
+    return registry.server_which(exe, batch=False) is not None
 
 
 def _check_apt() -> dict[str, dict]:

@@ -126,7 +126,10 @@ ns = {"__name__": "__main__", "__builtins__": __builtins__}
 def _read_capped(fh) -> tuple[str, bool]:
     """Read a capture file, capped, reporting whether anything was dropped."""
     fh.seek(0)
-    data = fh.read(MAX_OUTPUT_BYTES + 1)
+    return _capped(fh.read(MAX_OUTPUT_BYTES + 1))
+
+
+def _capped(data: bytes) -> tuple[str, bool]:
     truncated = len(data) > MAX_OUTPUT_BYTES
     if truncated:
         data = data[:MAX_OUTPUT_BYTES]
@@ -199,12 +202,15 @@ for _line in _requests:
     stderr_s, err_trunc = _read_capped(err_f)
     out_f.close()
     err_f.close()
+    if not stderr_s and err:
+        # Cut first: a character is at least one byte, so this is always enough.
+        stderr_s, err_trunc = _capped(err[:MAX_OUTPUT_BYTES + 1].encode("utf-8", "replace"))
 
     _respond({
         "id": req_id,
         "ok": ok,
         "stdout": stdout_s,
-        "stderr": stderr_s or err,
+        "stderr": stderr_s,
         "exit_code": 0 if ok else 1,
         "output_truncated": out_trunc or err_trunc,
         "verdict": "OLE" if (out_trunc or err_trunc) else ("OK" if ok else "RTE"),

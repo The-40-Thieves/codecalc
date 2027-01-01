@@ -26,7 +26,6 @@ pub fn data_sizes(n: &BigInt) -> Object {
     let binary = scale(1024, ["KiB", "MiB", "GiB", "TiB"]);
     let decimal = scale(1000, ["KB", "MB", "GB", "TB"]);
     let (Some(binary), Some(decimal)) = (binary, decimal) else {
-        // Python raises OverflowError here.
         return errors::coded(
             Code::ResourceExhausted,
             "n is too large: its size in KB is past the largest double",

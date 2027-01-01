@@ -31,10 +31,12 @@ the parent's wall clock like any other overrun, which is the property this
 module exists to provide.
 
 WINDOWS HAS NO FORK.
-There is no equivalent that avoids the import cost, so the call runs in-process
-and the result says so in `unenforced`, in the same vocabulary the executor
-uses for a ceiling it could not apply. Reporting a bound that is not there
-would be the failure this repository keeps correcting.
+The call runs in one warm worker process instead, held by a Job Object, and is
+refused where the job cannot be had. Only a function that the worker may not run
+(`_SPAWN_ALLOWED_MODULES`; none of the tools) runs in-process, and its result
+says so in `unenforced`, in the same vocabulary the executor uses for a ceiling
+it could not apply. Reporting a bound that is not there would be the failure
+this repository keeps correcting.
 """
 
 from __future__ import annotations
@@ -55,7 +57,7 @@ from pathlib import Path
 from time import monotonic as _monotonic
 from time import sleep as _sleep
 
-from . import errors
+from . import errors, rlimits
 
 #: Serialises forks from this module. See the threading note above. Also held by
 #: `solver_process` while it starts a worker: a child forked in the middle of that
@@ -172,6 +174,11 @@ def _assign_windows_job(job: int | None, proc: subprocess.Popen) -> bool:
     return bool(_win_kernel32().AssignProcessToJobObject(job, int(proc._handle)))
 
 
+def _needs_windows_job() -> bool:
+    """Whether a worker without a job would have no memory limit."""
+    return os.name == "nt"
+
+
 def _terminate_windows_job(job: int | None) -> None:
     if os.name != "nt" or not job:
         return
@@ -210,25 +217,47 @@ def _spawn_command() -> list[str]:
             FIND_PACKAGE + "from codecalc._guarded_worker import main; main()", _REPO_PARENT]
 
 
+def without_launcher(command: list[str], env: dict[str, str]) -> None:
+    """Start the real interpreter, not the python.exe of a virtual environment.
+
+    On Windows that one starts the interpreter as a process of its own, which
+    could be running before the first is in the job, and so outlive it. The
+    variable tells the interpreter which environment it belongs to;
+    `multiprocessing` does the same.
+    """
+    base = getattr(sys, "_base_executable", None) or sys.executable
+    if command[0] == sys.executable and os.path.normcase(base) != os.path.normcase(sys.executable):
+        command[0] = base
+        env["__PYVENV_LAUNCHER__"] = sys.executable
+
+
 class _SpawnWorker:
     """Single warm subprocess worker with Job Object / process-group kill bounds."""
 
     def __init__(self, memory_mb: int) -> None:
         self.memory_mb = memory_mb
-        argv = _spawn_command()
+        argv, env = _spawn_command(), dict(os.environ)
+        if _needs_windows_job():
+            without_launcher(argv, env)
         if os.name == "nt":
             self.proc = subprocess.Popen(  # nosec B603  # nosemgrep
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                shell=False, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                shell=False, env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
             )
         else:
             self.proc = subprocess.Popen(  # nosec B603  # nosemgrep
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                shell=False, start_new_session=True,
+                shell=False, env=env, start_new_session=True,
             )
         self.job = _create_windows_job(memory_mb)
-        _assign_windows_job(self.job, self.proc)
+        if not _assign_windows_job(self.job, self.proc) and _needs_windows_job():
+            _terminate_windows_job(self.job)
+            self.job = None
+            self._ended = threading.Event()
+            self.kill()
+            raise OSError(f"its memory limit of {memory_mb}MB could not be set")
         self._lines: queue.Queue[bytes] = queue.Queue()
+        self._ended = threading.Event()
         self._reader = threading.Thread(target=self._drain_stdout, daemon=True)
         self._reader.start()
 
@@ -240,15 +269,20 @@ class _SpawnWorker:
                 for line in self.proc.stdout:
                     self._lines.put(line)
         finally:
+            self._ended.set()
             self._lines.put(b"")
 
     def alive(self) -> bool:
-        return self.proc.poll() is None and self.proc.stdin is not None
+        # Its output ending is the sign, not `poll()`: that collects a worker
+        # that has ended, and `kill` still has to signal its group.
+        return not self._ended.is_set() and self.proc.stdin is not None
 
     def kill(self) -> None:
+        """End the worker and its process group, then collect it. In that order:
+        once it is collected, the system may give its number to another process."""
         _terminate_windows_job(self.job)
         self.job = None
-        if os.name != "nt":
+        if os.name != "nt" and self.proc.returncode is None:
             with contextlib.suppress(OSError):
                 os.killpg(self.proc.pid, signal.SIGKILL)
         for stream in (self.proc.stdin, self.proc.stdout):
@@ -275,7 +309,7 @@ def _get_spawn_worker(memory_mb: int) -> _SpawnWorker:
     if _SPAWN_WORKER is not None:
         if _SPAWN_WORKER.alive() and _SPAWN_WORKER.memory_mb == memory_mb:
             return _SPAWN_WORKER
-        _SPAWN_WORKER.kill()
+        _shutdown_spawn_worker()
     _SPAWN_WORKER = _SpawnWorker(memory_mb)
     return _SPAWN_WORKER
 
@@ -288,7 +322,10 @@ def _run_spawned(fn, args: tuple, kwargs: dict, cpu_seconds: int,
         "args": list(args), "kwargs": kwargs,
     }).encode("utf-8") + b"\n"
     with _SPAWN_LOCK:
-        worker = _get_spawn_worker(memory_mb)
+        try:
+            worker = _get_spawn_worker(memory_mb)
+        except OSError as exc:
+            return errors.error_result(errors.INTERNAL, f"the symbolic worker did not start: {exc}")
         cpu_start = _windows_proc_cpu_seconds(worker.proc)
         deadline = _monotonic() + wall_seconds
         try:
@@ -364,9 +401,8 @@ _OOM_PAYLOAD = json.dumps(errors.error_result(
     errors.RESOURCE_EXHAUSTED, "expression exhausted the memory ceiling"))
 
 
-def _child(write_fd: int, fn, args: tuple, kwargs: dict,
-           cpu_seconds: int, memory_mb: int) -> None:
-    """Run `fn` under rlimits and write its result back as JSON. Never returns.
+def _child(write_fd: int, fn, args: tuple, kwargs: dict, limits: rlimits.ChildLimits) -> None:
+    """Run `fn` under `limits` and write its result back as JSON. Never returns.
 
     Every exception is caught, including the ones nobody predicted. That is the
     point of running here rather than in the parent: `nextprime(100)` raised
@@ -375,18 +411,9 @@ def _child(write_fd: int, fn, args: tuple, kwargs: dict,
     objects rather than expressions. A guard that only caught the failures
     already known would not have contained that one.
     """
-    import resource
-
-    try:
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
-        if memory_mb > 0:
-            as_bytes = memory_mb * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (as_bytes, as_bytes))
-    except (ValueError, OSError):
-        # A ceiling that could not be set is reported by the parent as
-        # unenforced rather than silently skipped — but only the wall clock is
-        # truly load-bearing, and that one is the parent's.
-        pass
+    # One that could not be set is reported by the parent. Only the wall clock is
+    # truly load-bearing, and that one is the parent's.
+    limits()
 
     try:
         payload = json.dumps({"ok": True, "value": fn(*args, **kwargs)})
@@ -436,12 +463,25 @@ def run_guarded(fn, *args, cpu_seconds: int = DEFAULT_CPU_SECONDS,
                 errors.classify(exc), f"{type(exc).__name__}: {exc}"[:2000],
                 unenforced=[UNENFORCED_NO_FORK])
 
+    wanted = {"cpu_seconds": cpu_seconds}
+    if memory_mb > 0:
+        wanted["memory_bytes"] = memory_mb * 1024 * 1024
+    limits = rlimits.ChildLimits(**wanted)
+    outcome = _run_forked(fn, args, kwargs, limits, cpu_seconds, memory_mb, wall_seconds)
+    notes = limits.unenforced()
+    return {**outcome, "unenforced": notes} if notes else outcome
+
+
+def _run_forked(fn, args: tuple, kwargs: dict, limits: rlimits.ChildLimits,
+                cpu_seconds: int, memory_mb: int, wall_seconds: float) -> dict:
+    """`run_guarded` in a forked child under `limits`. The other numbers are for
+    the clock and the messages."""
     read_fd, write_fd = os.pipe()
     with FORK_LOCK:
         pid = os.fork()
         if pid == 0:
             os.close(read_fd)
-            _child(write_fd, fn, args, kwargs, cpu_seconds, memory_mb)
+            _child(write_fd, fn, args, kwargs, limits)
             # unreachable: _child always _exits
 
     os.close(write_fd)

@@ -20,11 +20,22 @@ pub(crate) fn rounding(fields: &[&str]) -> Object {
     out
 }
 
+/// The longest `part` or `total`, `_MAX_NUMBER_LEN` in Python.
+const MAX_NUMBER_LEN: usize = 10_000;
+
 /// The exact share and the percentage of `part / total`. Both are numbers as
 /// text: `"3"`, `"0.25"`, `"1/3"` or `"1e6"`.
 #[must_use]
 pub fn percentage(part: &str, total: &str) -> Object {
-    let (part, total) = match (Ratio::parse(part), Ratio::parse(total)) {
+    let read = |text: &str| {
+        if text.chars().count() > MAX_NUMBER_LEN {
+            return Err(Refusal::ceiling(format!(
+                "a number is too long (max {MAX_NUMBER_LEN} chars)"
+            )));
+        }
+        Ratio::parse(text)
+    };
+    let (part, total) = match (read(part), read(total)) {
         (Ok(None), _) | (_, Ok(None)) => {
             return errors::uncoded("part and total must be numbers");
         }
@@ -47,8 +58,6 @@ fn share(part: &Ratio, total: &Ratio) -> Result<Object, Refusal> {
     out.set("percent", percent);
     out.set("rounding", rounding(&["percent"]));
     if !percent.is_finite() {
-        // DIFFERS from Python, which returns a bare `inf` that is not JSON.
-        // This is what `percent_change` already does there.
         out.set(
             "note",
             "percent has no finite float representation and is reported as null; share still \
