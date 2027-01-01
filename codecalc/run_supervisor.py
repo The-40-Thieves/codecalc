@@ -17,7 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from . import contract, errors, executor
+from . import capabilities, contract, errors, executor
 from .providers import (
     ComputationSpec,
     ExecutionProvider,
@@ -26,6 +26,7 @@ from .providers import (
     UnknownProvider,
     UnsupportedCapability,
     attach_receipt,
+    raised_result,
 )
 
 #: Non-terminal states: a run in one of these may still produce a result, so
@@ -751,7 +752,7 @@ class RunSupervisor:
 
                 def work() -> dict:
                     run.started.set()
-                    return operation(*arguments)
+                    return capabilities.run_decided(capability_decision, operation, *arguments)
 
                 run.future = self._pool.submit(work)
             except Exception as failure:
@@ -909,9 +910,7 @@ class RunSupervisor:
         """A terminal, coded failure for a run whose future raised (F1).
 
         Stamped and coded so run_inspect returns the same error contract every
-        other failure does. `provider_error` carries the exception's own stable
-        `code` where it has one (UnsupportedCapability, ProviderOperationFailure)
-        and its type name otherwise.
+        other failure does, by the function the synchronous paths use.
 
         `CodedRunFailure` is the one exception type this does NOT wrap: its
         `result` IS already a stamped, coded failure (a refused/failed
@@ -923,13 +922,8 @@ class RunSupervisor:
         """
         if isinstance(exc, CodedRunFailure):
             return contract.stamp(dict(exc.result))
-        return contract.stamp(errors.error_result(
-            errors.INTERNAL,
-            f"background run failed: {exc}",
-            provider_error=getattr(exc, "code", None) or type(exc).__name__,
-            requested_provider=run.handle.provider_id,
-            run_id=run.handle.run_id,
-        ))
+        return raised_result(exc, run.handle.provider_id, run.capability_decision,
+                             what="background run", run_id=run.handle.run_id)
 
     def _reap_completed_locked(self) -> None:
         """Collect any run whose future is already done (F5). Caller holds
@@ -966,7 +960,9 @@ class RunSupervisor:
         try:
             run.future.result(timeout=timeout)
         except TimeoutError:
-            raise TimeoutError(f"run {run_id!r} did not finish before wait timeout") from None
+            # One that the provider raised is the run's own end, as below.
+            if not run.future.done():
+                raise TimeoutError(f"run {run_id!r} did not finish before wait timeout") from None
         except Exception:
             # F1 (cross-vendor): block until the future settles, but do NOT
             # re-raise its body's exception here — `_collect()` below (under the

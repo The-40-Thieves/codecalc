@@ -442,12 +442,15 @@ jobs:
       # alongside the other protocol-neutral policy suites. The network-policy
       # suite deliberately covers BOTH a network-controlling provider and one
       # that cannot enforce no_net, so the python-fallback matrix job exercises
-      # the fail-open-but-disclosed branch the native backend never takes.
+      # the disclosure that the native backend never makes. The tool suite calls
+      # every tool under each policy; it runs again beside the sandbox suites,
+      # where the native executor can keep a program from the network.
       - name: capability broker, network policy, and audit stream
         shell: bash
         run: |
           uv run --no-sync --no-build python tests/test_capability_broker.py
           uv run --no-sync --no-build python tests/test_network_policy.py
+          uv run --no-sync --no-build python tests/test_tool_network_policy.py
           uv run --no-sync --no-build python tests/test_audit_log.py
       # CODECALC_TOOLS group filtering. Protocol-neutral (spawns
       # `python -c` importing codecalc.server under a controlled environment,
@@ -551,7 +554,7 @@ jobs:
       # than in the sandbox job.
       - name: absent-input regressions
         run: uv run --no-sync --no-build python tests/test_absent_input_sweep.py
-      - name: wired unit & regression suites (bits/symbolic, reachability, confirmation, deps, matrix, mcpb, snapshot, setup, trace)
+      - name: wired unit & regression suites (bits/symbolic, reachability, confirmation, deps, guarded worker, matrix, mcpb, snapshot, setup, trace)
         shell: bash
         run: |
           set -euo pipefail
@@ -563,6 +566,7 @@ jobs:
             tests/test_confirmation_gate.py \
             tests/test_decimal_digits.py \
             tests/test_dependencies.py \
+            tests/test_guarded_worker.py \
             tests/test_matrix.py \
             tests/test_mcpb_manifest.py \
             tests/test_plan_order.py \
@@ -997,6 +1001,11 @@ jobs:
       # which is why it lives here rather than the stdlib-only ci-security gates.
       - name: tool groups (CODECALC_TOOLS invariant)
         run: uv run --no-sync --no-build python scripts/check_tool_groups.py
+      # Every tool under each capability policy, with the native executor: its
+      # programs run without the network.
+      - name: every tool follows the network policy
+        shell: bash
+        run: uv run --no-sync --no-build python tests/test_tool_network_policy.py
       # LAST STEP IN THE JOB, deliberately. The fork-bomb assertions are the only
       # destructive thing here: they drive the process count to the limit, and on
       # a 3-core macOS runner the reaping is slow enough that the NEXT step's

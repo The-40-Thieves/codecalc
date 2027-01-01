@@ -1,7 +1,23 @@
 # The codecalc result contract
 
-**Current version: `1.27.0`** · Schema: [`result-v1.schema.json`](result-v1.schema.json) ·
+**Current version: `1.28.0`** · Schema: [`result-v1.schema.json`](result-v1.schema.json) ·
 Source of truth: [`codecalc/contract.py`](../../codecalc/contract.py)
+
+`1.28.0` is a MINOR bump over `1.27.0`, additively: new values in `unenforced`, and
+values that were the native executor's alone now appear on more results. No field was
+added or removed and no enum changed.
+
+* **`cpu_limit_not_set`, `memory_limit_not_set`, `file_size_limit_not_set`,
+  `open_file_limit_not_set`, `process_limit_not_set` and `core_dump_limit_not_set`**:
+  the operating system refused that limit, and the program ran without it. The other
+  limits still apply. Reported by the Python fallback, by session workers and, for
+  CPU time and memory, by the symbolic tools.
+* **`cpu_limit_clamped_to_hard_rlimit`, `memory_limit_clamped_to_hard_rlimit`,
+  `file_size_limit_clamped_to_hard_rlimit` and `process_limit_clamped_to_hard_rlimit`**
+  come from those three as well: the server itself runs under a lower limit, and that
+  one applies.
+* **`memory_limit_not_enforced_on_macos`** is on every result of a symbolic tool there, and
+  of `calc_exact`, which runs in the same kind of child process.
 
 `1.27.0` is a MINOR bump over `1.26.0`: a fourteenth shape, `plan_order`, for the
 new tool of that name. No existing shape changes.
@@ -964,7 +980,12 @@ and is the field that matters most: a worker cannot apply several ceilings a
 fresh sandbox can — `no_net` enforcement (seccomp where the Linux kernel
 supports it, a symbol shim otherwise) is applied at exec and the worker is
 long-lived — and it says so,
-per call.
+per call. Everything else in it (`stdout`, `stderr`, `exit_code`, `verdict`, `ok`)
+is what the session's own process replied, so it is that program's own word and no
+proof of what it did. The server cuts `stdout` and `stderr` at 64 Ki characters each.
+It limits no other field by itself, only the reply as a whole: one longer than 1 MiB
+ends the session, and so does one that is not a JSON object or whose `stdout` or
+`stderr` is not text.
 
 **`artifacts_created`** (added in `1.4.0`) is present on any session-scoped
 result — this shape from a stateful `python3`/`node` worker, or the envelope

@@ -22,6 +22,8 @@ enforced.
 from __future__ import annotations
 
 import contextlib
+import contextvars
+import dataclasses
 import errno
 import json
 import math
@@ -39,7 +41,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from . import contract, errors, registry
+from . import capabilities, contract, errors, registry, rlimits
 
 #: POSIX-only stdlib. `resource` does not exist on Windows at all, so importing
 #: it unconditionally made `import codecalc` fail there before any code ran.
@@ -220,6 +222,8 @@ def _env(pythonpath: str | None = None, extra: dict[str, str] | None = None) -> 
         env["PYTHONPATH"] = pythonpath
     if extra:
         env.update(extra)
+    if IS_WINDOWS:
+        env[registry.NO_CURRENT_FOLDER] = "1"
     return env
 
 
@@ -287,6 +291,7 @@ def nproc_limit() -> int:
 def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0, *,
             builds: bool = False):
     """preexec_fn applying rlimits, or None where there are no rlimits to apply.
+    Its `unenforced()` says afterwards what the program did not get.
 
     Windows has no setrlimit and no fork, so there is nothing to hook: the
     fallback executor there gets a wall-clock timeout and a process-tree kill
@@ -308,21 +313,9 @@ def _limits(timeout: float, max_memory_mb: int = 0, max_cpu: int = 0, *,
     cpu = max_cpu if max_cpu > 0 else math.ceil(timeout) + CPU_GRACE_SECONDS
     mem = max_memory_mb * 1024 * 1024 if max_memory_mb > 0 else AS_LIMIT_BYTES
 
-    def _apply():
-        if builds:
-            os.umask(os.umask(0o077) & ~0o700)
-        try:
-            resource.setrlimit(resource.RLIMIT_CPU, (cpu,) * 2)
-            resource.setrlimit(resource.RLIMIT_AS, (mem,) * 2)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (FSIZE_LIMIT_BYTES,) * 2)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (NFILE_LIMIT, NFILE_LIMIT))
-            resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        except (ValueError, OSError):
-            # Best-effort sandbox hardening; platform/parent rlimits may disallow setting caps.
-            pass
-
-    return _apply
+    return rlimits.ChildLimits(
+        keep_owner_rights=builds, cpu_seconds=cpu, memory_bytes=mem, file_bytes=FSIZE_LIMIT_BYTES,
+        open_files=NFILE_LIMIT, processes=nproc, core_bytes=0)
 
 
 def session_worker_limits():
@@ -343,20 +336,9 @@ def session_worker_limits():
     if IS_WINDOWS:
         return None
 
-    nproc = nproc_limit()
-
-    def _apply():
-        try:
-            resource.setrlimit(resource.RLIMIT_AS, (AS_LIMIT_BYTES,) * 2)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (FSIZE_LIMIT_BYTES,) * 2)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (NFILE_LIMIT, NFILE_LIMIT))
-            resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        except (ValueError, OSError):
-            # Best-effort session worker hardening; outer sandbox limits still apply.
-            pass
-
-    return _apply
+    return rlimits.ChildLimits(
+        memory_bytes=AS_LIMIT_BYTES, file_bytes=FSIZE_LIMIT_BYTES,
+        open_files=NFILE_LIMIT, processes=nproc_limit(), core_bytes=0)
 
 
 #: The umask the programs we run start with. A server that changes its own sets
@@ -378,6 +360,77 @@ def _popen_group(argv: list[str]) -> subprocess.Popen:
     else:
         kwargs["start_new_session"] = True
     return subprocess.Popen(argv, umask=program_umask, **kwargs)
+
+
+def _flat(text: str) -> str:
+    """`text` with every Windows path in it written one way, as `pathlib` does:
+    one kind of slash, none doubled, and no `.` folder. `..` stays."""
+    text = text.replace("/", "\\")
+    while "\\\\" in text or "\\.\\" in text:
+        text = text.replace("\\\\", "\\").replace("\\.\\", "\\")
+    return text
+
+
+def _same_case(text: str) -> str:
+    """`text` for a comparison as Windows compares names: without regard to case,
+    character by character, so a position in it is the same one in `text`. A
+    character whose capital does not lead back to it stays as it is."""
+    return "".join(up if len(up := c.upper()) == 1 and up.lower() == c else c for c in text)
+
+
+def _without(text: str, folder: str) -> str:
+    """`text` with `folder` (as `_flat` writes it) taken out of every path in it."""
+    short = _flat(text)
+    while (at := _same_case(short).find(_same_case(folder))) >= 0:
+        short = short[:at] + short[at + len(folder):]
+        text = short
+    return text
+
+
+def batch_command(argv: list[str], shell: str, cwd: str | None = None) -> str:
+    """The command line that runs the batch file `argv[0]` through `shell` in
+    `cwd`, or an OSError when it would not get what `argv` says.
+
+    A path inside `cwd` is passed relative to it, also behind an option
+    (`-I<cwd>/..`), so the name of the work folder does not matter. The binary's
+    side is `batch_command_tail` in platform/mod.rs, with the reason for each switch.
+    """
+    inside = _flat(cwd + "\\") if cwd else ""
+    if cwd and cwd.replace("/", "\\").startswith("\\\\"):
+        # cmd.exe would go on in the Windows folder instead.
+        raise OSError(errno.EINVAL, f"{argv[0]} is a batch file, and Windows cannot "
+                                    f"start one in the network folder {cwd!r}")
+    words = []
+    for nr, word in enumerate(argv):
+        if nr and inside:
+            word = _without(word, inside)
+        bad = registry.unsafe_for_batch(word)
+        if bad:
+            raise OSError(errno.EINVAL, f"{argv[0]} is a batch file, and Windows cannot "
+                                        f"safely pass it {word!r}, which contains {bad!r}")
+        slashes = len(word) - len(word.rstrip("\\"))
+        words.append(f'"{word}{chr(92) * slashes}"')
+    return f'"{shell}" /d /e:on /v:off /s /c "{" ".join(words)}"'
+
+
+def _system_folder() -> str:
+    """Windows' own folder of system programs, as Windows names it. What codecalc
+    starts from there is named by its whole path."""
+    import ctypes
+    folder = ctypes.create_unicode_buffer(260)
+    if not 0 < ctypes.windll.kernel32.GetSystemDirectoryW(folder, 260) < 260:
+        raise OSError("the Windows system folder has no name")
+    return folder.value
+
+
+def startable(argv: list[str], cwd: str, env: dict) -> dict:
+    """The arguments of subprocess that start `argv` in `cwd` with `env`."""
+    if not IS_WINDOWS or not registry.is_batch_file(argv[0]):
+        return {"args": argv, "cwd": cwd, "env": env}
+    shell = _system_folder() + "\\cmd.exe"
+    # COMSPEC: a batch file starts its own helpers through it (`for /f`).
+    return {"args": batch_command(argv, shell, cwd), "executable": shell,
+            "cwd": cwd, "env": {**env, "COMSPEC": shell}}
 
 
 def has_exited(proc: subprocess.Popen, timeout: float | None = None) -> bool:
@@ -511,7 +564,7 @@ def _kill_group(proc: subprocess.Popen) -> None:
         # /T kills the tree, /F forces it. Spawned with CREATE_NEW_PROCESS_GROUP
         # so the child is the root of its own tree rather than ours.
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            subprocess.run([_system_folder() + "\\taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
             # Fall back to direct proc.kill() below if taskkill fails or times out.
@@ -561,7 +614,7 @@ def _reap_group(proc: subprocess.Popen) -> None:
     """
     if IS_WINDOWS:
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            subprocess.run([_system_folder() + "\\taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
             # Tree reap after exit is best-effort; child already terminated.
@@ -815,7 +868,9 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
               max_output_bytes: int = MAX_OUTPUT_BYTES,
               pythonpath: str | None = None,
               extra_env: dict[str, str] | None = None,
+              limit_notes: list[str] | None = None,
               builds: bool = False) -> tuple[int, bytes, bytes, bool, int]:
+    """`limit_notes` gets what the limits of this step add to `unenforced`."""
     # `builds`: this is the compiler. The program it makes is started next, so
     # its files keep the owner's rights whatever the umask.
     # NOTE: preexec_fn is unsafe under threads (PLW1509) — this is the PYTHON
@@ -836,19 +891,23 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         # Windows (CPython's Windows _execute_child never reads it), so
         # without CREATE_NEW_PROCESS_GROUP here the payload was never
         # actually made the root of its own process tree there at all.
+        limits = _limits(timeout, max_memory_mb, max_cpu, builds=builds)
         popen_kwargs: dict = {
-            "cwd": cwd,
-            "env": _env(pythonpath, extra_env),
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
-            "preexec_fn": _limits(timeout, max_memory_mb, max_cpu, builds=builds),
+            "preexec_fn": limits,
         }
         if IS_WINDOWS:
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             popen_kwargs["start_new_session"] = True
-        proc = subprocess.Popen(argv, umask=program_umask, **popen_kwargs)
+        proc = subprocess.Popen(**startable(argv, cwd, _env(pythonpath, extra_env)),
+                                umask=program_umask, **popen_kwargs)
+        if limits is not None and limit_notes is not None:
+            # `_unmeasured` has the macOS note for a ceiling the caller asked for.
+            said = {rlimits.MEMORY_NOT_ENFORCED_ON_MACOS} if max_memory_mb > 0 else set()
+            limit_notes += [n for n in limits.unenforced() if n not in said.union(limit_notes)]
         out_reader = _BoundedDrain(proc.stdout, max_output_bytes)
         err_reader = _BoundedDrain(proc.stderr, max_output_bytes)
         # The two drain threads are held separately as well as in `threads`.
@@ -1119,9 +1178,12 @@ STRICT_PROFILE_NOT_REQUESTED = "strict_profile_not_requested"
 
 def _strict_profile_requested() -> bool:
     """Whether a strict OS-level isolation profile is active locally."""
-    return IS_WINDOWS and os.environ.get("CODECALC_WIN_APPCONTAINER", "") in {
-        "1", "true", "True",
-    }
+    return IS_WINDOWS and _appcontainer_flag()
+
+
+def _appcontainer_flag() -> bool:
+    """The setting, read as the binary reads it: `1`, or `true` in any case."""
+    return os.environ.get("CODECALC_WIN_APPCONTAINER", "").lower() in {"1", "true"}
 
 
 def _ensure_strict_profile_disclosure(result: dict) -> dict:
@@ -1174,7 +1236,7 @@ def _fallback_compile_failure(name: str, *, stdout: str, stderr: str,
                               truncated: bool, elapsed_ms: int, workdir: str,
                               output_error: str | None, no_net: bool,
                               max_memory_mb: int, max_cpu: int,
-                              seen: _Seen) -> dict:
+                              limit_notes: list[str], seen: _Seen) -> dict:
     """A failed compile, in the SAME shape as every other result.
 
     The run path already carries the note explaining why this matters — it once
@@ -1211,7 +1273,7 @@ def _fallback_compile_failure(name: str, *, stdout: str, stderr: str,
             "peak_memory_kb": None,
             "platform": sys.platform,
             "unenforced": ([_NO_NET_NATIVE_MISSING] if no_net else []) +
-                          _unmeasured(max_memory_mb, max_cpu),
+                          _unmeasured(max_memory_mb, max_cpu) + limit_notes,
             "output_error": output_error,
             "stdout_bytes": seen[0],
             "stderr_bytes": seen[1],
@@ -1220,7 +1282,8 @@ def _fallback_compile_failure(name: str, *, stdout: str, stderr: str,
 
 def _fallback_budget_exhausted(name: str, *, compile_ms: int, total_ms: int,
                                workdir: str, no_net: bool,
-                               max_memory_mb: int, max_cpu: int) -> dict:
+                               max_memory_mb: int, max_cpu: int,
+                               limit_notes: list[str]) -> dict:
     """Compile finished with no wall-clock budget left, so run never started.
 
     The same shape as the Rust executor's own return for this case (main.rs
@@ -1235,7 +1298,7 @@ def _fallback_budget_exhausted(name: str, *, compile_ms: int, total_ms: int,
             "verdict": "TLE", "cpu_ms": 0, "peak_memory_kb": None,
             "platform": sys.platform,
             "unenforced": ([_NO_NET_NATIVE_MISSING] if no_net else []) +
-                          _unmeasured(max_memory_mb, max_cpu),
+                          _unmeasured(max_memory_mb, max_cpu) + limit_notes,
             "output_error": None,
             "stdout_bytes": None, "stderr_bytes": None,
             "backend": "python"}
@@ -1670,6 +1733,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                "exe": str(run_dir / exe_name), "work": run_dir_s}
 
         compile_ms = 0
+        limit_notes: list[str] = []
         if entry["compile"]:
             argv = [a.format(**fmt) for a in entry["compile"]]
             resolved = _resolve_argv0(argv[0])
@@ -1694,7 +1758,8 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                 # the workdir root.
                 rc, out, err, to, _, compile_drain_error, compile_seen = _run_step(
                     argv, run_dir_s, timeout, "", max_memory_mb, max_cpu, cap,
-                    pythonpath=workdir, extra_env=node_extra_env, builds=True)
+                    pythonpath=workdir, extra_env=node_extra_env,
+                    limit_notes=limit_notes, builds=True)
             except OSError as exc:
                 # The compiler binary itself is missing or not executable.
                 # Unhandled, this escaped as a raised exception instead of the
@@ -1710,7 +1775,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                     elapsed_ms=int((time.monotonic() - started) * 1000),
                     workdir=workdir, output_error=compile_drain_error,
                     no_net=no_net, max_memory_mb=max_memory_mb, max_cpu=max_cpu,
-                    seen=compile_seen)
+                    limit_notes=limit_notes, seen=compile_seen)
             compile_ms = int((time.monotonic() - started) * 1000)
             if rc != 0:
                 compile_out, compile_err, compile_cut = _capped_streams(cap, out, err)
@@ -1723,7 +1788,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                     # the caller reading a truncated reason.
                     output_error=compile_drain_error,
                     no_net=no_net, max_memory_mb=max_memory_mb, max_cpu=max_cpu,
-                    seen=compile_seen)
+                    limit_notes=limit_notes, seen=compile_seen)
 
         argv = [a.format(**fmt) for a in entry["run"]]
         # Mirrors the Rust executor: a run that has no budget left is reported
@@ -1734,7 +1799,8 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                 name, compile_ms=compile_ms,
                 total_ms=int((time.monotonic() - started) * 1000),
                 workdir=workdir, no_net=no_net,
-                max_memory_mb=max_memory_mb, max_cpu=max_cpu)
+                max_memory_mb=max_memory_mb, max_cpu=max_cpu,
+                limit_notes=limit_notes)
         run_started = time.monotonic()
         resolved = _resolve_argv0(argv[0])
         if resolved is None:
@@ -1752,7 +1818,8 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
             # caller can see it (registry.RUN_SCRATCH_DIRNAME's docstring).
             rc, out, err, to, cpu_ms, drain_error, run_seen = _run_step(
                 argv, workdir, run_budget, stdin, max_memory_mb, max_cpu, cap,
-                pythonpath=workdir, extra_env=node_extra_env)
+                pythonpath=workdir, extra_env=node_extra_env,
+                limit_notes=limit_notes)
         except OSError as exc:
             # The interpreter/runtime binary itself is missing or not
             # executable — same shape gap as the compile phase above.
@@ -1794,7 +1861,7 @@ def _execute_python(language: str, code: str, stdin: str = "", timeout: int = 10
                 "peak_memory_kb": None,
                 "platform": sys.platform,
                 "unenforced": ([_NO_NET_NATIVE_MISSING] if no_net else []) +
-                              _unmeasured(max_memory_mb, max_cpu),
+                              _unmeasured(max_memory_mb, max_cpu) + limit_notes,
                 "output_error": drain_error,
                 # What each stream actually produced, before the response cap.
                 # Taken from the drain's own running total, which it already
@@ -2012,6 +2079,70 @@ def no_net_kernel_enforcement_available() -> bool:
             _NO_NET_KERNEL_ENFORCEMENT = _probe_no_net_kernel_enforcement()
             _NO_NET_KERNEL_ENFORCEMENT_IDENTITY = identity
         return _NO_NET_KERNEL_ENFORCEMENT
+
+
+def network_can_be_blocked() -> bool:
+    """Whether `no_net` holds for a local run on this host, and is not best effort.
+
+    The answer that the local provider gives as `network_control`.
+    """
+    return _rust is not None and no_net_kernel_enforcement_available()
+
+
+class RunRefused(Exception):
+    """The policy refused a run of a tool call that `tool_policy.gate` watches. An
+    exception, so that the tool stops there and reports nothing as run."""
+
+
+@dataclasses.dataclass(slots=True)
+class NetworkOfCall:
+    """What the policy did to the local runs of one tool call, for its gate: only
+    here is it known that there was a program to run."""
+
+    open: bool = False  # one ran and could reach the network
+    refused: dict | None = None
+
+
+network_of_call: contextvars.ContextVar[NetworkOfCall | None] = contextvars.ContextVar(
+    "network_of_call", default=None)
+
+
+def _under_policy(no_net: bool, code: str = "", stdin: str = "") -> tuple[bool, bool, dict | None]:
+    """What the capability policy makes of one local run: its `no_net`, whether the
+    result has to say that the network was open, and the refusal of the run or None.
+
+    Not asked for a run that a service has decided, nor for text that no program can
+    be given: that is refused for itself, and starts nothing."""
+    if capabilities.is_decided():
+        return no_net, False, None
+    policy = capabilities.policy_from_env()
+    if (policy is None or not capabilities.network_withheld(policy)
+            or refuse_unencodable(code, stdin) is not None):
+        return no_net, False, None
+    if network_can_be_blocked():
+        return True, False, None
+    if not policy.strict:
+        return no_net, True, None
+    refused = contract.stamp(capabilities.unenforceable_result(
+        policy, "strict policy: the network is withheld, and this host cannot keep a run from it",
+        no_net=no_net))
+    seen = network_of_call.get()
+    if seen is not None:
+        seen.refused = refused
+        raise RunRefused(refused["error"])
+    return no_net, False, refused
+
+
+def refused_by_policy(no_net: bool) -> dict | None:
+    """The refusal that `execute` would give, for a caller with something to prepare first."""
+    return _under_policy(no_net)[2]
+
+
+def _say_open(result: dict) -> dict:
+    seen = network_of_call.get()
+    if seen is not None:
+        seen.open = True
+    return capabilities.disclose_open_network(result)
 
 
 def _name_the_failure(result: dict) -> None:
@@ -2266,11 +2397,28 @@ def execute(language: str, code: str, stdin: str = "", timeout: int = 10,
     is the one place that can make them agree. Doing it inside either backend
     would put the version on one of them and leave `check_parity`'s key-set
     diff to discover the asymmetry later.
+
+    The capability policy is asked here as well as in the tools, so that no local
+    run is started past it: where it withholds the network, the program runs with
+    `no_net`. On a host that cannot enforce that, the result says so, or with
+    `strict` nothing runs. A service that has decided says so with
+    `capabilities.decided`, and is not asked again.
     """
-    return contract.stamp(_execute_uncontracted(
+    no_net, is_open, refused = _under_policy(no_net, code, stdin)
+    if refused is not None:
+        return refused
+    result = contract.stamp(_execute_uncontracted(
         language, code, stdin=stdin, timeout=timeout, workdir=workdir,
         max_memory_mb=max_memory_mb, max_output_kb=max_output_kb,
         max_cpu=max_cpu, no_net=no_net))
+    # Also without a verdict: the program of a run that broke off may have started.
+    return _say_open(result) if is_open else result
+
+
+def execute_own(language: str, code: str, timeout: int) -> dict:
+    """Run a fixed program of codecalc's own, for `doctor` and `setup`. The policy
+    is about programs that a caller sends, so it is not asked."""
+    return contract.stamp(_execute_uncontracted(language, code, timeout=timeout))
 
 
 def _open_to_read(path: Path) -> int:
@@ -2383,7 +2531,20 @@ class _StreamedOutput:
 
 
 async def execute_stream(spec, on_progress=None) -> dict:
-    """Execute a canonical request and report protocol-neutral progress."""
+    """Execute a canonical request and report protocol-neutral progress.
+
+    Asks the capability policy as `execute` does, unless a service has decided."""
+    no_net, is_open, refused = _under_policy(spec.no_net, spec.code, spec.stdin)
+    if refused is not None:
+        return refused
+    if no_net != spec.no_net:
+        spec = dataclasses.replace(spec, no_net=no_net)
+    result = await _execute_stream(spec, on_progress)
+    return _say_open(result) if is_open else result
+
+
+async def _execute_stream(spec, on_progress) -> dict:
+    """The work of `execute_stream`."""
     import asyncio
 
     if _rust is None:
@@ -2593,17 +2754,21 @@ def catalog() -> list[dict]:
     return langs
 
 
-def probe() -> dict:
-    """Runtime availability per language (uses the Rust --probe when present)."""
+def probe(timeout: float = 15, *, fallback: bool = True) -> dict:
+    """Runtime availability per language (uses the Rust --probe when present, and
+    waits `timeout` seconds for it). Without `fallback` the answer is empty when the
+    binary gives none: PATH alone does not show what the AppContainer can read."""
     if _rust:
         try:
-            proc = subprocess.run([_rust, "--probe"], capture_output=True, timeout=15)
+            proc = subprocess.run([_rust, "--probe"], capture_output=True, timeout=timeout)
             data = json.loads(proc.stdout.decode())
             if isinstance(data, dict):
                 return data
         except Exception:
             # Native probe failed or unavailable; fall through to Python runtime probe.
             pass
+    if not fallback:
+        return {}
     # Python fallback: check the primary command of each language, on the SANDBOX
     # PATH — the one doctor and every real run use. This server's own PATH can
     # hold tools the sandbox cannot reach, and miss the ones it can.

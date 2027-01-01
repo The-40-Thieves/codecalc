@@ -87,7 +87,7 @@ policy may narrow the capabilities a job asked for, never add to them.
 | `requested` | Capabilities the job asked for, read from the request as written. `network` is requested when `no_net` is false (its default). |
 | `approved` | The policy-approved subset — always ⊆ `requested`. |
 | `provider_supported` | Capabilities the selected provider can enforce a decision about (`network` when the descriptor's `network_control` is true). |
-| `effective` | The capabilities actually in force: every approved one, plus any DENIED one whose denial the provider could not enforce (a leak, disclosed rather than hidden). |
+| `effective` | The capabilities actually in force: every approved one, plus any the policy withholds that nothing here can block, also when the run set `no_net` itself. The result's `unenforced` says so too. |
 | `denied` | `requested − approved`. |
 | `brokered` | `false` when no policy was active (pure disclosure, run unchanged); `true` when a policy decided. |
 | `policy` | The `CODECALC_CAPABILITY_POLICY` directive string that produced the decision, or null when brokering was off. |
@@ -95,7 +95,7 @@ policy may narrow the capabilities a job asked for, never add to them.
 Brokering runs on the same footing for a synchronous `execute_code` and a
 background `run_submit`: `run_submit` decides and enforces before the run starts,
 so a policy cannot be bypassed by moving a job to the background — an escalation
-or strict-unenforceable job is rejected before any background work, and an
+or a denial that has to be refused is rejected before any background work, and an
 enforced run's `run_inspect` receipt carries the same `capabilities` block.
 
 Brokering is **off by default**. `CODECALC_CAPABILITY_POLICY` unset (or empty)
@@ -120,22 +120,38 @@ is rejected. When the variable is set, comma-separated directives configure it:
   itself enforce a denial, only apply it on a best-effort basis, and
   `network_control` no longer claims otherwise). Where
   the provider reports support, the job runs with `no_net` forced on. Where it
-  does not (no native executor, or a native executor without kernel
-  enforcement), a non-strict policy leaves the request as-asked and discloses
-  the leak — `network` stays in `effective` — rather than forcing a `no_net`
-  the provider would silently ignore or, like Piston, reject outright.
-  Combine with `strict` to reject an unenforceable denial instead of disclosing
-  it.
+  does not, the host decides. If a local run on it can be blocked, the job is
+  **rejected**, also when it asked for `no_net` itself: this is a provider such as
+  Piston, and the worker of a stateful `python3` or `node` session (a run without
+  a session, or `session_run`, starts a process of its own). If nothing on the
+  host can block it (Windows, macOS, no native executor, a native executor
+  without kernel enforcement), the job runs as asked, `network` stays in
+  `effective`, and `unenforced` has a `no_net` entry, also when the provider raised
+  and the result is a failure. `session_start` says in `unenforced` when code for
+  the session's worker will be refused.
+  Every tool that starts programs follows this, not only the ones that return a
+  receipt: `codecalc/tool_policy.py` classifies each tool, and one that is not
+  classified cannot be registered. Declared dependencies, `install_package`,
+  `runtimes_status` and `update_runtimes` need the network for their own work
+  and are refused, also with `allow-network` beside it.
 - `allow-network` — explicitly grant network. Honoured only for a job that
   requested network; granting network to a job that asked for none is an
   escalation the broker **rejects**.
-- `strict` — reject a job outright when a capability's brokered DENIAL cannot be
-  enforced by the selected provider, rather than run with a denial the sandbox
-  would silently leak.
+- `strict` — refuse what codecalc itself would fetch, as `deny-network` does,
+  also where the network is not denied to runs. By itself it denies nothing to a
+  run: the code still reaches the network. Beside `deny-network` it rejects a run
+  on a host that cannot block the network.
+
+Any other directive is an error, and the server does not start with one.
+
+codecalc takes a provider's `network_control: true` on trust, also under `strict`;
+the operator who installs a provider vouches for it. `serve-strict` does not read
+the policy, because its containers always start without a network.
 
 A rejection is a stable coded failure: taxonomy code `permission_denied` with a
 `provider_error` of `capability_not_requested` (escalation) or
-`capability_unenforceable` (strict, no enforcement available), refused before any
+`capability_unenforceable` (this provider, session worker or host cannot enforce
+the denial), refused before any
 side effect. Broker decisions and other security-relevant side effects (a denied
 capability, a refused install, a cleanup) are appended to an audit stream at
 `~/.codecalc/audit/audit.log` (relocate with `CODECALC_AUDIT_LOG`, disable by

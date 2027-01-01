@@ -10,9 +10,9 @@ This project versions **two** things, and they are not the same number.
 | What | Where | Current |
 |---|---|---|
 | The **package** — the tool surface, the CLI, the Python API | `pyproject.toml`, `executor/Cargo.toml`, this file | see `version` in [`pyproject.toml`](pyproject.toml) — this cell is not re-typed on every release |
-| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.27.0` |
+| The **result contract** — the shape every tool result comes back in | `docs/contract/README.md`, `contract_version` on every result | `1.28.0` |
 
-The contract is at `1.27.0` and the package is at `0.x` because those claims are
+The contract is at `1.28.0` and the package is at `0.x` because those claims are
 genuinely different. The result contract has a published JSON Schema, a
 documented MAJOR/MINOR/PATCH policy, a twelve-month deprecation window, and a
 gate that fails if the schema drifts from the code — it is stable and says so.
@@ -50,6 +50,14 @@ behind it.
 
 ### Changed
 
+- **The network policy holds for every tool (`CODECALC_CAPABILITY_POLICY`; `codecalc/tool_policy.py`, `codecalc/capabilities.py`, `codecalc/executor.py`, `codecalc/sessions.py`, THE-2250):**
+  - Under `deny-network` every tool that runs code runs it without the network.
+  - What cannot do that on a host that can block the network is refused with `permission_denied` / `capability_unenforceable`: the worker of a `python3` or `node` session, and a provider without control over the network.
+  - On a host that cannot block the network at all (Windows, macOS, no native executor, no kernel filter) the code runs and `unenforced` has a `no_net` entry. With `deny-network,strict` it is refused.
+  - `install_package`, `runtimes_status` and `update_runtimes` are refused with `permission_denied` / `capability_not_requested` under `deny-network` or `strict`, as a run with declared `dependencies` is.
+  - `trace_execution` with `no_net=True` is refused under `allow-network` with `capability_not_requested`, as `execute_code` is.
+  - `session_start` and a restored session say in `unenforced` when code for their worker will be refused.
+  - The server does not start with an unknown directive in the variable, and names it on stderr.
 - **Results of `%`, `//`, `floor` and similar on decimals say when they are not exact (`codecalc/decimal_digits.py`, THE-2225):** a decimal keeps about 15 digits, so `(10.0**30) % 7` is 5 where whole numbers give 1. The value is unchanged; `note` now names the operation and says to write whole numbers without a decimal point. Applies to `%`, `//`, `Mod`, `floor`, `ceiling`, `frac`, `Integer`, `gcd`, `lcm`, `nextprime` and `prevprime` in `evaluate_expression`, `symbolic`, `algebraic_equiv` and `matrix`. Results that agree with the exact ones, such as `5.5 % 2`, have no note. Digits lost where a symbol cancels first are not noticed.
 
 - **What codecalc connects to is written down (`SECURITY.md`):** it works offline and connects only when asked, and each part that can connect is named with what turns it on.
@@ -209,6 +217,7 @@ behind it.
 - **Streamed output keeps to the cap (`codecalc/executor.py`, THE-2236):** `streamed_partial` holds at most `max_output_kb` (64 KiB by default) and ends in the marker `stdout` has, `\n...[truncated]`, when it was cut; progress still counts everything printed. It includes what was printed just before the end, and characters written in two parts are read whole.
 - **A run's output is what the program printed (`executor/src/main.rs`, `codecalc/executor.py`, `codecalc/tracing.py`, THE-2236):** output, partial output and the trace of `trace_execution` are read from files opened once, and only from plain files. A trace file that is not a plain file gives an empty trace with `events_consistent: false`.
 - **Folders of runs and sessions are private (`executor/src/main.rs`, `codecalc/sessions.py`, `codecalc/run_supervisor.py`, THE-2236):** on Linux and macOS new folders for runs, sessions, snapshots and run records, and the folders made above them, have rights for the current user only, whatever the umask. Folders that exist already keep their rights.
+- **`run_inspect` returns the failure of a run whose provider raised `TimeoutError` (`codecalc/run_supervisor.py`, THE-2250):** it answered that the result was not yet collectible.
 - **A cancelled stream ends everything its program started (`codecalc/executor.py`, THE-2236):** the executor is now asked to stop first, and ends the program's whole process group; before, programs that it had started went on running on Linux and macOS.
 
 - **A timeout ends the run's first process directly as well as its group (`executor/src/platform/unix.rs`, `codecalc/executor.py`, `codecalc/sessions.py`):** the same holds for the compile step, a stop request and the Python fallback. The executor waits at most 2 seconds for an ended process, and a timed-out call on the fallback or in a session no longer waits long for its output streams to close.
@@ -224,6 +233,10 @@ behind it.
 - **Cancelling through the remote strict provider says when the service could not use Docker (THE-2233):** a 503 of the service itself carries `reason: docker_unavailable`, also in the header `X-Codecalc-Reason`.
 
 - **Kotlin is no longer listed as available without its compiler (`codecalc/executor.py`, `executor/src/main.rs`, THE-2162):** `list_languages` and `--probe` now need `kotlinc` as well as `java`.
+
+- **Kotlin and other batch-file runtimes start on Windows (`executor/src/platform/`, `codecalc/registry.py`, `codecalc/executor.py`, `codecalc/doctor.py`, THE-2217):** the native executor found Kotlin's POSIX script beside `kotlinc.bat` and could not start it, while `list_languages` and `doctor` said Kotlin was there. All of them now look for the same files: `.com`, `.exe`, `.bat` and `.cmd`, in `PATHEXT`'s order, and no longer a file without an extension. With `CODECALC_WIN_JOB_AT_CREATION=0` a run no longer starts a program of the same name from the server's own `PATH`. A batch file is started through `cmd.exe` and gets paths relative to the work folder. A network work folder is refused as `runtime_unavailable` with the reason.
+- **Around batch files on Windows (THE-2217):** a batch file on `PATH` no longer hides a program further on it from sessions, package installs and runtime managers. `doctor --deep` ends each version check in its time, with every program it started. With the AppContainer on, Kotlin outside Program Files is no longer listed as available, because it cannot run there.
+- **A runtime check does not look in the current folder (THE-2217):** `doctor --deep` asks for versions in an empty folder and ends at its time limit, and on Windows the tools codecalc starts itself are found on `PATH` only. Runs on Windows get `NoDefaultCurrentDirectoryInExePath=1`: a program that starts a tool of its own folder through `cmd.exe` has to write `.\tool`.
 
 - **`verify_optimization` compares the output at every size it times (`codecalc/optimization.py`, THE-2128):** it compared outputs only on the small test inputs, so a candidate that was wrong only at larger sizes was accepted as "verified faster". It is now rejected, and `reason` names the sizes. Output that was cut, or empty on both sides, at a timed size is not accepted either, and a candidate that crashes there is said to have crashed. An accepted result says up to which size the outputs were compared (`outputs_compared`), and a candidate too fast to time is judged on its runs at the original's sizes. Sizes that end up equal after scaling, such as 1000 and 10000 for a fast program, count as one, and the answer then suggests other steps. Result contract 1.23.0.
 
@@ -244,6 +257,11 @@ behind it.
 - **The strict service no longer reports a container as removed when Docker could not remove it or did not answer (`codecalc/strict_runtime.py`, `codecalc/server.py`, `codecalc/execution_service.py`, THE-2213):** `DELETE` answers `409`, and a run that finished keeps its result with a `cleanup_error`, which goes away once a later removal succeeds. At its start the service names the leftover containers it could not remove, and starts anyway.
 - **Leftover temporary files in the run state folder are deleted at startup (`codecalc/run_supervisor.py`, THE-2213).**
 - **One strict service that is down no longer costs a timeout per leftover run, and one slow answer no longer holds back its other runs (`codecalc/run_supervisor.py`, `codecalc/providers.py`, THE-2213):** cancel and cleanup requests now have 70 and 40 seconds instead of 10, and recovery stops asking remote services after 5 minutes. A missing `CODECALC_STRICT_AUTHORIZATION` is named as the reason.
+- **`percentage`, `bits` and `collision_probability` bound the size of the numbers they build (`codecalc/exact.py`, THE-2237):** `percentage` refuses a power of ten past 10000, a number of more than 10,000 characters and a result too long to print with `resource_exhausted`, and a percent past the largest double is null with a note. `bits` with `mode="repr"` takes a width up to 14000. `collision_probability` answers for a hash of any width. `compare_threshold` and `data_sizes` refuse a result that cannot be printed or is past the largest double, where the call used to fail. `radix_convert` takes at most 10,000 characters.
+- **A session worker's reply has a limit (`codecalc/sessions.py`, THE-2237):** a reply over 1 MiB, or one whose output is not text, ends the session, output in it is cut at 64 KiB, and a long Python error message is cut like other output.
+- **Each process limit is set by itself (`codecalc/rlimits.py`, THE-2237):** the symbolic tools, the fallback executor and session workers keep the other limits when one cannot be set or is lowered to an inherited hard limit, and name it in `unenforced` (result contract `1.28.0`). A server that runs as root now keeps a lower hard limit that it inherited, where the fallback, session workers and symbolic tools raised it before; the native executor already kept it. On macOS, symbolic results say that memory is not limited. On Windows, a symbolic call is refused where the job that holds its memory limit cannot be set up, which can happen when codecalc itself runs inside a job with user-interface restrictions; the solver tools already refused there, and in a virtual environment that limit now holds the interpreter itself.
+- **The symbolic worker's process group is signalled before the worker is collected (`codecalc/guarded.py`, THE-2237).**
+
 - **A `CODECALC_STRICT_URL` with a query or a fragment is refused at startup (`codecalc/providers.py`, THE-2213):** request paths are added at the end of this address, so strict requests could never reach the service. Like an address with credentials or without HTTPS, it now stops the server and `codecalc doctor` with an error; remove the part from `?` or `#` on, or unset the variable.
 
 - **A run's result is still returned when its journal record cannot be updated (`codecalc/run_supervisor.py`):** the update is tried again later.

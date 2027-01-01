@@ -173,6 +173,28 @@ for label, value in (("rust", rust_default), ("python", registry.DEFAULT_RUNTIME
         fail(f"{label} DEFAULT_RUNTIME_PATH contains a home directory: {value!r}. "
              "The default must be machine-neutral; use CODECALC_RUNTIME_PATH to pin a toolchain.")
 
+# ── 3b. starting a program on Windows ───────────────────────────────────────
+# Which file a runtime's name stands for, what a batch file is not given, and
+# the variable that has programs found on PATH only. A difference makes
+# the language list, or one backend, disagree with the other.
+RUST_PLATFORM = {name: (REPO / "executor" / "src" / "platform" / f"{name}.rs").read_text(
+    encoding="utf-8") for name in ("mod", "windows")}
+m = re.search(r"const STARTABLE:[^=]*=\s*\[([^\]]*)\]", RUST_PLATFORM["mod"])
+rust_startable = tuple(re.findall(r'"([^"]+)"', m.group(1))) if m else ()
+m = re.search(r'c\.is_control\(\) \|\| "((?:[^"\\]|\\.)+)"\.contains', RUST_PLATFORM["mod"])
+rust_unsafe = frozenset(m.group(1).replace('\\"', '"')) if m else frozenset()
+m = re.search(r'NO_CURRENT_FOLDER: &str = "([^"]+)"', RUST_PLATFORM["windows"])
+rust_no_cwd = m.group(1) if m else ""
+for name, rs_value, py_value, least in (
+        ("startable file types", rust_startable, registry._STARTABLE, 4),
+        ("characters no batch file is given", rust_unsafe, registry._BATCH_UNSAFE, 5),
+        ("the current-folder variable", rust_no_cwd, registry.NO_CURRENT_FOLDER, 10)):
+    if floor(f"rust {name}", rs_value, least) and floor(f"python {name}", py_value, least):
+        if rs_value != py_value:
+            fail(f"{name} drift — python: {py_value!r}, rust: {rs_value!r}")
+        else:
+            print(f"ok   {name}: identical in both backends")
+
 # ── 4. fork-bomb guard ──────────────────────────────────────────────────────
 # RLIMIT_NPROC is now measured (ambient uid tasks + headroom) rather than fixed.
 # Both backends must agree on the env vars and the numbers, or an operator who

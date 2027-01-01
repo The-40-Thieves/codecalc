@@ -36,10 +36,11 @@ when a policy is set, matching how every other `CODECALC_*` knob defaults off.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import os
-import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 
 from . import errors
@@ -75,7 +76,8 @@ class CapabilityPolicy:
       for is an escalation and is rejected — not silently added.
     - `strict`: reject a job outright when a capability's brokered DENIAL cannot
       be enforced by the selected provider (fail closed rather than run with a
-      denial the sandbox will silently leak).
+      denial the sandbox will not keep). By itself it denies a run nothing; it
+      also refuses what codecalc would fetch (`dependencies.network_refused`).
     """
 
     default_deny: frozenset[str] = frozenset()
@@ -91,9 +93,10 @@ class BrokerDecision:
     """The outcome of one brokering. `approved subset-of-or-equal requested` always holds.
 
     `effective` is the capability posture the run actually HAS: every approved
-    capability, plus any DENIED capability whose denial the provider could not
-    enforce (a leak, disclosed rather than hidden — `strict` exists to reject
-    exactly this case before it can happen).
+    capability, plus any that the policy withholds and the provider cannot block
+    (disclosed rather than hidden — `strict` rejects that case before it can
+    happen). A request that set `no_net` itself does not have it in `denied`, and
+    it is open all the same.
     """
 
     requested: frozenset[str]
@@ -106,6 +109,8 @@ class BrokerDecision:
     rejected: bool = False
     reason: str | None = None
     provider_error: str | None = None
+    #: The policy that decided, for `policy_in_force`. Not in the receipt.
+    policy: CapabilityPolicy | None = None
 
     def to_receipt(self) -> dict:
         """The `capabilities` block attached to the execution receipt.
@@ -142,8 +147,8 @@ def provider_supported_capabilities(descriptor: Mapping) -> frozenset[str]:
 
     Read from the provider's own capability declaration — `network_control`
     means the provider can honour a network decision (grant or block). A
-    provider that cannot is not trusted to enforce a denial; `strict` policy
-    turns that into a rejection rather than a silent leak.
+    provider that cannot is not trusted to enforce a denial: the result says so,
+    and `strict` policy turns that into a rejection.
     """
     caps: set[str] = set()
     capabilities = descriptor.get("capabilities") if isinstance(descriptor, Mapping) else None
@@ -153,17 +158,21 @@ def provider_supported_capabilities(descriptor: Mapping) -> frozenset[str]:
 
 
 def broker(requested: frozenset[str], *, policy: CapabilityPolicy,
-           provider_supported: frozenset[str]) -> BrokerDecision:
+           provider_supported: frozenset[str],
+           host_can_block: bool = False) -> BrokerDecision:
     """Pure policy decision. `approved subset-of-or-equal requested` is guaranteed by construction.
+
+    `host_can_block`: a local run on this host can be kept from the network.
 
     Two rejection conditions:
 
       1. The policy would GRANT a capability the request did not ask for. That is
          an escalation — the whole point of the broker is that policy narrows and
          never widens — so it is refused, not quietly honoured.
-      2. Under `strict`, a requested capability whose brokered DENIAL the provider
-         cannot enforce. Running it would leak the very capability policy meant
-         to withhold, so the job is rejected before any side effect.
+      2. The policy withholds a capability and the provider cannot enforce that,
+         while this host can (another provider is the one to use), or under
+         `strict`. The job is rejected before any side effect. This holds for a
+         job that set `no_net` itself too: there it is best effort at most.
     """
     requested = frozenset(requested)
     provider_supported = frozenset(provider_supported)
@@ -185,27 +194,27 @@ def broker(requested: frozenset[str], *, policy: CapabilityPolicy,
     )
     denied = requested - approved
 
-    if policy.strict:
-        unenforceable = denied - provider_supported
-        if unenforceable:
-            names = ", ".join(sorted(unenforceable))
-            return _reject(
-                requested, provider_supported, policy,
-                reason=(f"strict policy: the denial of capability {names!r} "
-                        f"cannot be enforced by the selected provider "
-                        f"(no provider enforcement available)"),
-                provider_error=CAPABILITY_UNENFORCEABLE,
-            )
+    unenforceable = policy.default_deny - policy.grant - provider_supported
+    if unenforceable and (policy.strict or host_can_block):
+        names = ", ".join(sorted(unenforceable))
+        return _reject(
+            requested, provider_supported, policy,
+            reason=(f"{'strict' if policy.strict else 'capability'} policy: the denial of "
+                    f"capability {names!r} cannot be enforced by the selected provider"
+                    + ("; the local provider can enforce it" if host_can_block
+                       else " (no provider enforcement available)")),
+            provider_error=CAPABILITY_UNENFORCEABLE,
+        )
 
-    effective = approved | (denied - provider_supported)
     return BrokerDecision(
         requested=requested,
         approved=approved,
         provider_supported=provider_supported,
         denied=denied,
-        effective=effective,
+        effective=approved | unenforceable,
         brokered=True,
         policy_source=policy.source,
+        policy=policy,
     )
 
 
@@ -223,6 +232,7 @@ def _reject(requested: frozenset[str], provider_supported: frozenset[str],
         rejected=True,
         reason=reason,
         provider_error=provider_error,
+        policy=policy,
     )
 
 
@@ -247,7 +257,8 @@ def _passthrough(spec: object, descriptor: Mapping) -> BrokerDecision:
 
 
 def decide(spec: object, descriptor: Mapping,
-           policy: CapabilityPolicy | None) -> BrokerDecision:
+           policy: CapabilityPolicy | None, *,
+           host_can_block: bool = False) -> BrokerDecision:
     """Broker `spec` against `policy`, or produce the passthrough disclosure.
 
     `policy is None` (the CODECALC_CAPABILITY_POLICY-unset default) short-circuits
@@ -259,6 +270,7 @@ def decide(spec: object, descriptor: Mapping,
         requested_capabilities(spec),
         policy=policy,
         provider_supported=provider_supported_capabilities(descriptor),
+        host_can_block=host_can_block,
     )
 
 
@@ -267,15 +279,12 @@ def enforced_spec(spec, decision: BrokerDecision):
     enforce the network denial.
 
     A denied `network` is forced to `no_net=True` only when the selected provider
-    declared `network_control` (it is in `decision.provider_supported`). Forcing
-    `no_net` onto a provider that CANNOT enforce it is dishonest — and against a
-    provider that RAISES on an unenforceable `no_net` (e.g. Piston) it converts a
-    disclosable leak into a hard `validation` error. So under a
-    NON-strict policy an unenforceable denial leaves the request AS-ASKED and the
-    leak is disclosed through `decision.effective` (network stays effective, the
-    contract's "disclosed as still effective where it cannot"); under a STRICT
-    policy this branch is never reached — `broker()` has already rejected the job
-    before any side effect, so strict still fails closed.
+    declared `network_control` (it is in `decision.provider_supported`). A provider
+    that RAISES on an unenforceable `no_net` (e.g. Piston) would turn it into a hard
+    `validation` error. A job for one gets here only where this host cannot block the
+    network either and the policy is not strict: the request stays AS-ASKED, and
+    `decision.effective` and `unenforced` say that the network stays in effect.
+    `broker()` has rejected every other one.
 
     A rejected decision never reaches here (the caller returns the error first).
     When no enforceable network denial applies the spec is returned unchanged, so
@@ -285,6 +294,73 @@ def enforced_spec(spec, decision: BrokerDecision):
             and not getattr(spec, "no_net", False)):
         return dataclasses.replace(spec, no_net=True)
     return spec
+
+
+#: The decision about the run that this thread or task is making, see `decided`.
+_DECISION: contextvars.ContextVar[BrokerDecision | None] = contextvars.ContextVar(
+    "capability_decision", default=None)
+
+
+@contextlib.contextmanager
+def decided(decision: BrokerDecision | None) -> Iterator[None]:
+    """A service has decided about the run made in here, by its own policy, so
+    `executor` does not ask the environment's. Whoever does not say so is asked;
+    another thread has to say it again."""
+    token = _DECISION.set(decision)
+    try:
+        yield
+    finally:
+        _DECISION.reset(token)
+
+
+def run_decided(decision: BrokerDecision | None, operation: Callable, *args):
+    """`operation(*args)`, which starts the run that `decision` is about."""
+    with decided(decision):
+        return operation(*args)
+
+
+def is_decided() -> bool:
+    """Whether this run was decided and allowed."""
+    decision = _DECISION.get()
+    return decision is not None and not decision.rejected
+
+
+def policy_in_force() -> CapabilityPolicy | None:
+    """The policy that decided about this run, else the environment's."""
+    decision = _DECISION.get()
+    return policy_from_env() if decision is None else decision.policy
+
+
+def network_withheld(policy: CapabilityPolicy | None) -> bool:
+    """Whether the policy keeps every run from the network."""
+    return policy is not None and NETWORK in policy.default_deny - policy.grant
+
+
+#: In `unenforced` of a run that the policy withholds the network from, where
+#: nothing here can block it.
+NOT_BLOCKED = ("no_net: the capability policy withholds the network, but it cannot be blocked "
+               "here, so the program could reach it; add `strict` to the policy to refuse instead")
+
+
+def disclose_open_network(result: dict) -> dict:
+    """Say in `result` that the network was not blocked, unless it says so."""
+    entries = list(result.get("unenforced") or [])
+    if not any(str(entry).startswith("no_net") for entry in entries):
+        result["unenforced"] = [*entries, NOT_BLOCKED]
+    return result
+
+
+def network_left_open(decision: BrokerDecision | None) -> bool:
+    """Whether the policy withholds the network from this run and nothing blocks it."""
+    return decision is not None and NETWORK in decision.effective - decision.approved
+
+
+def unenforceable_result(policy: CapabilityPolicy, reason: str, *, no_net: bool = False) -> dict:
+    """The rejection of a local run that cannot be kept from the network, for the
+    places that start one without a provider's descriptor. `no_net` as the caller set it."""
+    requested = frozenset() if no_net else frozenset({NETWORK})
+    return rejection_result(_reject(requested, frozenset(), policy, reason=reason,
+                                    provider_error=CAPABILITY_UNENFORCEABLE), provider_id="local")
 
 
 def rejection_result(decision: BrokerDecision, *, provider_id: str | None = None) -> dict:
@@ -313,12 +389,13 @@ def policy_from_env(environment: Mapping[str, str] | None = None) -> CapabilityP
       - `allow-network`  explicitly grant network (only honoured for a job that
                          requested it; granting network to a job that asked for
                          none is the escalation the broker rejects)
-      - `strict`         reject a job whose denial the provider cannot enforce
+      - `strict`         reject a job whose denial the provider cannot enforce,
+                         and refuse what codecalc would fetch for a run
 
     UNSET or empty/whitespace returns None — the only reading that means "no
     brokering", matching `_positive_int_env`'s empty-is-absent handling. An
-    unrecognised token is ignored with a stderr warning rather than silently
-    changing the policy, the same shape `_positive_int_env` uses for a bad value.
+    unrecognised token is a ValueError: a setting that closes something must not
+    be ignored. The server does not start with one.
     """
     env = os.environ if environment is None else environment
     raw = env.get(POLICY_ENV, "").strip()
@@ -339,9 +416,8 @@ def policy_from_env(environment: Mapping[str, str] | None = None) -> CapabilityP
         else:
             unknown.append(directive)
     if unknown:
-        print(f"codecalc: ignoring unrecognised {POLICY_ENV} directive(s) "
-              f"{', '.join(unknown)!r}; recognised: deny-network, allow-network, "
-              f"strict", file=sys.stderr)
+        raise ValueError(f"{POLICY_ENV} has the unknown directive(s) {', '.join(unknown)!r}; "
+                         "known: deny-network, allow-network, strict")
     if not default_deny and not grant and not strict:
         # A value that parsed to nothing usable is still an ACTIVE (empty)
         # policy: it brokers (approved == requested, denies nothing) and emits

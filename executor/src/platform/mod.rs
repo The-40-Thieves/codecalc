@@ -33,7 +33,10 @@ pub use unix::{current_uid_tasks, no_net_kernel_enforcement_available, spawn_and
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{current_uid_tasks, no_net_kernel_enforcement_available, spawn_and_wait};
+pub use windows::{
+    current_uid_tasks, cut_off_in_container, is_startable_file,
+    no_net_kernel_enforcement_available, spawn_and_wait,
+};
 
 /// Raw std handles, for the Windows creation-time job path.
 ///
@@ -194,6 +197,143 @@ pub fn quote_arg(arg: &std::ffi::OsStr) -> String {
     }
     out.push('"');
     out
+}
+
+/// The file types that `CreateProcessW`, or `cmd.exe` for the last two, starts.
+/// PATHEXT also names scripts (`.JS`, `.VBS`) that need a program of their own.
+#[cfg_attr(not(windows), allow(dead_code))]
+const STARTABLE: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+
+/// The file names `cmd` stands for on Windows, in PATHEXT's order.
+///
+/// Never the bare name: Kotlin ships a `kotlinc` for POSIX shells beside its
+/// `kotlinc.bat`, and Windows cannot start the first. Mirrored in
+/// codecalc/registry.py's `_windows_names`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_names(cmd: &str, pathext: &str) -> Vec<String> {
+    let lower = cmd.to_ascii_lowercase();
+    if STARTABLE.iter().any(|ext| lower.ends_with(ext)) {
+        return vec![cmd.to_string()];
+    }
+    pathext
+        .split(';')
+        .map(str::to_ascii_lowercase)
+        .filter(|ext| STARTABLE.contains(&ext.as_str()))
+        .map(|ext| format!("{cmd}{ext}"))
+        .collect()
+}
+
+/// Is `program` a batch file? Windows drops dots and spaces from the end of a
+/// file name, so they do not hide the extension here either.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_batch_file(program: &str) -> bool {
+    let name = program.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    name.ends_with(".bat") || name.ends_with(".cmd")
+}
+
+/// The first character of `text` that is refused in an argument for a batch file:
+/// it cannot be passed as plain text. Paths inside the work folder are passed
+/// relative to it (`batch_command_tail`), so its name does not matter here.
+/// Mirrored in codecalc/registry.py.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn unsafe_for_batch(text: &str) -> Option<char> {
+    text.chars()
+        .find(|c| c.is_control() || "\"%!^&|<>".contains(*c))
+}
+
+/// Can `cmd.exe` be given the path of this batch file? It takes none written as
+/// `\\?\C:\...`, with either kind of slash. Mirrored in codecalc/registry.py.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_batch_path_usable(path: &str) -> bool {
+    let flat = path.replace('/', "\\");
+    !flat.starts_with(r"\\?\") && !flat.starts_with(r"\\.\") && unsafe_for_batch(path).is_none()
+}
+
+/// `text` with every Windows path in it written one way: one kind of slash, none
+/// doubled, and no `.` folder. `..` stays. Mirrored in codecalc/executor.py.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn flat(text: &str) -> String {
+    let mut text = text.replace('/', "\\");
+    while text.contains(r"\\") || text.contains(r"\.\") {
+        text = text.replace(r"\\", "\\").replace(r"\.\", "\\");
+    }
+    text
+}
+
+/// `c` for a comparison as Windows compares names: without regard to case. A
+/// character whose capital does not lead back to it stays as it is.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn same_case(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(up), None) if up.to_lowercase().eq([c]) => up,
+        _ => c,
+    }
+}
+
+/// `text` with `folder` (as `flat` writes it) taken out of every path in it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn without(text: &str, folder: &str) -> String {
+    let folder: Vec<char> = folder.chars().map(same_case).collect();
+    let mut short: Vec<char> = flat(text).chars().collect();
+    let mut found = false;
+    while let Some(at) = short.windows(folder.len()).position(|part| {
+        part.iter()
+            .map(|c| same_case(*c))
+            .eq(folder.iter().copied())
+    }) {
+        short.drain(at..at + folder.len());
+        found = true;
+    }
+    if found {
+        short.into_iter().collect()
+    } else {
+        text.to_string()
+    }
+}
+
+/// What follows `cmd.exe` on the command line that runs batch file `program` in
+/// the folder `cwd`, or why there is none.
+///
+/// A path inside `cwd` is passed relative to it, also behind an option
+/// (`-I<cwd>/..`), so the name of the work folder does not matter. Mirrored in
+/// codecalc/executor.py.
+///
+/// `/d` skips the AutoRun commands of the registry, `/v:off` keeps `!` literal,
+/// and `/s` makes `cmd.exe` drop exactly the outermost pair of quotes. Every
+/// argument is quoted: `,`, `;` and `=` separate arguments too.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn batch_command_tail<'a>(
+    program: &'a str,
+    args: impl Iterator<Item = &'a str>,
+    cwd: &str,
+) -> Result<String, String> {
+    let inside = flat(&format!("{cwd}\\"));
+    if cwd.replace('/', "\\").starts_with(r"\\") {
+        // cmd.exe would go on in the Windows folder instead.
+        return Err(format!(
+            "{program} is a batch file, and Windows cannot start one in the network \
+             folder {cwd:?}"
+        ));
+    }
+    let relative = args.map(|arg| match cwd {
+        "" => arg.to_string(),
+        _ => without(arg, &inside),
+    });
+    let mut words = Vec::new();
+    for word in std::iter::once(program.to_string()).chain(relative) {
+        if let Some(c) = unsafe_for_batch(&word) {
+            return Err(format!(
+                "{program} is a batch file, and Windows cannot safely pass it {word:?}, \
+                 which contains {c:?}"
+            ));
+        }
+        // A run of backslashes before the closing quote would escape it for the
+        // program that the batch file starts.
+        let slashes = word.len() - word.trim_end_matches('\\').len();
+        words.push(format!("\"{word}{}\"", "\\".repeat(slashes)));
+    }
+    Ok(format!("/d /e:on /v:off /s /c \"{}\"", words.join(" ")))
 }
 
 /// Does `path` traverse the Windows Store app-execution alias directory,
@@ -442,5 +582,107 @@ mod quoting_tests {
     fn the_empty_argument_survives_as_an_empty_quoted_string() {
         // Dropping it would silently shift every later argument left.
         assert_eq!(q(""), "\"\"");
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::{
+        batch_command_tail, is_batch_file, is_batch_path_usable, unsafe_for_batch, windows_names,
+    };
+
+    #[test]
+    fn a_name_stands_for_the_files_windows_can_start() {
+        assert_eq!(
+            windows_names("kotlinc", ".COM;.EXE;.BAT;.CMD;.VBS;.JS"),
+            ["kotlinc.com", "kotlinc.exe", "kotlinc.bat", "kotlinc.cmd"]
+        );
+        assert_eq!(windows_names("lua", ".CMD;.EXE"), ["lua.cmd", "lua.exe"]);
+        assert_eq!(windows_names("Lua.EXE", ".BAT"), ["Lua.EXE"]);
+        assert!(windows_names("lua", ".XYZ;;").is_empty());
+    }
+
+    #[test]
+    fn a_batch_file_is_known_by_its_last_extension() {
+        for yes in [r"C:\k\kotlinc.bat", "x.CMD", "x.bat. .", "a.exe.cmd"] {
+            assert!(is_batch_file(yes), "{yes}");
+        }
+        for no in [r"C:\k.bat\java.exe", "x.com", "bat", "x.bat.exe"] {
+            assert!(!is_batch_file(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn every_word_is_quoted() {
+        let args = [r"C:\a b\main.kt", "-d", "x,y;z=1", r"C:\end\"];
+        assert_eq!(
+            batch_command_tail(r"C:\Program Files (x86)\k.bat", args.into_iter(), r"D:\w").unwrap(),
+            "/d /e:on /v:off /s /c \"\"C:\\Program Files (x86)\\k.bat\" \
+             \"C:\\a b\\main.kt\" \"-d\" \"x,y;z=1\" \"C:\\end\\\\\"\""
+        );
+    }
+
+    #[test]
+    fn what_quotes_do_not_protect_is_refused() {
+        for bad in [
+            "a&b", "a|b", "a<b", "a>b", "a^b", "a%b", "a!b", "a\"b", "a\nb", "a\rb",
+        ] {
+            let why = batch_command_tail("k.bat", [bad].into_iter(), "").unwrap_err();
+            assert!(why.contains("k.bat is a batch file"), "{why}");
+        }
+        assert!(batch_command_tail("R&D.bat", std::iter::empty(), "").is_err());
+        assert_eq!(unsafe_for_batch("C:\\caf\u{e9} (x86)\\m.kt"), None);
+    }
+
+    #[test]
+    fn the_work_folder_is_not_named_to_a_batch_file() {
+        let args = [
+            r"C:\a) else b & c\.codecalc-run\main.lua",
+            "-d",
+            r"C:\a) else b & c/out.jar",
+        ];
+        assert_eq!(
+            batch_command_tail("k.bat", args.into_iter(), r"C:\a) else b & c").unwrap(),
+            "/d /e:on /v:off /s /c \"\"k.bat\" \".codecalc-run\\main.lua\" \"-d\" \"out.jar\"\""
+        );
+        // Behind an option, and with the folder written in another way.
+        for (arg, cwd, passed) in [
+            (
+                r"-IC:\a b\.codecalc-run/..",
+                r"C:\a b\.codecalc-run",
+                r#""-I..""#,
+            ),
+            (r".read C:\w\m.sql", r"C:\w\", r#"".read m.sql""#),
+            (r"C:/w\m.kt", "C:/w", r#""m.kt""#),
+            (r"C:\w\m.kt", "C:/w/", r#""m.kt""#),
+            (r"C:\R&D\p\m.kt", r"C:\R&D\p\.", r#""m.kt""#),
+            (r"-IC:\R&D\p\.\s/..", r"C:\R&D\\p\s", r#""-I..""#),
+            (r"C:\R&D\q\..\m.kt", r"C:\R&D\q\..", r#""m.kt""#),
+            (r"c:\r&d\É\m.KT", r"C:\R&D\é", r#""m.KT""#),
+        ] {
+            let tail = batch_command_tail("k.bat", [arg].into_iter(), cwd).unwrap();
+            assert!(tail.ends_with(&format!("\"k.bat\" {passed}\"")), "{tail}");
+        }
+        // A folder whose name only begins the same is another folder.
+        let other = [r"C:\work2\m.kt"].into_iter();
+        let tail = batch_command_tail("k.bat", other, r"C:\work").unwrap();
+        assert!(tail.contains(r"C:\work2\m.kt"), "{tail}");
+    }
+
+    #[test]
+    fn folders_cmd_exe_cannot_use_are_refused() {
+        for folder in [
+            r"\\host\share\w",
+            r"\\?\C:\w",
+            "//host/share",
+            r"\/host/s",
+            r"/\host\s",
+        ] {
+            let why = batch_command_tail("k.bat", std::iter::empty(), folder).unwrap_err();
+            assert!(why.contains("network folder"), "{why}");
+        }
+        assert!(!is_batch_path_usable(r"\\?\C:\k\k.bat"));
+        assert!(!is_batch_path_usable("//?/C:/k/k.bat"));
+        assert!(is_batch_path_usable(r"\\host\share\k.bat"));
     }
 }

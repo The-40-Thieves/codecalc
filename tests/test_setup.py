@@ -550,6 +550,18 @@ with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
 
 
 # ── canaries and command resolution (fast, no filesystem writes needed) ────
+with tempfile.TemporaryDirectory(prefix="codecalc-setup-test-") as d:
+    buf = io.StringIO()
+    os.environ["CODECALC_CAPABILITY_POLICY"] = "deny-everything"
+    try:
+        code = setup.run_setup(client="claude-code", do_write=True, out=buf,
+                               home=pathlib.Path(d), cwd=pathlib.Path(d), platform="linux")
+    finally:
+        del os.environ["CODECALC_CAPABILITY_POLICY"]
+    check("a policy that the server does not start with: setup says so, writes nothing and is not ready",
+          code == 1 and not list(pathlib.Path(d).iterdir()) and "deny-everything" in buf.getvalue()
+          and "NOT-READY" in buf.getvalue(), f"-> {code} {buf.getvalue()[-400:]}")
+
 canaries = setup.run_canaries()
 check("execute_code canary passes on this host",
       canaries["execute_code"]["ok"] is True, f"-> {canaries['execute_code']}")

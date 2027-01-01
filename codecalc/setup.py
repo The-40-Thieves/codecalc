@@ -35,13 +35,12 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import stat
 import sys
 import tempfile
 from pathlib import Path
 
-from . import doctor, executor, logic, optional
+from . import capabilities, doctor, executor, logic, optional, registry
 
 #: Every client this command knows how to configure. Ordered to match the
 #: README's own client-config table, so `--client` help text and detection
@@ -223,7 +222,7 @@ def resolve_command() -> dict:
         root = Path(__file__).resolve().parent.parent
         return {"kind": "source", "command": sys.executable,
                 "args": ["-m", "codecalc"], "env": {"PYTHONPATH": str(root)}}
-    exe = shutil.which("codecalc")
+    exe = registry.server_which("codecalc")
     if exe:
         return {"kind": "console_script", "command": exe, "args": [], "env": {}}
     return {"kind": "uvx", "command": "uvx", "args": ["codecalc[full]"], "env": {}}
@@ -469,13 +468,13 @@ def run_canaries() -> dict:
     in-process against the same functions the MCP tools call — proof the
     connection would actually work, not just that the process starts.
 
-    Deliberately calls `executor.execute`/`logic.evaluate_expression`
+    Deliberately calls `executor.execute_own`/`logic.evaluate_expression`
     directly rather than spawning `codecalc.server` and speaking MCP over a
     pipe to itself: this needs to know THIS process's backend/extras worked,
     which a subprocess round-trip would only re-measure indirectly and much
     more slowly.
     """
-    exec_result = executor.execute("python3", 'print("codecalc-setup-canary")', timeout=10)
+    exec_result = executor.execute_own("python3", 'print("codecalc-setup-canary")', timeout=10)
     exec_ok = bool(exec_result.get("ok")) and "codecalc-setup-canary" in (exec_result.get("stdout") or "")
 
     expr_result = logic.evaluate_expression("sqrt(144) + 2**10")
@@ -649,6 +648,13 @@ def run_setup(client: str | None = None, do_write: bool = False, *,
     # A `--write` that did not write makes the verdict `not-ready`: a script
     # must not read exit 0 as "configured".
     unwritten: list[str] = []
+    # Before anything is written. The canaries run a fixed program outside the policy,
+    # so they cannot show this.
+    try:
+        capabilities.policy_from_env()
+    except ValueError as exc:
+        unwritten.append(f"the server does not start with this setting, so nothing was written: {exc}")
+        do_write = False
     # Auto-detection that could not see every candidate may have picked the
     # wrong client, so it reports and does not write.
     guessed = do_write and client is None and bool(detected["unreadable"])

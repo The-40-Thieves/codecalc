@@ -995,6 +995,9 @@ def execute_trace(language: str, code: str, stdin: str = "", timeout: int = 30,
     refusal = executor.refuse_unencodable(code, stdin)
     if refusal is not None:
         return contract.stamp(refusal)
+    refusal = executor.refused_by_policy(no_net)
+    if refusal is not None:
+        return refusal
 
     max_events = max(1, min(int(max_events), 200_000))
 

@@ -295,8 +295,10 @@ def network_refused(*, no_net: bool, policy: capabilities.CapabilityPolicy | Non
     return policy is not None and (capabilities.NETWORK in policy.default_deny or policy.strict)
 
 
-def refusal_result(no_net: bool, policy: capabilities.CapabilityPolicy | None) -> dict:
-    """The stable, coded refusal for a dependency-bearing run denied network.
+def refusal_result(no_net: bool, policy: capabilities.CapabilityPolicy | None, *,
+                   what: str = "dependency install", who: str = "this run") -> dict:
+    """The stable, coded refusal for a dependency-bearing run denied network, and
+    for a tool that fetches (`what` and `who` name it in the message).
 
     Reuses `capabilities.CAPABILITY_NOT_REQUESTED` — the same `provider_error`
     a broker rejection uses for "policy would grant a capability the request
@@ -306,11 +308,11 @@ def refusal_result(no_net: bool, policy: capabilities.CapabilityPolicy | None) -
     network the run does not have.
     """
     if no_net:
-        reason = ("dependency install needs network egress, which this run "
+        reason = (f"{what} needs network egress, which {who} "
                   "does not have: no_net=True was requested; the fetch was "
                   "not attempted")
     else:
-        reason = ("dependency install needs network egress, which this run "
+        reason = (f"{what} needs network egress, which {who} "
                   "does not have: the active capability policy denies or "
                   "strictly limits network; the fetch was not attempted")
     return errors.error_result(

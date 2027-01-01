@@ -115,7 +115,7 @@ is partial — the honest gap rather than a claim the code cannot back up:
    without `no_net=True` can have that code read whatever the session
    workspace and env allowlist expose and send it out, exactly as any code the
    operator ran themselves could. codecalc's defense here is disclosure and an
-   opt-in denial (`no_net`, or `CODECALC_CAPABILITY_POLICY=deny-network`/`strict`
+   opt-in denial (`no_net`, or `CODECALC_CAPABILITY_POLICY=deny-network`
    via `codecalc/capabilities.py`), not a default block — worth an auditor's
    opinion on whether that default is the right one for an agent-facing tool.
 3. **Trojanized registry packages.** The `postmark-mcp` npm package (Koi

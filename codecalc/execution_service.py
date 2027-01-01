@@ -27,6 +27,7 @@ from .providers import (
     UnknownProvider,
     UnsupportedCapability,
     attach_receipt,
+    raised_result,
 )
 from .run_supervisor import RunStateUnavailable, RunSupervisor
 
@@ -106,7 +107,8 @@ def attach_dependency_metadata(
 
 def broker_run(spec: ComputationSpec, provider, *,
                policy: capabilities.CapabilityPolicy | None,
-               audit: audit_module.AuditLog, session_id: str | None = None):
+               audit: audit_module.AuditLog, session_id: str | None = None,
+               installs: bool = False):
     """Decide, audit, and enforce capabilities for ONE run.
 
     Shared by `ExecutionService` (the sync execute/stream/session paths) and by
@@ -121,24 +123,37 @@ def broker_run(spec: ComputationSpec, provider, *,
     - `decision` is threaded onto the receipt so every path surfaces the four
       capability sets identically.
     - `rejection` is a stamped `PERMISSION_DENIED` result when the broker refuses
-      (escalation, or strict + an unenforceable denial); the caller returns it
-      WITHOUT starting any work.
+      (escalation, or a denial that this provider cannot enforce, where the
+      policy is strict or a local run could be blocked); the caller returns it
+      WITHOUT starting any work. For a run with dependencies to install
+      (`installs`) the second one is answered with the refusal of the install,
+      the same on every host.
 
     When no policy is active the decision is the passthrough disclosure
     (approved == requested, `brokered: false`) and the spec is unchanged.
     """
-    decision = capabilities.decide(spec, provider.describe(), policy)
+    # Asked only where it matters: the answer can take a run of the executor.
+    host_can_block = (capabilities.network_withheld(policy)
+                      and executor.network_can_be_blocked())
+    decision = capabilities.decide(spec, provider.describe(), policy,
+                                   host_can_block=host_can_block)
     if decision.rejected:
+        refusal = (dependencies_module.refusal_result(spec.no_net, policy)
+                   if installs and decision.provider_error == capabilities.CAPABILITY_UNENFORCEABLE
+                   else None)
         audit.emit(
             audit_module.CAPABILITY_REJECTED,
             session_id=session_id,
             decision="rejected",
-            reason=decision.reason,
+            # What the caller is told, so that the log and the answer agree.
+            reason=refusal["error"] if refusal else decision.reason,
             provider_id=provider.provider_id,
-            provider_error=decision.provider_error,
+            provider_error=refusal["provider_error"] if refusal else decision.provider_error,
             requested=sorted(decision.requested),
             policy=decision.policy_source or None,
         )
+        if refusal:
+            return spec, decision, contract.stamp(refusal)
         rejection = contract.stamp(capabilities.rejection_result(
             decision, provider_id=provider.provider_id))
         return spec, decision, rejection
@@ -193,12 +208,12 @@ class ExecutionService:
         return capabilities.policy_from_env()
 
     def _broker(self, spec: ComputationSpec, provider, *,
-                session_id: str | None = None):
+                session_id: str | None = None, installs: bool = False):
         """Broker `spec` against the active policy. Thin wrapper over the shared
         `broker_run` so the sync service and the background `run_submit` path
         enforce identically (fix round: run_submit used to bypass this)."""
         return broker_run(spec, provider, policy=self._policy(),
-                          audit=self.audit, session_id=session_id)
+                          audit=self.audit, session_id=session_id, installs=installs)
 
     def execute(self, spec: ComputationSpec, *, provider_id: str | None = None,
                dependencies: list[str] | None = None,
@@ -231,7 +246,7 @@ class ExecutionService:
         # names the receipt, so `spec_hash`
         # and `limits.requested` describe what was asked, and the `capabilities`
         # block describes what was approved and enforced.
-        run_spec, decision, rejection = self._broker(spec, provider)
+        run_spec, decision, rejection = self._broker(spec, provider, installs=bool(dep_specs))
         if rejection is not None:
             return rejection
 
@@ -325,7 +340,7 @@ class ExecutionService:
                         # One the strict service reported is settled now.
                         result.pop("cleanup_error", None)
                 else:
-                    result = dict(provider.execute(run_spec))
+                    result = dict(capabilities.run_decided(decision, provider.execute, run_spec))
             except UnsupportedCapability as exc:
                 return contract.stamp(errors.error_result(
                     errors.VALIDATION,
@@ -336,6 +351,11 @@ class ExecutionService:
                 ))
             except RunStateUnavailable as exc:
                 return contract.stamp(exc.as_result())
+            except Exception as exc:
+                # Without an open network to report it goes on to the caller.
+                if not capabilities.network_left_open(decision):
+                    raise
+                return raised_result(exc, provider.provider_id, decision)
         finally:
             if dep_workdir is not None:
                 executor._rmtree_checked(dep_workdir, dep_workdir_identity)
@@ -350,6 +370,8 @@ class ExecutionService:
                         dependencies: list[str] | None = None,
                         allow_implicit_dependencies: bool = False) -> dict:
         """Execute a CodeCalc workspace session without changing providers."""
+        # Any call is activity, also one that is refused before the worker sees it.
+        sessions._reap_then_note(session_id)
         try:
             provider = self.registry.select(provider_id, spec=spec)
         except UnknownProvider as exc:
@@ -378,10 +400,11 @@ class ExecutionService:
         if dep_parse_error is not None:
             return contract.stamp(dep_parse_error)
         # broker before the worker runs; a denied network forces no_net
-        # on the spec the session worker receives where the provider can enforce
-        # it (the local provider on the rust backend does).
+        # on the spec. A fresh process in the workspace runs with it; a session
+        # with a worker answers that it cannot, see `sessions.execute`.
         run_spec, decision, rejection = self._broker(spec, provider,
-                                                     session_id=session_id)
+                                                     session_id=session_id,
+                                                     installs=bool(dep_specs))
         if rejection is not None:
             return rejection
         dep_entries = None
@@ -401,7 +424,18 @@ class ExecutionService:
                 result = attach_dependency_metadata(
                     dict(failure), dep_entries, dep_specs, dep_implicit=dep_implicit)
                 return contract.stamp(result)
-        result = dict(session_service.execute(session_id, run_spec))
+        result = dict(capabilities.run_decided(
+            decision, session_service.execute, session_id, run_spec))
+        if result.get("provider_error") == capabilities.CAPABILITY_UNENFORCEABLE:
+            # A receipt says that something ran, and the worker was not asked to.
+            # The worker saw the narrowed spec; the request is the one before that.
+            result["requested_capabilities"] = sorted(decision.requested)
+            self.audit.emit(
+                audit_module.CAPABILITY_REJECTED, session_id=session_id, decision="rejected",
+                reason=result["error"], provider_id=provider.provider_id,
+                provider_error=result["provider_error"],
+                requested=result["requested_capabilities"])
+            return contract.stamp(result)
         attach_dependency_metadata(
             result, dep_entries, dep_specs, dep_implicit=dep_implicit)
         # F6 (cross-vendor): name the session in the receipt. The spec is
@@ -443,7 +477,7 @@ class ExecutionService:
         if dep_parse_error is not None:
             return contract.stamp(dep_parse_error)
 
-        run_spec, decision, rejection = self._broker(spec, provider)
+        run_spec, decision, rejection = self._broker(spec, provider, installs=bool(dep_specs))
         if rejection is not None:
             return rejection
 
@@ -477,7 +511,8 @@ class ExecutionService:
 
         try:
             try:
-                result = dict(await provider.execute_stream(run_spec, on_progress=on_progress))
+                with capabilities.decided(decision):
+                    result = dict(await provider.execute_stream(run_spec, on_progress=on_progress))
             except UnsupportedCapability as exc:
                 return contract.stamp(errors.error_result(
                     errors.VALIDATION,
@@ -486,6 +521,10 @@ class ExecutionService:
                     requested_provider=exc.provider_id,
                     capability=exc.capability,
                 ))
+            except Exception as exc:
+                if not capabilities.network_left_open(decision):
+                    raise
+                return raised_result(exc, provider.provider_id, decision, what="stream")
         finally:
             if dep_workdir is not None:
                 executor._rmtree_checked(dep_workdir, dep_workdir_identity)
@@ -691,8 +730,8 @@ class SessionService:
             by_extension = {value: key for key, value in registry.EXTENSIONS.items()}
             language = by_extension.get(extension, "python3")
         # Parse/merge before running. session_run has no per-call
-        # `no_net` of its own (the sandboxed step here has always run with
-        # network open — see the module docstring), so the refusal check is
+        # `no_net` of its own (`executor.execute` applies it where the policy
+        # withholds the network), so the refusal check is
         # policy-only: `no_net=False` unconditionally, `network_refused` still
         # catches a deny-network/strict CODECALC_CAPABILITY_POLICY.
         dep_specs, dep_parse_error, dep_implicit = resolve_and_audit_dependencies(
@@ -706,7 +745,12 @@ class SessionService:
         if dep_specs:
             policy = capabilities.policy_from_env()
             if dependencies_module.network_refused(no_net=False, policy=policy):
-                return dependencies_module.refusal_result(False, policy)
+                refused = dependencies_module.refusal_result(False, policy)
+                self.audit.emit(
+                    audit_module.CAPABILITY_REJECTED, session_id=session_id, decision="rejected",
+                    reason=refused["error"], provider_error=refused["provider_error"],
+                    requested=refused["requested_capabilities"], policy=policy.source or None)
+                return refused
             dep_entries, failure = dependencies_module.install_dependencies(
                 language, dep_specs, session_id=session_id, workdir=None,
                 audit=self.audit)
