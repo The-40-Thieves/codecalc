@@ -7,7 +7,7 @@ codecalc shipped with one developer's machine compiled into it:
     `/data/tools/mise/shims:/home/ubuntu/.local/bin:...`. On any other machine
     it resolved almost nothing, while the README promised static musl builds
     that "run on any Linux".
-  * `llm.py` defaulted to `http://100.78.123.100:4001` — a LiteLLM gateway on a
+  * `llm.py` defaulted to `http://<tailnet-ip>:4001` — a LiteLLM gateway on a
     private tailnet — so `translate_code` hung and then failed for everyone else.
   * `complexity.py` carried a SECOND copy of that address, which is how this
     class of thing survives: the first one gets fixed and the duplicate does not.
