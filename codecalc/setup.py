@@ -35,13 +35,12 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import stat
 import sys
 import tempfile
 from pathlib import Path
 
-from . import doctor, executor, logic, optional
+from . import doctor, executor, logic, optional, registry
 
 #: Every client this command knows how to configure. Ordered to match the
 #: README's own client-config table, so `--client` help text and detection
@@ -223,7 +222,7 @@ def resolve_command() -> dict:
         root = Path(__file__).resolve().parent.parent
         return {"kind": "source", "command": sys.executable,
                 "args": ["-m", "codecalc"], "env": {"PYTHONPATH": str(root)}}
-    exe = shutil.which("codecalc")
+    exe = registry.server_which("codecalc")
     if exe:
         return {"kind": "console_script", "command": exe, "args": [], "env": {}}
     return {"kind": "uvx", "command": "uvx", "args": ["codecalc[full]"], "env": {}}

@@ -220,6 +220,8 @@ def _env(pythonpath: str | None = None, extra: dict[str, str] | None = None) -> 
         env["PYTHONPATH"] = pythonpath
     if extra:
         env.update(extra)
+    if IS_WINDOWS:
+        env[registry.NO_CURRENT_FOLDER] = "1"
     return env
 
 
@@ -380,6 +382,77 @@ def _popen_group(argv: list[str]) -> subprocess.Popen:
     return subprocess.Popen(argv, umask=program_umask, **kwargs)
 
 
+def _flat(text: str) -> str:
+    """`text` with every Windows path in it written one way, as `pathlib` does:
+    one kind of slash, none doubled, and no `.` folder. `..` stays."""
+    text = text.replace("/", "\\")
+    while "\\\\" in text or "\\.\\" in text:
+        text = text.replace("\\\\", "\\").replace("\\.\\", "\\")
+    return text
+
+
+def _same_case(text: str) -> str:
+    """`text` for a comparison as Windows compares names: without regard to case,
+    character by character, so a position in it is the same one in `text`. A
+    character whose capital does not lead back to it stays as it is."""
+    return "".join(up if len(up := c.upper()) == 1 and up.lower() == c else c for c in text)
+
+
+def _without(text: str, folder: str) -> str:
+    """`text` with `folder` (as `_flat` writes it) taken out of every path in it."""
+    short = _flat(text)
+    while (at := _same_case(short).find(_same_case(folder))) >= 0:
+        short = short[:at] + short[at + len(folder):]
+        text = short
+    return text
+
+
+def batch_command(argv: list[str], shell: str, cwd: str | None = None) -> str:
+    """The command line that runs the batch file `argv[0]` through `shell` in
+    `cwd`, or an OSError when it would not get what `argv` says.
+
+    A path inside `cwd` is passed relative to it, also behind an option
+    (`-I<cwd>/..`), so the name of the work folder does not matter. The binary's
+    side is `batch_command_tail` in platform/mod.rs, with the reason for each switch.
+    """
+    inside = _flat(cwd + "\\") if cwd else ""
+    if cwd and cwd.replace("/", "\\").startswith("\\\\"):
+        # cmd.exe would go on in the Windows folder instead.
+        raise OSError(errno.EINVAL, f"{argv[0]} is a batch file, and Windows cannot "
+                                    f"start one in the network folder {cwd!r}")
+    words = []
+    for nr, word in enumerate(argv):
+        if nr and inside:
+            word = _without(word, inside)
+        bad = registry.unsafe_for_batch(word)
+        if bad:
+            raise OSError(errno.EINVAL, f"{argv[0]} is a batch file, and Windows cannot "
+                                        f"safely pass it {word!r}, which contains {bad!r}")
+        slashes = len(word) - len(word.rstrip("\\"))
+        words.append(f'"{word}{chr(92) * slashes}"')
+    return f'"{shell}" /d /e:on /v:off /s /c "{" ".join(words)}"'
+
+
+def _system_folder() -> str:
+    """Windows' own folder of system programs, as Windows names it. What codecalc
+    starts from there is named by its whole path."""
+    import ctypes
+    folder = ctypes.create_unicode_buffer(260)
+    if not 0 < ctypes.windll.kernel32.GetSystemDirectoryW(folder, 260) < 260:
+        raise OSError("the Windows system folder has no name")
+    return folder.value
+
+
+def startable(argv: list[str], cwd: str, env: dict) -> dict:
+    """The arguments of subprocess that start `argv` in `cwd` with `env`."""
+    if not IS_WINDOWS or not registry.is_batch_file(argv[0]):
+        return {"args": argv, "cwd": cwd, "env": env}
+    shell = _system_folder() + "\\cmd.exe"
+    # COMSPEC: a batch file starts its own helpers through it (`for /f`).
+    return {"args": batch_command(argv, shell, cwd), "executable": shell,
+            "cwd": cwd, "env": {**env, "COMSPEC": shell}}
+
+
 def has_exited(proc: subprocess.Popen, timeout: float | None = None) -> bool:
     """Whether the child has ended, waiting up to `timeout` seconds for that
     (None: however long it takes), WITHOUT collecting it.
@@ -511,7 +584,7 @@ def _kill_group(proc: subprocess.Popen) -> None:
         # /T kills the tree, /F forces it. Spawned with CREATE_NEW_PROCESS_GROUP
         # so the child is the root of its own tree rather than ours.
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            subprocess.run([_system_folder() + "\\taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
             # Fall back to direct proc.kill() below if taskkill fails or times out.
@@ -561,7 +634,7 @@ def _reap_group(proc: subprocess.Popen) -> None:
     """
     if IS_WINDOWS:
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            subprocess.run([_system_folder() + "\\taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
             # Tree reap after exit is best-effort; child already terminated.
@@ -837,8 +910,6 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
         # without CREATE_NEW_PROCESS_GROUP here the payload was never
         # actually made the root of its own process tree there at all.
         popen_kwargs: dict = {
-            "cwd": cwd,
-            "env": _env(pythonpath, extra_env),
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
@@ -848,7 +919,8 @@ def _run_step(argv: list[str], cwd: str, timeout: float, stdin: str,
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             popen_kwargs["start_new_session"] = True
-        proc = subprocess.Popen(argv, umask=program_umask, **popen_kwargs)
+        proc = subprocess.Popen(**startable(argv, cwd, _env(pythonpath, extra_env)),
+                                umask=program_umask, **popen_kwargs)
         out_reader = _BoundedDrain(proc.stdout, max_output_bytes)
         err_reader = _BoundedDrain(proc.stderr, max_output_bytes)
         # The two drain threads are held separately as well as in `threads`.
@@ -1119,9 +1191,12 @@ STRICT_PROFILE_NOT_REQUESTED = "strict_profile_not_requested"
 
 def _strict_profile_requested() -> bool:
     """Whether a strict OS-level isolation profile is active locally."""
-    return IS_WINDOWS and os.environ.get("CODECALC_WIN_APPCONTAINER", "") in {
-        "1", "true", "True",
-    }
+    return IS_WINDOWS and _appcontainer_flag()
+
+
+def _appcontainer_flag() -> bool:
+    """The setting, read as the binary reads it: `1`, or `true` in any case."""
+    return os.environ.get("CODECALC_WIN_APPCONTAINER", "").lower() in {"1", "true"}
 
 
 def _ensure_strict_profile_disclosure(result: dict) -> dict:
@@ -2593,17 +2668,21 @@ def catalog() -> list[dict]:
     return langs
 
 
-def probe() -> dict:
-    """Runtime availability per language (uses the Rust --probe when present)."""
+def probe(timeout: float = 15, *, fallback: bool = True) -> dict:
+    """Runtime availability per language (uses the Rust --probe when present, and
+    waits `timeout` seconds for it). Without `fallback` the answer is empty when the
+    binary gives none: PATH alone does not show what the AppContainer can read."""
     if _rust:
         try:
-            proc = subprocess.run([_rust, "--probe"], capture_output=True, timeout=15)
+            proc = subprocess.run([_rust, "--probe"], capture_output=True, timeout=timeout)
             data = json.loads(proc.stdout.decode())
             if isinstance(data, dict):
                 return data
         except Exception:
             # Native probe failed or unavailable; fall through to Python runtime probe.
             pass
+    if not fallback:
+        return {}
     # Python fallback: check the primary command of each language, on the SANDBOX
     # PATH — the one doctor and every real run use. This server's own PATH can
     # hold tools the sandbox cannot reach, and miss the ones it can.
