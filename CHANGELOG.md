@@ -33,6 +33,8 @@ behind it.
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-29
+
 ### Added
 
 - **`plan_order`, a new tool (THE-1100):** puts steps that depend on each other in one valid order with the fewest parallel waves, or names the exact dependency cycle. Steps can exclude each other (`exclusive_with`), `max_parallel` limits a wave, and with a cost on every step the result has the critical path and each step's slack. `wave_count_proven_minimal` and `proven_by` say what was proven and how. If the solver runs out of time, the outcome is `unknown` and no schedule is given. At most 1,000 steps, or 100 with exclusions or a limit. The idea comes from #344. Result contract `1.27.0`: the new shape `plan_order`; no existing shape changes.
@@ -7134,7 +7136,8 @@ it, so there was no upgrade path to describe — only what the thing is.
   `ok: false` through the sandbox. Tracked, with a dated reproduction, at
   [#42](https://github.com/The-40-Thieves/codecalc/issues/42).
 
-[Unreleased]: https://github.com/The-40-Thieves/codecalc/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/The-40-Thieves/codecalc/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.14.0
 [0.13.0]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.13.0
 [0.12.0]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.12.0
 [0.11.0]: https://github.com/The-40-Thieves/codecalc/releases/tag/v0.11.0

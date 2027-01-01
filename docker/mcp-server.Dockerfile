@@ -86,7 +86,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # `analyze_complexity`'s parsing report "extra not installed" inside this
 # image — `codecalc doctor` surfaces exactly that, by design (see
 # pyproject.toml). Rebuild with `--build-arg CODECALC_EXTRA=full` to get them.
-ARG CODECALC_VERSION=0.13.0
+ARG CODECALC_VERSION=0.14.0
 ARG CODECALC_EXTRA=
 RUN pip install --no-cache-dir "codecalc${CODECALC_EXTRA:+[$CODECALC_EXTRA]}==${CODECALC_VERSION}"
 

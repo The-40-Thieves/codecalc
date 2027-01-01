@@ -15,9 +15,9 @@
 # of truth — both are hand-bumped alongside the other version sites on a
 # release, same as codecalc/__init__.py or the Dockerfile's ARG.
 name = "codecalc-mcpb"
-version = "0.13.0"
+version = "0.14.0"
 description = "MCPB bundle stub that resolves the published codecalc[full] package via uv"
 requires-python = ">=3.11"
 dependencies = [
-    "codecalc[full]==0.13.0",
+    "codecalc[full]==0.14.0",
 ]
